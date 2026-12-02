@@ -2,6 +2,7 @@ use std::{collections::{HashMap, HashSet}, marker::PhantomData};
 
 use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
 use bevy_trait_query::{One, RegisterExt};
+use tracy_client::span;
 
 use crate::{DataType, DirtyState, Request, cancel_range::{in_cancel_range, unheld_ranges}, dyn_system_params::{DynParam, RegisterDynParam}};
 use super::api::{DynRequesterParams, DynStorageRequesterParams, RequesterAPI, RequesterParams, StorageRequesterAPI, StreamId};
@@ -42,6 +43,7 @@ impl<DT: DataType> RequesterAPI<DT> for RequesterBookkeeping<DT> {
 		dirty_state: DirtyState,
 		data: DT::Data,
 	) {
+		let _ = span!("streaming::RequesterBookkeeping::push");
 		let Some((_, nodes, passed)) = self.streams.get_mut(params).and_then(|streams| streams.get_mut(&stream_id)) else { return; };
 		*passed = true;
 		let mut consuming_nodes = requester_params.get::<RequesterSystemParams<DT>>();
@@ -55,6 +57,7 @@ impl<DT: DataType> RequesterAPI<DT> for RequesterBookkeeping<DT> {
 		stream_id: StreamId,
 		params: &DT::Params,
 	) {
+		let _ = span!("streaming::RequesterBookkeeping::finish");
 		let Some((_, nodes, passed)) = self.streams.get_mut(params).and_then(|streams| streams.get_mut(&stream_id)) else { return; };
 		*passed = true;
 		let mut consuming_nodes = requester_params.get::<RequesterSystemParams<DT>>();
@@ -69,6 +72,7 @@ impl<DT: DataType> RequesterAPI<DT> for RequesterBookkeeping<DT> {
 		last_clean_tick: u64,
 		diff: Option<&DT::Diff>,
 	) {
+		let _ = span!("streaming::RequesterBookkeeping::dirty_data");
 		let Some(streams) = self.streams.get(params) else { return; };
 		// Only the nodes that got something, once
 		let nodes: HashSet<Entity> = streams.values().filter(|(_, _, passed)| *passed).flat_map(|(_, nodes, _)| nodes.iter().copied()).collect();
@@ -82,6 +86,7 @@ impl<DT: DataType> RequesterAPI<DT> for RequesterBookkeeping<DT> {
 
 impl<DT: DataType> Requester<'_, '_, DT> {
 	pub fn request(&mut self, request: Request<DT>, requester_node: Entity) -> StreamId {
+		let _ = span!("streaming::Requester::request");
 		let (params, allowed_tick) = (request.params.clone(), request.allowed_tick);
 		let stream_id = self.storage.request(&mut self.storage_params, self.requester.this_entity, request);
 		let (_, nodes, _) = self.requester.streams.entry(params).or_default().entry(stream_id).or_insert_with(|| (allowed_tick, HashSet::new(), false));
@@ -89,6 +94,7 @@ impl<DT: DataType> Requester<'_, '_, DT> {
 		stream_id
 	}
 	pub fn cancel(&mut self, params: &DT::Params, latest: DirtyState, oldest: Option<u64>, requester_node: Entity) {
+		let _ = span!("streaming::Requester::cancel");
 		let requester = &mut *self.requester;
 		let Some(streams) = requester.streams.get_mut(params) else { return; };
 		let mut cancelled = Vec::new();

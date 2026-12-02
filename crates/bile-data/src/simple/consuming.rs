@@ -2,6 +2,7 @@ use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, marker::PhantomDa
 
 use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
 use bevy_trait_query::{One, RegisterExt};
+use tracy_client::span;
 
 use crate::{btree_drain, cancel_range::{cancel_range, in_cancel_range, unheld_ranges}, DataType, DirtyState, Request, dyn_system_params::{DynParam, RegisterDynParam}};
 use super::api::{DynRequesterParams, DynStorageRequesterParams, RequesterAPI, RequesterParams, StorageRequesterAPI};
@@ -58,6 +59,7 @@ impl<DT: DataType> RequesterAPI<DT> for RequesterBookkeeping<DT> {
 		dirty_state: DirtyState,
 		data: &DT::Data,
 	) {
+		let _ = span!("simple::RequesterBookkeeping::pass_data");
 		let Some(waiting) = self.waiting.get_mut(params) else { return; };
 		let mut consuming_nodes = requester_params.get::<RequesterSystemParams<DT>>();
 		// A node gets the data once, for the freshest of its requests it satisfies
@@ -85,6 +87,7 @@ impl<DT: DataType> RequesterAPI<DT> for RequesterBookkeeping<DT> {
 		last_clean_tick: u64,
 		diff: Option<&DT::Diff>,
 	) {
+		let _ = span!("simple::RequesterBookkeeping::dirty_data");
 		let Some(usages) = self.usages.get_mut(params) else { return; };
 		let mut consuming_nodes = requester_params.get::<RequesterSystemParams<DT>>();
 		for (&usage, _wanted_dirty_state) in usages {
@@ -103,6 +106,7 @@ pub struct Requester<'w, 's, DT: DataType> {
 
 impl<DT: DataType> Requester<'_, '_, DT> {
 	pub fn request(&mut self, requester_node: Entity, request: &Request<DT>) -> Option<(DT::Data, DirtyState)> {
+		let _ = span!("simple::Requester::request");
 		if let Some((data, dirty_state)) = self.storage.request(&mut self.storage_params, self.requester.self_entity, request) {
 			// The storage may still pass the data for the waits it satisfies, the node has it already
 			let satisfied = self.requester.remove_waits(&request.params, requester_node, ..=dirty_state);
@@ -116,6 +120,7 @@ impl<DT: DataType> Requester<'_, '_, DT> {
 		None
 	}
 	pub fn cancel(&mut self, requester_node: Entity, params: &DT::Params, latest: DirtyState, oldest: Option<u64>) {
+		let _ = span!("simple::Requester::cancel");
 		let requester = &mut *self.requester;
 		if let Some(usages) = requester.usages.get_mut(params) {
 			if usages.get(&requester_node).is_some_and(|&wanted| in_cancel_range(wanted, latest, oldest)) { usages.remove(&requester_node); }

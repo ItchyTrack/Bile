@@ -2,6 +2,7 @@ use std::{collections::{HashMap, HashSet}, marker::PhantomData};
 
 use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
 use bevy_trait_query::{One, RegisterExt};
+use tracy_client::span;
 
 use crate::{DataType, DirtyState, Request, StateTick, cancel_range::in_cancel_range, dyn_system_params::{DynParam, RegisterDynParam}};
 use super::api::{DynFulfillerParams, DynStorageFulfillerParams, FulfillerAPI, FulfillerParams, StorageFulfillerAPI, StreamId};
@@ -53,6 +54,7 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 		fulfiller_params: &mut DynFulfillerParams<DT>,
 		request: &Request<DT>,
 	) -> Option<f32> {
+		let _ = span!("streaming::GatherFulfiller::cost");
 		// The nodes stream at the same time, so it costs as much as the most expensive of them
 		fulfiller_params.get::<GatherSystemParams<DT>>().iter().filter_map(|(_, node)| node.cost(request)).reduce(f32::max)
 	}
@@ -62,6 +64,7 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 		stream_id: StreamId,
 		request: Request<DT>,
 	) {
+		let _ = span!("streaming::GatherFulfiller::request");
 		let mut nodes = HashMap::new();
 		for (entity, mut node) in &mut fulfiller_params.get::<GatherSystemParams<DT>>() {
 			if node.cost(&request).is_none() { continue; }
@@ -77,6 +80,7 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 		latest: DirtyState,
 		oldest: Option<u64>, // None if everything before latest
 	) {
+		let _ = span!("streaming::GatherFulfiller::cancel");
 		let Some(streams) = self.streams.get_mut(params) else { return; };
 		let mut nodes = HashSet::new();
 		streams.retain(|_, (allowed_tick, stream_nodes)| {
@@ -104,11 +108,13 @@ pub struct DataPasser<'w, 's, DT: DataType> {
 impl<DT: DataType> DataPasser<'_, '_, DT> {
 	// Only from a node that was asked for a part of the stream, until it finished its part
 	pub fn push(&mut self, source_entity: Entity, stream_id: StreamId, params: &DT::Params, dirty_state: DirtyState, data: DT::Data) {
+		let _ = span!("streaming::GatherDataPasser::push");
 		if !self.gather.is_streaming(source_entity, stream_id, params) { return; }
 		self.storage.push(&mut self.storage_params, stream_id, dirty_state, data);
 	}
 	// The stream is finished when every node finished its part
 	pub fn finish(&mut self, source_entity: Entity, stream_id: StreamId, params: &DT::Params) {
+		let _ = span!("streaming::GatherDataPasser::finish");
 		if self.gather.finish(source_entity, stream_id, params) != Some(true) { return; }
 		self.storage.finish(&mut self.storage_params, stream_id);
 	}
@@ -129,6 +135,7 @@ impl<DT: DataType> DataDirtier<'_, '_, DT> {
 		self.bile_state_tick.current_tick()
 	}
 	pub fn mark_dirty(&mut self, params: &DT::Params, last_clean_tick: u64, diff: Option<&DT::Diff>) {
+		let _ = span!("streaming::GatherDataDirtier::mark_dirty");
 		self.storage.dirty_data(&mut self.storage_params, params, last_clean_tick, diff);
 	}
 }
