@@ -1,6 +1,5 @@
-use std::collections::{HashMap, HashSet};
-
 use bile_tiles::TileKeySet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::TileClassKey;
 
@@ -8,8 +7,8 @@ use crate::TileClassKey;
 #[derive(Debug, Default)]
 pub(crate) struct Coverage {
 	pending: TileKeySet<TileClassKey>,
-	replacements_by_source: HashMap<TileClassKey, HashSet<TileClassKey>>,
-	sources_by_replacement: HashMap<TileClassKey, HashSet<TileClassKey>>,
+	replacements_by_source: FxHashMap<TileClassKey, FxHashSet<TileClassKey>>,
+	sources_by_replacement: FxHashMap<TileClassKey, FxHashSet<TileClassKey>>,
 }
 
 impl Coverage {
@@ -60,7 +59,7 @@ impl Coverage {
 			return Vec::new();
 		}
 
-		let mut replacements = HashSet::new();
+		let mut replacements = FxHashSet::default();
 		self.pending.for_each_overlapping(tile_key.tile_key.region, |candidate| {
 			if candidate != tile_key { replacements.insert(candidate); }
 		});
@@ -84,7 +83,8 @@ impl Coverage {
 	}
 
 	fn apply_satisfied(&mut self, key: TileClassKey) -> Vec<TileClassKey> {
-		let mut satisfied = HashSet::from([key]);
+		let mut satisfied = FxHashSet::default();
+		satisfied.insert(key);
 		let mut pending = vec![key];
 		let mut removable = Vec::new();
 
@@ -117,7 +117,7 @@ impl Coverage {
 		self.only_unwanted(removable)
 	}
 
-	fn detach_source(&mut self, source: TileClassKey) -> Option<HashSet<TileClassKey>> {
+	fn detach_source(&mut self, source: TileClassKey) -> Option<FxHashSet<TileClassKey>> {
 		let replacements = self.replacements_by_source.remove(&source)?;
 		for replacement in &replacements {
 			let Some(sources) = self.sources_by_replacement.get_mut(replacement) else { continue };
@@ -130,7 +130,7 @@ impl Coverage {
 	}
 
 	fn only_unwanted(&self, tiles: Vec<TileClassKey>) -> Vec<TileClassKey> {
-		let mut seen = HashSet::new();
+		let mut seen = FxHashSet::default();
 		tiles.into_iter().filter(|key| !self.pending.contains(*key) && seen.insert(*key)).collect()
 	}
 }
