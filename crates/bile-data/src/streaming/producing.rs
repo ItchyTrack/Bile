@@ -28,7 +28,7 @@ impl<DT: DataType> DynParam<FulfillerParams<DT>> for FulfillerSystemParams<DT> {
 fn best_node<DT: DataType>(producing_nodes: &Query<(Entity, One<&'static mut dyn ProducingNodeAPI<DT>>)>, request: &Request<DT>) -> Option<(f32, Entity)> {
 	let _ = span!("streaming::FulfillerBookkeeping::best_node");
 	producing_nodes.iter().filter_map(|(entity, node)| {
-		let _ = span("node_cost");
+		let _ = span!("node_cost");
 		Some((node.cost(request)?, entity))
 	}).min_by(|a, b| a.0.total_cmp(&b.0))
 }

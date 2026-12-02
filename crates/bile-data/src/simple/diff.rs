@@ -68,7 +68,7 @@ impl<DT: DataType> DiffFulfiller<DT> {
 		let applying = self.applying.get(&request.params);
 		diff_applying_nodes.iter().filter(|(_, entity)| applying.is_none_or(|applying| !applying.contains_key(entity)))
 			.filter_map(|(node, entity)| {
-				let _ = span("node_cost");
+				let _ = span!("node_cost");
 				Some((node.diff_cost(request, diffs)?, entity))
 			}).min_by(|a, b| a.0.total_cmp(&b.0))
 	}
