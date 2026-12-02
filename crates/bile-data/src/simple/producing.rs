@@ -27,7 +27,10 @@ impl<DT: DataType> DynParam<FulfillerParams<DT>> for FulfillerSystemParams<DT> {
 // None if no node can fulfill the request
 fn best_node<DT: DataType>(producing_nodes: &Query<(Entity, One<&'static mut dyn ProducingNodeAPI<DT>>)>, request: &Request<DT>) -> Option<(f32, Entity)> {
 	let _ = span!("simple::FulfillerBookkeeping::best_node");
-	producing_nodes.iter().filter_map(|(entity, node)| Some((node.cost(request)?, entity))).min_by(|a, b| a.0.total_cmp(&b.0))
+	producing_nodes.iter().filter_map(|(entity, node)| {
+		let _ = span!("node_cost");
+		Some((node.cost(request)?, entity))
+	}).min_by(|a, b| a.0.total_cmp(&b.0))
 }
 
 // The dirty states that were requested and no data satisfied yet, and the freshest of the dirty states the last data satisfied

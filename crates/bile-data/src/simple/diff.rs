@@ -67,7 +67,10 @@ impl<DT: DataType> DiffFulfiller<DT> {
 	fn best_node(&self, diff_applying_nodes: &DiffApplyingNodes<DT>, request: &Request<DT>, diffs: &[DT::Diff]) -> Option<(f32, Entity)> {
 		let applying = self.applying.get(&request.params);
 		diff_applying_nodes.iter().filter(|(_, entity)| applying.is_none_or(|applying| !applying.contains_key(entity)))
-			.filter_map(|(node, entity)| Some((node.diff_cost(request, diffs)?, entity))).min_by(|a, b| a.0.total_cmp(&b.0))
+			.filter_map(|(node, entity)| {
+				let _ = span("node_cost");
+				Some((node.diff_cost(request, diffs)?, entity))
+			}).min_by(|a, b| a.0.total_cmp(&b.0))
 	}
 	// If the node was asked for the data and that was not cancelled
 	fn applied(&mut self, source_entity: Entity, params: &DT::Params) -> bool {
