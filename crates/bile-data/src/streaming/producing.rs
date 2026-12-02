@@ -12,7 +12,7 @@ use super::api::{DynFulfillerParams, DynStorageFulfillerParams, FulfillerAPI, Fu
 pub trait ProducingNodeAPI<DT: DataType> {
 	fn cost(&self, request: &Request<DT>) -> Option<f32>;
 	fn request(&mut self, stream_id: StreamId, request: Request<DT>);
-	fn cancel(&mut self, params: &DT::Params, latest: DirtyState,oldest: Option<u64>);
+	fn cancel(&mut self, params: &DT::Params, latest: DirtyState, oldest: Option<u64>);
 }
 
 // ============================ Fulfiller ============================
