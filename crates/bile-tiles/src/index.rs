@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::hash_map::Entry;
 use std::fmt::Debug;
 use std::hash::Hash;
 
 use bevy::prelude::*;
 use bile_math::NonZeroRegion;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::TileKey;
 
@@ -248,14 +248,14 @@ impl TileIndexKey for TileKey {
 
 #[derive(Debug, Clone)]
 pub struct TileKeyMap<V, K: TileIndexKey = TileKey> {
-	map: HashMap<K, V>,
+	map: FxHashMap<K, V>,
 	index: TileIndex<K>,
 }
 
 impl<V, K: TileIndexKey> Default for TileKeyMap<V, K> {
 	fn default() -> Self {
 		Self {
-			map: HashMap::new(),
+			map: FxHashMap::default(),
 			index: TileIndex::default(),
 		}
 	}
@@ -301,14 +301,14 @@ impl<V, K: TileIndexKey> TileKeyMap<V, K> {
 
 #[derive(Debug, Clone)]
 pub struct TileKeySet<K: TileIndexKey = TileKey> {
-	map: HashSet<K>,
+	map: FxHashSet<K>,
 	index: TileIndex<K>,
 }
 
 impl<K: TileIndexKey> Default for TileKeySet<K> {
 	fn default() -> Self {
 		Self {
-			map: HashSet::new(),
+			map: FxHashSet::default(),
 			index: TileIndex::default(),
 		}
 	}

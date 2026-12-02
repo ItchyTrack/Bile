@@ -1,8 +1,9 @@
-use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::collections::hash_map::Entry;
 
 use bevy::prelude::*;
 use bile_math::NonZeroRegion;
 use bile_tiles::TileIndex;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{coverage::Coverage, TileClassKey};
 
@@ -18,9 +19,9 @@ impl TileResolution {
 
 #[derive(Debug, Default)]
 pub(crate) struct TileLifecycle {
-	desired: HashSet<TileClassKey>,
+	desired: FxHashSet<TileClassKey>,
 	desired_index: TileIndex<TileClassKey>,
-	entries: HashMap<TileClassKey, TileResolution>,
+	entries: FxHashMap<TileClassKey, TileResolution>,
 	coverage: Coverage,
 }
 
