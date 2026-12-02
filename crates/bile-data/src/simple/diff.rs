@@ -2,6 +2,7 @@ use std::{collections::HashMap, marker::PhantomData};
 
 use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
 use bevy_trait_query::{One, RegisterExt};
+use tracy_client::span;
 
 use crate::{DirtyState, cancel_range::in_cancel_range, dyn_system_params::{DynParam, RegisterDynParam}, setup::{DataType, Request}};
 use super::api::{DynFulfillerParams, DynStorageFulfillerParams, FulfillerParams, StorageFulfillerAPI};
