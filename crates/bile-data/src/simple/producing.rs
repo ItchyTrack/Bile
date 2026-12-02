@@ -2,6 +2,7 @@ use std::{collections::{BTreeSet, HashMap}, marker::PhantomData};
 
 use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
 use bevy_trait_query::{One, RegisterExt};
+use tracy_client::span;
 
 use crate::{btree_drain, cancel_range::{cancel_range, in_cancel_range, unheld_ranges}, DataType, DirtyState, Request, StateTick, dyn_system_params::{DynParam, RegisterDynParam}};
 use super::api::{DynFulfillerParams, DynStorageFulfillerParams, FulfillerAPI, FulfillerParams, StorageFulfillerAPI};
@@ -25,6 +26,7 @@ impl<DT: DataType> DynParam<FulfillerParams<DT>> for FulfillerSystemParams<DT> {
 
 // None if no node can fulfill the request
 fn best_node<DT: DataType>(producing_nodes: &Query<(Entity, One<&'static mut dyn ProducingNodeAPI<DT>>)>, request: &Request<DT>) -> Option<(f32, Entity)> {
+	let _ = span!("simple::FulfillerBookkeeping::best_node");
 	producing_nodes.iter().filter_map(|(entity, node)| Some((node.cost(request)?, entity))).min_by(|a, b| a.0.total_cmp(&b.0))
 }
 
@@ -43,6 +45,7 @@ impl<DT: DataType> FulfillerAPI<DT> for FulfillerBookkeeping<DT> {
 		fulfiller_params: &mut DynFulfillerParams<DT>,
 		request: &Request<DT>,
 	) -> Option<f32> {
+		let _ = span!("simple::FulfillerBookkeeping::cost");
 		best_node(&fulfiller_params.get::<FulfillerSystemParams<DT>>(), request).map(|(cost, _)| cost)
 	}
 
@@ -51,6 +54,7 @@ impl<DT: DataType> FulfillerAPI<DT> for FulfillerBookkeeping<DT> {
 		fulfiller_params: &mut DynFulfillerParams<DT>,
 		request: Request<DT>,
 	) {
+		let _ = span!("simple::FulfillerBookkeeping::request");
 		let mut producing_nodes = fulfiller_params.get::<FulfillerSystemParams<DT>>();
 		let Some((_, entity)) = best_node(&producing_nodes, &request) else { return; };
 		let (storage, nodes) = self.asked.entry(request.params.clone()).or_default();
@@ -66,6 +70,7 @@ impl<DT: DataType> FulfillerAPI<DT> for FulfillerBookkeeping<DT> {
 		latest: DirtyState,
 		oldest: Option<u64>, // None if everything before latest
 	) {
+		let _ = span!("simple::FulfillerBookkeeping::cancel");
 		let Some(((waiting, used), nodes)) = self.asked.get_mut(params) else { return; };
 		btree_drain::set_drain_range(waiting, cancel_range(latest, oldest));
 		if used.is_some_and(|used| in_cancel_range(used, latest, oldest)) { *used = None; }
@@ -101,6 +106,7 @@ pub struct DataPasser<'w, 's, DT: DataType> {
 
 impl<DT: DataType> DataPasser<'_, '_, DT> {
 	pub fn pass_data(&mut self, source_entity: Entity, params: &DT::Params, dirty_state: DirtyState, data: DT::Data) {
+		let _ = span!("simple::DataPasser::pass_data");
 		// Only from the nodes that were asked for the data
 		let Some((storage, nodes)) = self.fulfiller.asked.get_mut(params) else { return; };
 		let Some(node) = nodes.get_mut(&source_entity) else { return; };
@@ -126,6 +132,7 @@ impl<DT: DataType> DataDirtier<'_, '_, DT> {
 		self.bile_state_tick.current_tick()
 	}
 	pub fn mark_dirty(&mut self, params: &DT::Params, last_clean_tick: u64, diff: Option<&DT::Diff>) {
+		let _ = span!("simple::DataDirtier::dirty_data");
 		self.storage.dirty_data(&mut self.storage_params, params, last_clean_tick, diff);
 	}
 }

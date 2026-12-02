@@ -2,6 +2,7 @@ use std::{collections::{HashMap, HashSet}, marker::PhantomData};
 
 use bevy::prelude::*;
 use bevy_trait_query::{One, RegisterExt};
+use tracy_client::span;
 
 use crate::{DataType, DirtyState, Request, cancel_range::{in_cancel_range, unheld_ranges}, dyn_system_params::{DynParam, RegisterDynParam}};
 use super::api::{DynFulfillerParams, DynRequesterParams, DynStorageFulfillerParams, DynStorageRequesterParams, FulfillerAPI, RequesterAPI, StorageFulfillerAPI, StorageFulfillerParams, StorageRequesterAPI, StorageRequesterParams, StreamId};
@@ -40,6 +41,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		requester: Entity,
 		request: Request<DT>,
 	) -> StreamId {
+		let _ = span!("streaming::Storage::request");
 		let streams = self.streams.entry(request.params.clone()).or_default();
 		if let Some((&stream_id, (_, requesters, _))) = streams.iter_mut().find(|(_, (allowed_tick, _, passed))| *allowed_tick == request.allowed_tick && !passed) {
 			requesters.insert(requester);
@@ -67,6 +69,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		latest: DirtyState,
 		oldest: Option<u64>, // None if everything before latest
 	) {
+		let _ = span!("streaming::Storage::cancel");
 		let Some(streams) = self.streams.get_mut(params) else { return; };
 		let mut cancelled = Vec::new();
 		streams.retain(|stream_id, (allowed_tick, requesters, _)| {
@@ -95,6 +98,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		dirty_state: DirtyState,
 		data: DT::Data,
 	) {
+		let _ = span!("streaming::Storage::push");
 		let Some(params) = self.stream_params.get(&stream_id) else { return; };
 		let Some((_, requesters, passed)) = self.streams.get_mut(params).and_then(|streams| streams.get_mut(&stream_id)) else { return; };
 		*passed = true;
@@ -109,6 +113,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		storage_params: &mut DynStorageFulfillerParams<DT>,
 		stream_id: StreamId,
 	) {
+		let _ = span!("streaming::Storage::finish");
 		let Some(params) = self.stream_params.get(&stream_id) else { return; };
 		let Some((_, requesters, passed)) = self.streams.get_mut(params).and_then(|streams| streams.get_mut(&stream_id)) else { return; };
 		*passed = true;
@@ -125,6 +130,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		last_clean_tick: u64,
 		diff: Option<&DT::Diff>,
 	) {
+		let _ = span!("streaming::Storage::dirty_data");
 		let Some(streams) = self.streams.get(params) else { return; };
 		// Only the requesters that got something, once
 		let requesters: HashSet<Entity> = streams.values().filter(|(_, _, passed)| *passed).flat_map(|(_, requesters, _)| requesters.iter().copied()).collect();
