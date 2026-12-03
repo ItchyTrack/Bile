@@ -1,7 +1,6 @@
-use std::collections::{HashMap, HashSet};
-
 use bevy::{ecs::component::{ComponentId, ComponentIdFor}, prelude::*};
 use bile_components::{ComponentData, ComponentResolved, WantCommands};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::TileKey;
 
@@ -15,10 +14,10 @@ pub struct TileClassReady {
 
 #[derive(Debug, Component, Default)]
 pub struct DesiredComponents {
-	classes: HashMap<ComponentId, u32>,
-	components_by_class: HashMap<ComponentId, HashMap<ComponentId, u32>>,
-	finished_components: HashSet<ComponentId>,
-	ready_classes: HashSet<ComponentId>,
+	classes: FxHashMap<ComponentId, u32>,
+	components_by_class: FxHashMap<ComponentId, FxHashMap<ComponentId, u32>>,
+	finished_components: FxHashSet<ComponentId>,
+	ready_classes: FxHashSet<ComponentId>,
 }
 
 pub trait DesireForClass {
@@ -118,7 +117,7 @@ impl DesiredComponents {
 		};
 		false
 	}
-	pub(crate) fn get_classes(&self) -> &HashMap<ComponentId, u32> {
+	pub(crate) fn get_classes(&self) -> &FxHashMap<ComponentId, u32> {
 		&self.classes
 	}
 	fn class_ready(&self, class_id: ComponentId) -> bool {

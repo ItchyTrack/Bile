@@ -1,7 +1,8 @@
-use std::{collections::{HashMap, HashSet}, marker::PhantomData};
+use std::marker::PhantomData;
 
 use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
 use bevy_trait_query::{One, RegisterExt};
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracy_client::span;
 
 use crate::{DataType, DirtyState, Request, StateTick, cancel_range::in_cancel_range, dyn_system_params::{DynParam, RegisterDynParam}};
@@ -28,11 +29,11 @@ impl<DT: DataType> DynParam<FulfillerParams<DT>> for GatherSystemParams<DT> {
 // Every node that can is asked and streams its part into the same stream, which is finished when all of them finished
 #[derive(Resource)]
 pub struct GatherFulfiller<DT: DataType> {
-	streams: HashMap<DT::Params, HashMap<StreamId, (DirtyState, HashMap<Entity, bool>)>>, // Params -> Stream -> The allowed tick it was requested with, and its nodes with if they still stream
+	streams: FxHashMap<DT::Params, FxHashMap<StreamId, (DirtyState, FxHashMap<Entity, bool>)>>, // Params -> Stream -> The allowed tick it was requested with, and its nodes with if they still stream
 }
 
 impl<DT: DataType> Default for GatherFulfiller<DT> {
-	fn default() -> Self { Self { streams: HashMap::default() } }
+	fn default() -> Self { Self { streams: FxHashMap::default() } }
 }
 
 impl<DT: DataType> GatherFulfiller<DT> {
@@ -65,7 +66,7 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 		request: Request<DT>,
 	) {
 		let _ = span!("streaming::GatherFulfiller::request");
-		let mut nodes = HashMap::new();
+		let mut nodes = FxHashMap::default();
 		for (entity, mut node) in &mut fulfiller_params.get::<GatherSystemParams<DT>>() {
 			if node.cost(&request).is_none() { continue; }
 			node.request(stream_id, request.clone());
@@ -82,7 +83,7 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 	) {
 		let _ = span!("streaming::GatherFulfiller::cancel");
 		let Some(streams) = self.streams.get_mut(params) else { return; };
-		let mut nodes = HashSet::new();
+		let mut nodes = FxHashSet::default();
 		streams.retain(|_, (allowed_tick, stream_nodes)| {
 			if !in_cancel_range(*allowed_tick, latest, oldest) { return true; }
 			nodes.extend(stream_nodes.keys().copied());
