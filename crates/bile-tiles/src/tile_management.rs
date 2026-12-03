@@ -37,7 +37,7 @@ impl TileInstances {
 
 	pub fn remove_class(&mut self, tile_key: TileKey, class: ComponentId) {
 		let Some(classes) = self.tile_class_additions.get_mut(&tile_key) else {
-			self.tile_class_additions.insert(tile_key, { let mut out = FxHashMap::default(); out.insert(class, -11); out });
+			self.tile_class_additions.insert(tile_key, { let mut out = FxHashMap::default(); out.insert(class, -1); out });
 			return;
 		};
 
