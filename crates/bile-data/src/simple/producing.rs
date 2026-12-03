@@ -1,7 +1,8 @@
-use std::{collections::{BTreeSet, HashMap}, marker::PhantomData};
+use std::{collections::BTreeSet, marker::PhantomData};
 
 use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
 use bevy_trait_query::{One, RegisterExt};
+use rustc_hash::FxHashMap;
 use tracy_client::span;
 
 use crate::{btree_drain, cancel_range::{cancel_range, in_cancel_range, unheld_ranges}, DataType, DirtyState, Request, StateTick, dyn_system_params::{DynParam, RegisterDynParam}};
@@ -39,7 +40,7 @@ type Asked = (BTreeSet<DirtyState>, Option<DirtyState>);
 #[derive(Resource)]
 pub struct FulfillerBookkeeping<DT: DataType> {
 	this_entity: Entity,
-	asked: HashMap<DT::Params, (Asked, HashMap<Entity, Asked>)>, // Params -> What the storage asked for, Producing node -> What it was asked for
+	asked: FxHashMap<DT::Params, (Asked, FxHashMap<Entity, Asked>)>, // Params -> What the storage asked for, Producing node -> What it was asked for
 }
 
 impl<DT: DataType> FulfillerAPI<DT> for FulfillerBookkeeping<DT> {
@@ -150,7 +151,7 @@ impl BileRegisterSimpleProducer for App {
 	where DT: DataType, C: Component + ProducingNodeAPI<DT>,
 	{
 		if !self.world().contains_resource::<FulfillerBookkeeping<DT>>() {
-			self.insert_resource(FulfillerBookkeeping::<DT> { this_entity: Entity::PLACEHOLDER, asked: HashMap::default() });
+			self.insert_resource(FulfillerBookkeeping::<DT> { this_entity: Entity::PLACEHOLDER, asked: FxHashMap::default() });
 			self.world_mut().resource_mut::<FulfillerBookkeeping<DT>>().this_entity = self.world().resource_entity::<FulfillerBookkeeping<DT>>().expect("It was just inserted");
 		}
 		self.register_component_as::<dyn ProducingNodeAPI<DT>, C>()

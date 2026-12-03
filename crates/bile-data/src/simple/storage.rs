@@ -1,6 +1,7 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::marker::PhantomData;
 
+use rustc_hash::FxHashMap;
 use tracy_client::span;
 
 use bevy::{ecs::system::SystemParam, prelude::*};
@@ -15,14 +16,14 @@ use super::diff::DiffFulfillerAPI;
 
 // The bookkeeping of the requests a storage got, for any storage to use
 pub struct StorageRequests<DT: DataType> {
-	requests: HashMap<DT::Params, Requests<DT>>,
+	requests: FxHashMap<DT::Params, Requests<DT>>,
 	applied: Vec<DT::Params>, // The diffs were applied right away, the requesters that wait get the data in the PassData stage
 	fell_short: Vec<Request<DT>>, // What the data of a diff applier is too old for, they are requested again in the Request stage
 }
 
 struct Requests<DT: DataType> {
-	requesters: HashMap<Entity, (BTreeSet<DirtyState>, Option<DirtyState>)>, // Requester -> The dirty states it waits for, and the wanted dirty state it uses
-	fulfillers: HashMap<Entity, (BTreeSet<DirtyState>, Option<DirtyState>)>, // Fulfiller -> What was passed on to it that no data of it satisfied yet, and the freshest of that its last data satisfied. It keeps that.
+	requesters: FxHashMap<Entity, (BTreeSet<DirtyState>, Option<DirtyState>)>, // Requester -> The dirty states it waits for, and the wanted dirty state it uses
+	fulfillers: FxHashMap<Entity, (BTreeSet<DirtyState>, Option<DirtyState>)>, // Fulfiller -> What was passed on to it that no data of it satisfied yet, and the freshest of that its last data satisfied. It keeps that.
 	diffing: Option<(Entity, Option<DirtyState>, Vec<(u64, Option<DT::Diff>)>)>, // The diff fulfiller that passes the data later, what it was asked for (None if newer data replaced what it works on), and the dirties it was given
 	dirties: Option<Vec<(u64, Option<DT::Diff>)>>, // Every other dirty the stored data lacks, by tick. None if that is not known
 	source: Option<Entity>, // The fulfiller the stored data came from. It keeps something, or its nodes would drop data that is still used.
@@ -31,11 +32,11 @@ struct Requests<DT: DataType> {
 }
 
 impl<DT: DataType> Default for StorageRequests<DT> {
-	fn default() -> Self { Self { requests: HashMap::default(), applied: Vec::new(), fell_short: Vec::new() } }
+	fn default() -> Self { Self { requests: FxHashMap::default(), applied: Vec::new(), fell_short: Vec::new() } }
 }
 
 impl<DT: DataType> Default for Requests<DT> {
-	fn default() -> Self { Self { requesters: HashMap::default(), fulfillers: HashMap::default(), diffing: None, dirties: None, source: None, has_below: 0, applied_through: None } }
+	fn default() -> Self { Self { requesters: FxHashMap::default(), fulfillers: FxHashMap::default(), diffing: None, dirties: None, source: None, has_below: 0, applied_through: None } }
 }
 
 impl<DT: DataType> StorageRequests<DT> {
@@ -286,12 +287,12 @@ impl<DT: DataType> DynParam<StorageFulfillerParams<DT>> for StorageFulfillerSyst
 
 #[derive(Resource)]
 pub struct Storage<DT: DataType> {
-	data: HashMap<DT::Params, (DirtyState, Option<DT::Data>)>,
+	data: FxHashMap<DT::Params, (DirtyState, Option<DT::Data>)>,
 	requests: StorageRequests<DT>,
 }
 
 impl<DT: DataType> Default for Storage<DT> {
-	fn default() -> Self { Self { data: HashMap::default(), requests: StorageRequests::default() } }
+	fn default() -> Self { Self { data: FxHashMap::default(), requests: StorageRequests::default() } }
 }
 
 impl<DT: DataType> Storage<DT> {

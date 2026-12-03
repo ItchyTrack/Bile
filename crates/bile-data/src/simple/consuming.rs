@@ -1,7 +1,8 @@
-use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, marker::PhantomData, ops::RangeBounds};
+use std::{collections::{BTreeMap, BTreeSet}, marker::PhantomData, ops::RangeBounds};
 
 use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
 use bevy_trait_query::{One, RegisterExt};
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracy_client::span;
 
 use crate::{btree_drain, cancel_range::{cancel_range, in_cancel_range, unheld_ranges}, DataType, DirtyState, Request, dyn_system_params::{DynParam, RegisterDynParam}};
@@ -26,8 +27,8 @@ impl<DT: DataType> DynParam<RequesterParams<DT>> for RequesterSystemParams<DT> {
 #[derive(Resource)]
 pub struct RequesterBookkeeping<DT: DataType> {
 	self_entity: Entity,
-	waiting: HashMap<DT::Params, (HashMap<Entity, BTreeSet<DirtyState>>, BTreeMap<DirtyState, HashSet<Entity>>)>,
-	usages: HashMap<DT::Params, HashMap<Entity, DirtyState>>, // Params -> Consuming node -> Wanted dirty state
+	waiting: FxHashMap<DT::Params, (FxHashMap<Entity, BTreeSet<DirtyState>>, BTreeMap<DirtyState, FxHashSet<Entity>>)>,
+	usages: FxHashMap<DT::Params, FxHashMap<Entity, DirtyState>>, // Params -> Consuming node -> Wanted dirty state
 }
 
 impl<DT: DataType> RequesterBookkeeping<DT> {
@@ -63,7 +64,7 @@ impl<DT: DataType> RequesterAPI<DT> for RequesterBookkeeping<DT> {
 		let Some(waiting) = self.waiting.get_mut(params) else { return; };
 		let mut consuming_nodes = requester_params.get::<RequesterSystemParams<DT>>();
 		// A node gets the data once, for the freshest of its requests it satisfies
-		let mut satisfied = HashMap::<Entity, DirtyState>::new();
+		let mut satisfied = FxHashMap::<Entity, DirtyState>::default();
 		for (wanted_dirty_state, entities) in btree_drain::drain_range(&mut waiting.1, ..=dirty_state) {
 			for entity in entities {
 				let entity_waiting = waiting.0.get_mut(&entity).expect("It was in waiting.1 and so should be in waiting.0");
@@ -149,7 +150,7 @@ impl BileRegisterSimpleConsumer for App {
 	where DT: DataType, C: Component + ConsumingNodeAPI<DT>,
 	{
 		if !self.world().contains_resource::<RequesterBookkeeping<DT>>() {
-			self.insert_resource(RequesterBookkeeping::<DT> { self_entity: Entity::PLACEHOLDER, waiting: HashMap::default(), usages: HashMap::default() });
+			self.insert_resource(RequesterBookkeeping::<DT> { self_entity: Entity::PLACEHOLDER, waiting: FxHashMap::default(), usages: FxHashMap::default() });
 			self.world_mut().resource_mut::<RequesterBookkeeping<DT>>().self_entity = self.world().resource_entity::<RequesterBookkeeping<DT>>().expect("It was just inserted");
 		}
 		self.register_component_as::<dyn ConsumingNodeAPI<DT>, C>()
