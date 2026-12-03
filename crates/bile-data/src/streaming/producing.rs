@@ -1,7 +1,8 @@
-use std::{collections::{HashMap, HashSet}, marker::PhantomData};
+use std::marker::PhantomData;
 
 use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
 use bevy_trait_query::{One, RegisterExt};
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracy_client::span;
 
 use crate::{DataType, DirtyState, Request, StateTick, cancel_range::in_cancel_range, dyn_system_params::{DynParam, RegisterDynParam}};
@@ -36,11 +37,11 @@ fn best_node<DT: DataType>(producing_nodes: &Query<(Entity, One<&'static mut dyn
 // The cheapest node streams the data
 #[derive(Resource)]
 pub struct FulfillerBookkeeping<DT: DataType> {
-	asked: HashMap<DT::Params, HashMap<StreamId, (DirtyState, Entity, bool)>>, // Params -> Stream -> The allowed tick it was requested with, the node that streams it, and if it still streams
+	asked: FxHashMap<DT::Params, FxHashMap<StreamId, (DirtyState, Entity, bool)>>, // Params -> Stream -> The allowed tick it was requested with, the node that streams it, and if it still streams
 }
 
 impl<DT: DataType> Default for FulfillerBookkeeping<DT> {
-	fn default() -> Self { Self { asked: HashMap::default() } }
+	fn default() -> Self { Self { asked: FxHashMap::default() } }
 }
 
 impl<DT: DataType> FulfillerAPI<DT> for FulfillerBookkeeping<DT> {
@@ -73,7 +74,7 @@ impl<DT: DataType> FulfillerAPI<DT> for FulfillerBookkeeping<DT> {
 	) {
 		let _ = span!("streaming::FulfillerBookkeeping::cancel");
 		let Some(streams) = self.asked.get_mut(params) else { return; };
-		let mut nodes = HashSet::new();
+		let mut nodes = FxHashSet::default();
 		streams.retain(|_, &mut (allowed_tick, entity, _)| {
 			if !in_cancel_range(allowed_tick, latest, oldest) { return true; }
 			nodes.insert(entity);

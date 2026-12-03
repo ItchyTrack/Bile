@@ -1,7 +1,4 @@
-use std::{
-	collections::{HashMap, HashSet},
-	marker::PhantomData,
-};
+use std::marker::PhantomData;
 
 use bevy::{
 	ecs::component::{ComponentId, ComponentIdFor},
@@ -14,6 +11,7 @@ use bile_data::{
 	simple::api::{DynStorageFulfillerParams, DynStorageRequesterParams, StorageFulfillerAPI, StorageFulfillerParams, StorageRequesterAPI, StorageRequesterParams},
 	simple::storage::{Fulfillers, Fulfilling, Requesters, StorageRequests},
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 
 #[cfg(test)]
 mod tests;
@@ -30,7 +28,7 @@ pub struct ComponentResolved {
 
 #[derive(Resource, Default)]
 struct ComponentDataRegistry {
-	wants_by_component: HashMap<ComponentId, Vec<(ComponentId, fn(&mut EntityWorldMut))>>,
+	wants_by_component: FxHashMap<ComponentId, Vec<(ComponentId, fn(&mut EntityWorldMut))>>,
 }
 
 #[derive(Component)]
@@ -110,16 +108,16 @@ impl WantCommands for EntityCommands<'_> {
 #[derive(Resource)]
 pub struct ComponentStorage<DT: ComponentData> {
 	entity: Entity, // The resource entity, the storage knows the wants by it
-	entries: HashMap<DT::Params, Entry<DT>>,
+	entries: FxHashMap<DT::Params, Entry<DT>>,
 	requests: StorageRequests<DT>,
-	moved: HashSet<DT::Params>,       // the components are updated at the end of the bile update
-	unsatisfied: HashSet<DT::Params>, // they may want data that is not up to date
-	released: HashSet<DT::Params>,    // nothing wants them anymore, their request is cancelled next
+	moved: FxHashSet<DT::Params>,       // the components are updated at the end of the bile update
+	unsatisfied: FxHashSet<DT::Params>, // they may want data that is not up to date
+	released: FxHashSet<DT::Params>,    // nothing wants them anymore, their request is cancelled next
 }
 
 struct Entry<DT: ComponentData> {
-	wanting: HashSet<Entity>,
-	holders: HashSet<Entity>, // the wanting entities whose component is the data, or older data
+	wanting: FxHashSet<Entity>,
+	holders: FxHashSet<Entity>, // the wanting entities whose component is the data, or older data
 	stored: Option<(DirtyState, Location<DT>)>, // None until a node passed the data
 }
 
@@ -129,7 +127,7 @@ enum Location<DT: ComponentData> {
 }
 
 impl<DT: ComponentData> Default for Entry<DT> {
-	fn default() -> Self { Self { wanting: HashSet::default(), holders: HashSet::default(), stored: None } }
+	fn default() -> Self { Self { wanting: FxHashSet::default(), holders: FxHashSet::default(), stored: None } }
 }
 
 impl<DT: ComponentData> ComponentStorage<DT> {
@@ -379,11 +377,11 @@ impl AddComponentData for App {
 		self.world_mut().get_resource_or_init::<ComponentDataRegistry>().wants_by_component.entry(component).or_default().push((want, unwant::<DT>));
 		self.insert_resource(ComponentStorage::<DT> {
 			entity: Entity::PLACEHOLDER,
-			entries: HashMap::default(),
+			entries: FxHashMap::default(),
 			requests: StorageRequests::default(),
-			moved: HashSet::default(),
-			unsatisfied: HashSet::default(),
-			released: HashSet::default(),
+			moved: FxHashSet::default(),
+			unsatisfied: FxHashSet::default(),
+			released: FxHashSet::default(),
 		});
 		let entity = self.world().resource_entity::<ComponentStorage<DT>>().expect("It was just inserted");
 		self.world_mut().resource_mut::<ComponentStorage<DT>>().entity = entity;

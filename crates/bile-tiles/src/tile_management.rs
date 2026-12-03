@@ -1,15 +1,14 @@
-use std::collections::HashMap;
-
 use bevy::prelude::*;
 use bevy::ecs::component::ComponentId;
 use bile_components::WantCommands;
 use bile_math::NonZeroRegion;
+use rustc_hash::FxHashMap;
 
 use crate::{DesiredComponents, TileClassReady, TileKey, TileKeyMap};
 
 #[derive(Component, Default, Debug)]
 pub struct TileInstances {
-	tile_class_additions: HashMap<TileKey, HashMap<ComponentId, i32>>,
+	tile_class_additions: FxHashMap<TileKey, FxHashMap<ComponentId, i32>>,
 	added_classes: Vec<(TileKey, ComponentId)>,
 	key_to_entity: TileKeyMap<Entity>,
 }
@@ -18,7 +17,7 @@ impl TileInstances {
 	pub fn add_class(&mut self, tile_key: TileKey, class: ComponentId) {
 		self.added_classes.push((tile_key, class));
 		let Some(classes) = self.tile_class_additions.get_mut(&tile_key) else {
-			self.tile_class_additions.insert(tile_key, HashMap::from([(class, 1)]));
+			self.tile_class_additions.insert(tile_key, { let mut out = FxHashMap::default(); out.insert(class, 1); out });
 			return;
 		};
 
@@ -38,7 +37,7 @@ impl TileInstances {
 
 	pub fn remove_class(&mut self, tile_key: TileKey, class: ComponentId) {
 		let Some(classes) = self.tile_class_additions.get_mut(&tile_key) else {
-			self.tile_class_additions.insert(tile_key, HashMap::from([(class, -1)]));
+			self.tile_class_additions.insert(tile_key, { let mut out = FxHashMap::default(); out.insert(class, -11); out });
 			return;
 		};
 

@@ -1,7 +1,8 @@
-use std::{collections::{HashMap, HashSet}, marker::PhantomData};
+use std::marker::PhantomData;
 
 use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
 use bevy_trait_query::{One, RegisterExt};
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracy_client::span;
 
 use crate::{DataType, DirtyState, Request, cancel_range::{in_cancel_range, unheld_ranges}, dyn_system_params::{DynParam, RegisterDynParam}};
@@ -32,7 +33,7 @@ impl<DT: DataType> DynParam<RequesterParams<DT>> for RequesterSystemParams<DT> {
 #[derive(Resource)]
 pub struct RequesterBookkeeping<DT: DataType> {
 	this_entity: Entity,
-	streams: HashMap<DT::Params, HashMap<StreamId, (DirtyState, HashSet<Entity>, bool)>>, // Params -> Stream -> The allowed tick it was requested with, the consuming nodes on it, and if anything was passed on it
+	streams: FxHashMap<DT::Params, FxHashMap<StreamId, (DirtyState, FxHashSet<Entity>, bool)>>, // Params -> Stream -> The allowed tick it was requested with, the consuming nodes on it, and if anything was passed on it
 }
 
 impl<DT: DataType> RequesterAPI<DT> for RequesterBookkeeping<DT> {
@@ -75,7 +76,7 @@ impl<DT: DataType> RequesterAPI<DT> for RequesterBookkeeping<DT> {
 		let _ = span!("streaming::RequesterBookkeeping::dirty_data");
 		let Some(streams) = self.streams.get(params) else { return; };
 		// Only the nodes that got something, once
-		let nodes: HashSet<Entity> = streams.values().filter(|(_, _, passed)| *passed).flat_map(|(_, nodes, _)| nodes.iter().copied()).collect();
+		let nodes: FxHashSet<Entity> = streams.values().filter(|(_, _, passed)| *passed).flat_map(|(_, nodes, _)| nodes.iter().copied()).collect();
 		let mut consuming_nodes = requester_params.get::<RequesterSystemParams<DT>>();
 		for entity in nodes {
 			let Ok(mut node) = consuming_nodes.get_mut(entity) else { continue; };
@@ -89,7 +90,7 @@ impl<DT: DataType> Requester<'_, '_, DT> {
 		let _ = span!("streaming::Requester::request");
 		let (params, allowed_tick) = (request.params.clone(), request.allowed_tick);
 		let stream_id = self.storage.request(&mut self.storage_params, self.requester.this_entity, request);
-		let (_, nodes, _) = self.requester.streams.entry(params).or_default().entry(stream_id).or_insert_with(|| (allowed_tick, HashSet::new(), false));
+		let (_, nodes, _) = self.requester.streams.entry(params).or_default().entry(stream_id).or_insert_with(|| (allowed_tick, FxHashSet::default(), false));
 		nodes.insert(requester_node);
 		stream_id
 	}
@@ -122,7 +123,7 @@ impl BileRegisterStreamingConsumer for App {
 	where DT: DataType, C: Component + ConsumingNodeAPI<DT>,
 	{
 		if !self.world().contains_resource::<RequesterBookkeeping<DT>>() {
-			self.insert_resource(RequesterBookkeeping::<DT> { this_entity: Entity::PLACEHOLDER, streams: HashMap::default() });
+			self.insert_resource(RequesterBookkeeping::<DT> { this_entity: Entity::PLACEHOLDER, streams: FxHashMap::default() });
 			let entity = self.world().resource_entity::<RequesterBookkeeping<DT>>().expect("It was just inserted");
 			self.world_mut().resource_mut::<RequesterBookkeeping<DT>>().this_entity = entity;
 		}

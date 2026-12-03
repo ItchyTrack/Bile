@@ -1,7 +1,8 @@
-use std::{collections::HashMap, marker::PhantomData};
+use std::{marker::PhantomData};
 
 use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
 use bevy_trait_query::{One, RegisterExt};
+use rustc_hash::FxHashMap;
 use tracy_client::span;
 
 use crate::{DirtyState, cancel_range::in_cancel_range, dyn_system_params::{DynParam, RegisterDynParam}, setup::{DataType, Request}};
@@ -59,7 +60,7 @@ impl<DT: DataType> DynParam<FulfillerParams<DT>> for DiffFulfillerSystemParams<D
 #[derive(Resource)]
 pub struct DiffFulfiller<DT: DataType> {
 	this_entity: Entity,
-	applying: HashMap<DT::Params, HashMap<Entity, Option<DirtyState>>>, // Params -> Diff applying node -> The requested dirty state, None if that was cancelled
+	applying: FxHashMap<DT::Params, FxHashMap<Entity, Option<DirtyState>>>, // Params -> Diff applying node -> The requested dirty state, None if that was cancelled
 }
 
 impl<DT: DataType> DiffFulfiller<DT> {
@@ -114,7 +115,7 @@ impl<DT: DataType> DiffFulfillerAPI<DT> for DiffFulfiller<DT> {
 		oldest: Option<u64>, // None if everything before latest
 	) {
 		// A node can not be told to stop. So it is not asked again until it passes its data, which is dropped then.
-		for wanted in self.applying.get_mut(params).into_iter().flat_map(HashMap::values_mut) {
+		for wanted in self.applying.get_mut(params).into_iter().flat_map(FxHashMap::values_mut) {
 			if wanted.is_some_and(|wanted| in_cancel_range(wanted, latest, oldest)) { *wanted = None; }
 		}
 	}
@@ -148,7 +149,7 @@ impl BileRegisterDiff for App {
 	where DT: DataType, C: Component + DiffApplyingNode<DT>,
 	{
 		if !self.world().contains_resource::<DiffFulfiller<DT>>() {
-			self.insert_resource(DiffFulfiller::<DT> { this_entity: Entity::PLACEHOLDER, applying: HashMap::default() });
+			self.insert_resource(DiffFulfiller::<DT> { this_entity: Entity::PLACEHOLDER, applying: FxHashMap::default() });
 			self.world_mut().resource_mut::<DiffFulfiller<DT>>().this_entity = self.world().resource_entity::<DiffFulfiller<DT>>().expect("It was just inserted");
 		}
 		self.register_component_as::<dyn DiffApplyingNode<DT>, C>()

@@ -1,7 +1,8 @@
-use std::{collections::{HashMap, HashSet}, marker::PhantomData};
+use std::marker::PhantomData;
 
 use bevy::prelude::*;
 use bevy_trait_query::{One, RegisterExt};
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracy_client::span;
 
 use crate::{DataType, DirtyState, Request, cancel_range::{in_cancel_range, unheld_ranges}, dyn_system_params::{DynParam, RegisterDynParam}};
@@ -26,12 +27,12 @@ impl<DT: DataType> DynParam<StorageFulfillerParams<DT>> for StorageFulfillerSyst
 #[derive(Resource)]
 pub struct Storage<DT: DataType> {
 	next_stream_id: u64,
-	streams: HashMap<DT::Params, HashMap<StreamId, (DirtyState, HashSet<Entity>, bool)>>, // Params -> Stream -> The allowed tick it was requested with, its requesters, and if anything was passed on it
-	stream_params: HashMap<StreamId, DT::Params>, // The fulfillers pass by the stream alone
+	streams: FxHashMap<DT::Params, FxHashMap<StreamId, (DirtyState, FxHashSet<Entity>, bool)>>, // Params -> Stream -> The allowed tick it was requested with, its requesters, and if anything was passed on it
+	stream_params: FxHashMap<StreamId, DT::Params>, // The fulfillers pass by the stream alone
 }
 
 impl<DT: DataType> Default for Storage<DT> {
-	fn default() -> Self { Self { next_stream_id: 0, streams: HashMap::default(), stream_params: HashMap::default() } }
+	fn default() -> Self { Self { next_stream_id: 0, streams: FxHashMap::default(), stream_params: FxHashMap::default() } }
 }
 
 impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
@@ -49,7 +50,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		}
 		let stream_id = StreamId(self.next_stream_id);
 		self.next_stream_id += 1;
-		streams.insert(stream_id, (request.allowed_tick, HashSet::from([requester]), false));
+		streams.insert(stream_id, (request.allowed_tick, { let mut out = FxHashSet::default(); out.insert(requester); out }, false));
 		self.stream_params.insert(stream_id, request.params.clone());
 		let (mut fulfillers, mut fulfiller_params) = storage_params.get::<StorageRequesterSystemParams<DT>>();
 		let fulfiller = fulfillers.iter()
@@ -133,7 +134,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		let _ = span!("streaming::Storage::dirty_data");
 		let Some(streams) = self.streams.get(params) else { return; };
 		// Only the requesters that got something, once
-		let requesters: HashSet<Entity> = streams.values().filter(|(_, _, passed)| *passed).flat_map(|(_, requesters, _)| requesters.iter().copied()).collect();
+		let requesters: FxHashSet<Entity> = streams.values().filter(|(_, _, passed)| *passed).flat_map(|(_, requesters, _)| requesters.iter().copied()).collect();
 		let (mut requester_apis, mut requester_params) = storage_params.get::<StorageFulfillerSystemParams<DT>>();
 		for requester in requesters {
 			let Ok(mut requester) = requester_apis.get_mut(requester) else { continue; };
