@@ -103,8 +103,8 @@ impl<DT: DataType> StorageRequests<DT> {
 		Some(dirty_state)
 	}
 	// New data of the fulfiller was stored. Returns the requesters that waited for something it satisfies
-	pub fn pass_data(&mut self, fulfiller: Entity, params: &DT::Params, dirty_state: DirtyState) -> Vec<Entity> {
-		let Some(requests) = self.requests.get_mut(params) else { return Vec::new(); };
+	pub fn pass_data(&mut self, fulfiller: Entity, params: &DT::Params, dirty_state: DirtyState) -> Option<impl Iterator<Item = Entity> + '_> {
+		let requests = self.requests.get_mut(params)?;
 		// Not for what a diff applier passed, that is still the data of the fulfiller it came from
 		if requests.fulfillers.contains_key(&fulfiller) {
 			requests.source = Some(fulfiller);
@@ -128,23 +128,23 @@ impl<DT: DataType> StorageRequests<DT> {
 		self.satisfied(params, dirty_state)
 	}
 	// Returns the requesters that waited for something the stored data satisfies
-	pub fn satisfied(&mut self, params: &DT::Params, dirty_state: DirtyState) -> Vec<Entity> {
-		let Some(requests) = self.requests.get_mut(params) else { return Vec::new(); };
+	pub fn satisfied(&mut self, params: &DT::Params, dirty_state: DirtyState) -> Option<impl Iterator<Item = Entity> + '_> {
+		let requests = self.requests.get_mut(params)?;
 		// The freshest request of a requester the data satisfies is what it uses
-		requests.requesters.iter_mut().filter_map(|(&requester, (waiting, usage))| {
+		Some(requests.requesters.iter_mut().filter_map(move |(&requester, (waiting, usage))| {
 			*usage = Some(*btree_drain::set_drain_range(waiting, ..=dirty_state).last()?);
 			Some(requester)
-		}).collect()
+		}))
 	}
 	// Returns the requesters that hold the data
-	pub fn dirty_data(&mut self, params: &DT::Params, last_clean_tick: u64, diff: Option<&DT::Diff>) -> Vec<Entity> {
-		let Some(requests) = self.requests.get_mut(params) else { return Vec::new(); };
+	pub fn dirty_data(&mut self, params: &DT::Params, last_clean_tick: u64, diff: Option<&DT::Diff>) -> Option<impl Iterator<Item = Entity> + '_> {
+		let requests = self.requests.get_mut(params)?;
 		if let Some(dirties) = &mut requests.dirties && last_clean_tick >= requests.has_below {
 			// A diff can not be applied after a newer one
 			let diff = diff.filter(|_| requests.applied_through.is_none_or(|applied_through| last_clean_tick > applied_through));
 			dirties.insert(dirties.partition_point(|&(tick, _)| tick <= last_clean_tick), (last_clean_tick, diff.cloned()));
 		}
-		requests.requesters.keys().copied().collect()
+		Some(requests.requesters.keys().copied())
 	}
 	// If the stored data was passed as having the dirty already, it came late
 	pub fn has_dirty(&self, params: &DT::Params, last_clean_tick: u64) -> bool {
@@ -368,7 +368,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		let _ = span!("simple::Storage::pass_data");
 		let Some(dirty_state) = self.requests.answered(fulfiller, params, dirty_state) else { return; };
 		if self.data.get(params).is_some_and(|(stored, _)| *stored > dirty_state) { return; }
-		let requesters = self.requests.pass_data(fulfiller, params, dirty_state);
+		let Some(requesters) = self.requests.pass_data(fulfiller, params, dirty_state) else { return; };
 		storage_params.get::<StorageFulfillerSystemParams<DT>>().pass_data(requesters, params, dirty_state, &data);
 		self.data.insert(params.clone(), (dirty_state, Some(data)));
 	}
@@ -384,7 +384,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		if !self.requests.has_dirty(params, last_clean_tick) && let Some((dirty_state, _)) = self.data.get_mut(params) {
 			*dirty_state = (*dirty_state).min(DirtyState::Dirty { tick: last_clean_tick });
 		}
-		let requesters = self.requests.dirty_data(params, last_clean_tick, diff);
+		let Some(requesters) = self.requests.dirty_data(params, last_clean_tick, diff) else { return; };
 		storage_params.get::<StorageFulfillerSystemParams<DT>>().dirty_data(requesters, params, last_clean_tick, diff);
 	}
 }
@@ -394,7 +394,8 @@ fn pass_applied<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut requesters: 
 	let storage = &mut *storage;
 	for params in storage.requests.take_applied() {
 		let Some((dirty_state, Some(data))) = storage.data.get(&params) else { continue; };
-		requesters.pass_data(storage.requests.satisfied(&params, *dirty_state), &params, *dirty_state, data);
+		let Some(satisfied_requesters) = storage.requests.satisfied(&params, *dirty_state) else { continue; };
+		requesters.pass_data(satisfied_requesters, &params, *dirty_state, data);
 	}
 }
 
