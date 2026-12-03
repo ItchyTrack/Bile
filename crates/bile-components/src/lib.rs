@@ -254,7 +254,7 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 		let Some(dirty_state) = self.requests.answered(fulfiller, params, dirty_state) else { return; };
 		if self.entries.get(params).and_then(|entry| entry.stored.as_ref()).is_some_and(|(stored, _)| *stored > dirty_state) { return; }
 		// The wants are not requesters, they get the data at the end of the bile update
-		let requesters = self.requests.pass_data(fulfiller, params, dirty_state);
+		let Some(requesters) = self.requests.pass_data(fulfiller, params, dirty_state) else { return; };
 		storage_params.get::<ComponentFulfillerSystemParams<DT>>().pass_data(requesters, params, dirty_state, &data);
 		self.store(params, dirty_state, data);
 	}
@@ -270,7 +270,7 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 			*dirty_state = (*dirty_state).min(DirtyState::Dirty { tick: last_clean_tick });
 			self.unsatisfied.insert(params.clone());
 		}
-		let requesters = self.requests.dirty_data(params, last_clean_tick, diff);
+		let Some(requesters) = self.requests.dirty_data(params, last_clean_tick, diff) else { return; };
 		storage_params.get::<ComponentFulfillerSystemParams<DT>>().dirty_data(requesters, params, last_clean_tick, diff);
 	}
 }
@@ -287,7 +287,7 @@ fn cancel_unwanted<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>,
 fn pass_applied<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut requesters: Requesters<DT>, components: Query<&DT::Component>) {
 	for params in storage.requests.take_applied() {
 		let Some((dirty_state, data)) = storage.get(&components, &params) else { continue; };
-		let satisfied = storage.requests.satisfied(&params, dirty_state);
+		let Some(satisfied) = storage.requests.satisfied(&params, dirty_state) else { continue; };
 		requesters.pass_data(satisfied, &params, dirty_state, &data);
 	}
 }
