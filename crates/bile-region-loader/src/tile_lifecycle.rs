@@ -53,7 +53,7 @@ impl TileLifecycle {
 		}
 		for &key in added {
 			if !self.entries[&key].is_requested() {
-				release.extend(self.coverage.set_resolved(key));
+				self.coverage.set_resolved(key, |released| release.push(released));
 			}
 		}
 
@@ -66,26 +66,30 @@ impl TileLifecycle {
 				continue;
 			}
 
-			release.extend(self.coverage.set_unwanted(key));
+			self.coverage.set_unwanted(key, |released| release.push(released));
 		}
 
 		self.remove_releasable(release);
 	}
 
-	#[must_use = "released tiles must have their class removed"]
-	pub(crate) fn resolve(&mut self, key: TileClassKey, tile_entity: Entity) -> Vec<TileClassKey> {
-		let Some(resolution) = self.entries.get_mut(&key) else { return Vec::new() };
+	pub(crate) fn resolve(&mut self, key: TileClassKey, tile_entity: Entity, mut on_release: impl FnMut(TileClassKey)) {
+		let Some(resolution) = self.entries.get_mut(&key) else { return };
 		if !resolution.is_requested() {
-			return Vec::new();
+			return;
 		}
 		*resolution = TileResolution::Loaded(tile_entity);
 
-		let mut release = self.coverage.set_resolved(key);
-		if !self.desired.contains(&key) {
-			release.extend(self.coverage.set_unwanted(key));
+		let desired = &self.desired;
+		let entries = &mut self.entries;
+		let mut release = |candidate: TileClassKey| {
+			if !desired.contains(&candidate) && entries.remove(&candidate).is_some() {
+				on_release(candidate);
+			}
+		};
+		self.coverage.set_resolved(key, &mut release);
+		if !desired.contains(&key) {
+			self.coverage.set_unwanted(key, &mut release);
 		}
-		self.remove_releasable(&mut release);
-		release
 	}
 
 	pub(crate) fn contains_desired(&self, key: TileClassKey) -> bool { self.desired.contains(&key) }

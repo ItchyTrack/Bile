@@ -50,10 +50,9 @@ impl RegionLoader {
 	}
 
 	pub fn tile_class_ready(&mut self, tile_instances: &mut TileInstances, tile_key: TileKey, class: ComponentId, tile_entity: Entity) {
-		let released = self.tiles.resolve(TileClassKey { tile_key, class }, tile_entity);
-		for key in released {
+		self.tiles.resolve(TileClassKey { tile_key, class }, tile_entity, |key| {
 			tile_instances.remove_class(key.tile_key, key.class);
-		}
+		});
 	}
 
 	pub fn region_updated(&mut self, tile_instances: &mut TileInstances, node_bounds: &NodeBounds, region: NonZeroRegion) {
