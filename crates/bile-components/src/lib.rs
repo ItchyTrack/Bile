@@ -150,7 +150,7 @@ impl<DT: ComponentData> ComponentStorage<DT> {
 		let entry = self.entries.entry(params.clone()).or_default();
 		entry.wanting.insert(entity);
 		// Its request counts right away, so the data is kept if every requester cancels before the Request stage
-		let served = matches!(entry.stored, Some((DirtyState::UpToDate, _)));
+		let served = matches!(entry.stored, Some((DirtyState::UpToDate, _))).then_some(DirtyState::UpToDate);
 		self.requests.request(self.entity, &Request::new(params.clone(), DirtyState::UpToDate), served);
 		self.moved.insert(params.clone());
 		self.unsatisfied.insert(params.clone());
@@ -210,15 +210,15 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 	) -> Option<(DT::Data, DirtyState)> {
 		let (_, components) = storage_params.get::<ComponentRequesterSystemParams<DT>>();
 		if let Some((dirty_state, data)) = self.get(&components, &request.params) && dirty_state >= request.allowed_tick {
-			self.requests.request(requester, request, true);
+			self.requests.request(requester, request, Some(dirty_state));
 			return Some((data, dirty_state));
 		}
 		if self.requests.is_in_flight(request) {
-			self.requests.request(requester, request, false);
+			self.requests.request(requester, request, None);
 			return None;
 		}
 		let served = self.fulfill(storage_params, request);
-		self.requests.request(requester, request, served.is_some());
+		self.requests.request(requester, request, served.as_ref().map(|(_, dirty_state)| *dirty_state));
 		served
 	}
 

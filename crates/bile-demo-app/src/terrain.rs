@@ -7,8 +7,9 @@ use bevy::{
 	prelude::*,
 	tasks::{block_on, AsyncComputeTaskPool, Task},
 };
+use bevy_trait_query::RegisterExt;
 use bile_components::{AddComponentData, ComponentData};
-use bile_data::{BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request, simple::{self, producing::BileRegisterSimpleProducer, consuming::BileRegisterSimpleConsumer}};
+use bile_data::{BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request, simple::api::{DataDirtier, DataPasser, FulfillerAPI, Requester, RequesterAPI, SimpleFulfillerAPI, SimpleRequesterAPI}};
 use bile_math::NonZeroRegion;
 use bile_scene::NodeBounds;
 use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, RegisterTileClass, TileKey};
@@ -57,7 +58,7 @@ struct TerrainMeshNode {
 	building: Vec<(TileKey, Task<Option<Mesh>>)>,
 }
 
-impl simple::producing::ProducingNodeAPI<TerrainMesh> for TerrainMeshNode {
+impl SimpleFulfillerAPI<TerrainMesh> for TerrainMeshNode {
 	fn cost(&self, _request: &Request<TerrainMesh>) -> Option<f32> { Some(1.0) }
 
 	fn request(&mut self, request: Request<TerrainMesh>) {
@@ -75,7 +76,7 @@ impl simple::producing::ProducingNodeAPI<TerrainMesh> for TerrainMeshNode {
 	}
 }
 
-impl simple::consuming::ConsumingNodeAPI<Heightmap> for TerrainMeshNode {
+impl SimpleRequesterAPI<Heightmap> for TerrainMeshNode {
 	fn pass_data(&mut self, tile_key: &TileKey, _dirty_state: DirtyState, heights: &Arc<Heights>) {
 		self.ready.push((*tile_key, heights.clone()));
 	}
@@ -88,7 +89,7 @@ impl simple::consuming::ConsumingNodeAPI<Heightmap> for TerrainMeshNode {
 	}
 }
 
-fn dirty_terrain_meshes(node: Single<&mut TerrainMeshNode>, mut dirtier: simple::producing::DataDirtier<TerrainMesh>) {
+fn dirty_terrain_meshes(node: Single<&mut TerrainMeshNode>, mut dirtier: DataDirtier<TerrainMesh>) {
 	for (tile_key, last_clean_tick) in node.into_inner().dirtied.drain(..) {
 		dirtier.mark_dirty(&tile_key, last_clean_tick, None);
 	}
@@ -96,8 +97,8 @@ fn dirty_terrain_meshes(node: Single<&mut TerrainMeshNode>, mut dirtier: simple:
 
 fn update_terrain_meshes(
 	node: Single<(Entity, &mut TerrainMeshNode)>,
-	mut heightmaps: simple::consuming::Requester<Heightmap>,
-	mut passer: simple::producing::DataPasser<TerrainMesh>,
+	mut heightmaps: Requester<Heightmap>,
+	mut passer: DataPasser<TerrainMesh>,
 	mut meshes: ResMut<Assets<Mesh>>,
 ) {
 	let (entity, mut node) = node.into_inner();
@@ -210,8 +211,8 @@ impl Plugin for TerrainPlugin {
 		app.world_mut().spawn(TerrainMeshNode::default());
 		app.register_tile_class::<TerrainClass>()
 			.add_component_data::<TerrainMesh>()
-			.register_producer_simple::<TerrainMesh, TerrainMeshNode>()
-			.register_consumer_simple::<Heightmap, TerrainMeshNode>()
+			.register_component_as::<dyn FulfillerAPI<TerrainMesh>, TerrainMeshNode>()
+			.register_component_as::<dyn RequesterAPI<Heightmap>, TerrainMeshNode>()
 			.add_systems(Startup, spawn_terrain)
 			.add_systems(BileDataSchedule, (dirty_terrain_meshes.in_set(BileDataSystemSet::PropagateDirty), update_terrain_meshes.in_set(BileDataSystemSet::Request)))
 			.add_systems(PostUpdate, add_terrain_materials)

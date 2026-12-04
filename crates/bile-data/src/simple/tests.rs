@@ -1,9 +1,7 @@
 use bevy::{ecs::{resource::IsResource, system::RunSystemOnce}, prelude::*};
 use bevy_trait_query::{One, RegisterExt};
 
-use super::{diff::{BileRegisterDiff, DiffApplyingNode}, api::{DynFulfillerParams, DynRequesterParams, DynStorageFulfillerParams, DynStorageRequesterParams, FulfillerAPI, RequesterAPI, StorageFulfillerAPI, StorageRequesterAPI}};
-use super::consuming::{BileRegisterSimpleConsumer, ConsumingNodeAPI, Requester};
-use super::producing::{BileRegisterSimpleProducer, DataDirtier, DataPasser, ProducingNodeAPI};
+use super::{diff::{BileRegisterDiff, DiffApplyingNode}, api::{DataDirtier, DataPasser, DynFulfillerParams, DynRequesterParams, DynStorageFulfillerParams, DynStorageRequesterParams, FulfillerAPI, Requester, RequesterAPI, SimpleFulfillerAPI, SimpleRequesterAPI, StorageFulfillerAPI, StorageRequesterAPI}};
 use super::storage::BileAddSimpleStorage;
 use crate::{BileDataPlugin, BileDataSchedule, DataType, DirtyState, Request, StateTick, cancel_range::{in_cancel_range, unheld_ranges}};
 
@@ -51,7 +49,7 @@ struct Producer { cost: f32, requests: Vec<(u32, DirtyState)>, cancels: Vec<(u32
 impl Producer {
 	fn new(cost: f32) -> Self { Self { cost, requests: Vec::new(), cancels: Vec::new() } }
 }
-impl ProducingNodeAPI<Sum> for Producer {
+impl SimpleFulfillerAPI<Sum> for Producer {
 	fn cost(&self, _request: &Request<Sum>) -> Option<f32> { Some(self.cost) }
 	fn request(&mut self, request: Request<Sum>) { self.requests.push((request.params, request.allowed_tick)); }
 	fn cancel(&mut self, params: &u32, latest: DirtyState, oldest: Option<u64>) { self.cancels.push((*params, latest, oldest)); }
@@ -59,7 +57,7 @@ impl ProducingNodeAPI<Sum> for Producer {
 
 #[derive(Component, Default)]
 struct Consumer(Vec<String>);
-impl ConsumingNodeAPI<Sum> for Consumer {
+impl SimpleRequesterAPI<Sum> for Consumer {
 	fn pass_data(&mut self, params: &u32, dirty_state: DirtyState, data: &u32) { self.0.push(format!("pass {params} {dirty_state:?} {data}")); }
 	fn dirty_data(&mut self, params: &u32, last_clean_tick: u64, diff: Option<&u32>) { self.0.push(format!("dirty {params} {last_clean_tick} {diff:?}")); }
 }
@@ -77,7 +75,9 @@ impl DiffApplyingNode<Sum> for Adder {
 fn sum_app() -> App {
 	let mut app = App::new();
 	app.add_plugins(BileDataPlugin);
-	app.add_simple_storage::<Sum>().register_producer_simple::<Sum, Producer>().register_consumer_simple::<Sum, Consumer>();
+	app.add_simple_storage::<Sum>()
+		.register_component_as::<dyn FulfillerAPI<Sum>, Producer>()
+		.register_component_as::<dyn RequesterAPI<Sum>, Consumer>();
 	app
 }
 
@@ -685,10 +685,10 @@ fn a_dirty_after_applied_diffs_keeps_its_diff() {
 // Like a source that can also edit its data
 #[derive(Component)]
 struct Both(Producer, Adder);
-impl ProducingNodeAPI<Sum> for Both {
-	fn cost(&self, request: &Request<Sum>) -> Option<f32> { self.0.cost(request) }
-	fn request(&mut self, request: Request<Sum>) { self.0.request(request); }
-	fn cancel(&mut self, params: &u32, latest: DirtyState, oldest: Option<u64>) { self.0.cancel(params, latest, oldest); }
+impl SimpleFulfillerAPI<Sum> for Both {
+	fn cost(&self, request: &Request<Sum>) -> Option<f32> { SimpleFulfillerAPI::cost(&self.0, request) }
+	fn request(&mut self, request: Request<Sum>) { SimpleFulfillerAPI::request(&mut self.0, request); }
+	fn cancel(&mut self, params: &u32, latest: DirtyState, oldest: Option<u64>) { SimpleFulfillerAPI::cancel(&mut self.0, params, latest, oldest); }
 }
 impl DiffApplyingNode<Sum> for Both {
 	fn diff_cost(&self, request: &Request<Sum>, diffs: &[u32]) -> Option<f32> { self.1.diff_cost(request, diffs) }
@@ -698,7 +698,7 @@ impl DiffApplyingNode<Sum> for Both {
 #[test]
 fn a_node_can_produce_and_apply_diffs() {
 	let mut app = sum_app();
-	app.register_producer_simple::<Sum, Both>().register_diff_applier::<Sum, Both>();
+	app.register_component_as::<dyn FulfillerAPI<Sum>, Both>().register_diff_applier::<Sum, Both>();
 	let both = app.world_mut().spawn(Both(Producer::new(1.0), Adder { cost: 0.5, applies: true })).id();
 	let a = app.world_mut().spawn(Consumer::default()).id();
 	request(&mut app, a, 3, UP_TO_DATE);
