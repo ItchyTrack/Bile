@@ -343,7 +343,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		requester: Entity,
 		request: &Request<DT>,
 	) -> Option<(DT::Data, DirtyState)>  {
-		let _ = span!("simple::StorageFulfillerAPI::request");
+		let _zone = span!("simple::StorageFulfillerAPI::request");
 		let stored = self.data.get(&request.params).and_then(|(dirty_state, data)| Some((*dirty_state, data.as_ref()?)));
 		if let Some((dirty_state, data)) = stored && dirty_state >= request.allowed_tick {
 			self.requests.request(requester, request, Some(dirty_state));
@@ -366,7 +366,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		latest: DirtyState,
 		oldest: Option<u64>, // None if everything before latest
 	) {
-		let _ = span!("simple::StorageFulfillerAPI::cancel");
+		let _zone = span!("simple::StorageFulfillerAPI::cancel");
 		let cancel = self.requests.cancel(requester, params, latest, oldest);
 		if !self.requests.is_requested(params) { self.data.remove(params); }
 		if cancel.is_empty() { return; }
@@ -386,7 +386,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		dirty_state: DirtyState,
 		data: DT::Data,
 	) {
-		let _ = span!("simple::Storage::pass_data");
+		let _zone = span!("simple::Storage::pass_data");
 		let Some(dirty_state) = self.requests.answered(fulfiller, params, dirty_state) else { return; };
 		if self.data.get(params).is_some_and(|(stored, _)| *stored > dirty_state) { return; }
 		let Some(requesters) = self.requests.pass_data(fulfiller, params, dirty_state) else { return; };
@@ -401,7 +401,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		last_clean_tick: u64,
 		diff: Option<&DT::Diff>,
 	) {
-		let _ = span!("simple::Storage::dirty_data");
+		let _zone = span!("simple::Storage::dirty_data");
 		if !self.requests.has_dirty(params, last_clean_tick) && let Some((dirty_state, _)) = self.data.get_mut(params) {
 			*dirty_state = (*dirty_state).min(DirtyState::Dirty { tick: last_clean_tick });
 		}
@@ -411,7 +411,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 }
 
 fn pass_applied<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut requesters: Requesters<DT>) {
-	let _ = span!("simple::Storage::request_again");
+	let _zone = span!("simple::Storage::request_again");
 	let storage = &mut *storage;
 	for params in storage.requests.take_applied() {
 		let Some((dirty_state, Some(data))) = storage.data.get(&params) else { continue; };
@@ -422,7 +422,7 @@ fn pass_applied<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut requesters: 
 
 // What the data of a diff applier was too old for
 fn request_again<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut storage_params: DynStorageRequesterParams<DT>) {
-	let _ = span!("simple::Storage::request_again");
+	let _zone = span!("simple::Storage::request_again");
 	for request in storage.requests.take_fell_short() {
 		// Not if the stored data is enough by now, the requesters that wait get that in the PassData stage
 		if storage.data.get(&request.params).is_some_and(|(stored, _)| *stored >= request.allowed_tick) { continue; }
