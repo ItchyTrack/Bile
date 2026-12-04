@@ -1,3 +1,5 @@
+use std::collections::hash_map::Entry;
+
 use bile_tiles::TileKeySet;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -9,6 +11,7 @@ pub(crate) struct Coverage {
 	pending: TileKeySet<TileClassKey>,
 	replacements_by_source: FxHashMap<TileClassKey, FxHashSet<TileClassKey>>,
 	sources_by_replacement: FxHashMap<TileClassKey, FxHashSet<TileClassKey>>,
+	satisfied_queue: Vec<TileClassKey>,
 }
 
 impl Coverage {
@@ -22,99 +25,79 @@ impl Coverage {
 
 		if let Some(replacements) = self.detach_source(key) {
 			for replacement in replacements {
-				self.add_dependency(replacement, key);
+				add_dependency(&mut self.replacements_by_source, &mut self.sources_by_replacement, replacement, key);
 			}
 		}
-		let overlapping_sources: Vec<_> = self
-			.replacements_by_source
-			.keys()
-			.copied()
-			.filter(|source| source.tile_key.region.intersects(key.tile_key.region))
-			.collect();
-		for source in overlapping_sources {
-			self.add_dependency(source, key);
+		if !self.replacements_by_source.is_empty() {
+			self.satisfied_queue.clear();
+			self.satisfied_queue.extend(
+				self.replacements_by_source
+					.keys()
+					.copied()
+					.filter(|source| source.tile_key.region.intersects(key.tile_key.region)),
+			);
+			while let Some(source) = self.satisfied_queue.pop() {
+				add_dependency(&mut self.replacements_by_source, &mut self.sources_by_replacement, source, key);
+			}
 		}
 	}
 
-	/// Marks wanted coverage as resolved (visible or empty) and returns retained tiles that it now safely replaces.
-	#[must_use = "tiles returned by Coverage must be removed from loader, render, and streaming state"]
-	pub(crate) fn set_resolved(&mut self, tile_key: TileClassKey) -> Vec<TileClassKey> {
+	/// Marks wanted coverage as resolved (visible or empty) and passes retained tiles that it now safely replaces.
+	pub(crate) fn set_resolved(&mut self, tile_key: TileClassKey, on_removable: impl FnMut(TileClassKey)) {
 		self.pending.remove(tile_key);
-		self.apply_satisfied(tile_key)
+		self.apply_satisfied(tile_key, on_removable);
 	}
 
-	/// Removes a tile from the wanted set and returns tiles whose requests or coverage can now be
+	/// Removes a tile from the wanted set and passes tiles whose requests or coverage can now be
 	/// removed without opening a hole.
-	#[must_use = "tiles returned by Coverage must be removed from loader, render, and streaming state"]
-	pub(crate) fn set_unwanted(&mut self, tile_key: TileClassKey) -> Vec<TileClassKey> {
+	pub(crate) fn set_unwanted(&mut self, tile_key: TileClassKey, mut on_removable: impl FnMut(TileClassKey)) {
 		if self.pending.remove(tile_key) {
-			let mut removable = self.apply_satisfied(tile_key);
+			self.apply_satisfied(tile_key, &mut on_removable);
 			if !self.replacements_by_source.contains_key(&tile_key) {
-				removable.push(tile_key);
+				on_removable(tile_key);
 			}
-			return self.only_unwanted(removable);
+			return;
 		}
 
 		if self.replacements_by_source.contains_key(&tile_key) {
-			return Vec::new();
-		}
-
-		let mut replacements = FxHashSet::default();
-		self.pending.for_each_overlapping(tile_key.tile_key.region, |candidate| {
-			if candidate != tile_key { replacements.insert(candidate); }
-		});
-		if replacements.is_empty() {
-			vec![tile_key]
-		} else {
-			for replacement in replacements {
-				self.add_dependency(tile_key, replacement);
-			}
-			Vec::new()
-		}
-	}
-
-	fn add_dependency(&mut self, source: TileClassKey, replacement: TileClassKey) {
-		if source == replacement {
 			return;
 		}
-		if self.replacements_by_source.entry(source).or_default().insert(replacement) {
-			self.sources_by_replacement.entry(replacement).or_default().insert(source);
+
+		let mut has_replacement = false;
+		let replacements_by_source = &mut self.replacements_by_source;
+		let sources_by_replacement = &mut self.sources_by_replacement;
+		self.pending.for_each_overlapping(tile_key.tile_key.region, |candidate| {
+			if candidate != tile_key {
+				has_replacement = true;
+				add_dependency(replacements_by_source, sources_by_replacement, tile_key, candidate);
+			}
+		});
+		if !has_replacement {
+			on_removable(tile_key);
 		}
 	}
 
-	fn apply_satisfied(&mut self, key: TileClassKey) -> Vec<TileClassKey> {
-		let mut satisfied = FxHashSet::default();
-		satisfied.insert(key);
-		let mut pending = vec![key];
-		let mut removable = Vec::new();
+	fn apply_satisfied(&mut self, key: TileClassKey, mut on_removable: impl FnMut(TileClassKey)) {
+		if !self.sources_by_replacement.contains_key(&key) {
+			return;
+		}
+		self.satisfied_queue.clear();
+		self.satisfied_queue.push(key);
 
-		while let Some(replacement) = pending.pop() {
-			let Some(sources) = self.sources_by_replacement.get(&replacement) else { continue };
+		while let Some(replacement) = self.satisfied_queue.pop() {
+			let Some(sources) = self.sources_by_replacement.remove(&replacement) else { continue };
 			for source in sources {
-				if satisfied.contains(source) {
-					continue;
-				}
-				let Some(replacements) = self.replacements_by_source.get(source) else { continue };
-				if replacements.iter().all(|replacement| satisfied.contains(replacement)) {
-					satisfied.insert(*source);
-					pending.push(*source);
-					removable.push(*source);
+				let Entry::Occupied(mut entry) = self.replacements_by_source.entry(source) else { continue };
+				entry.get_mut().remove(&replacement);
+				if entry.get().is_empty() {
+					entry.remove();
+					self.satisfied_queue.push(source);
+					if !self.pending.contains(source) {
+						on_removable(source);
+					}
 				}
 			}
 		}
-
-		for replacement in &satisfied {
-			let Some(sources) = self.sources_by_replacement.remove(replacement) else { continue };
-			for source in sources {
-				if let Some(replacements) = self.replacements_by_source.get_mut(&source) {
-					replacements.remove(replacement);
-				}
-			}
-		}
-		for source in &removable {
-			self.replacements_by_source.remove(source);
-		}
-		self.only_unwanted(removable)
 	}
 
 	fn detach_source(&mut self, source: TileClassKey) -> Option<FxHashSet<TileClassKey>> {
@@ -128,9 +111,18 @@ impl Coverage {
 		}
 		Some(replacements)
 	}
+}
 
-	fn only_unwanted(&self, tiles: Vec<TileClassKey>) -> Vec<TileClassKey> {
-		let mut seen = FxHashSet::default();
-		tiles.into_iter().filter(|key| !self.pending.contains(*key) && seen.insert(*key)).collect()
+fn add_dependency(
+	replacements_by_source: &mut FxHashMap<TileClassKey, FxHashSet<TileClassKey>>,
+	sources_by_replacement: &mut FxHashMap<TileClassKey, FxHashSet<TileClassKey>>,
+	source: TileClassKey,
+	replacement: TileClassKey,
+) {
+	if source == replacement {
+		return;
+	}
+	if replacements_by_source.entry(source).or_default().insert(replacement) {
+		sources_by_replacement.entry(replacement).or_default().insert(source);
 	}
 }
