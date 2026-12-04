@@ -39,14 +39,36 @@ pub struct Want<DT: ComponentData> {
 }
 
 impl<DT: ComponentData> Want<DT> {
+	pub fn new(params: DT::Params) -> Self { Self { params, count: 1, resolved: false } }
+	pub fn increment(&mut self) { self.count += 1; }
 	pub fn params(&self) -> &DT::Params { &self.params }
 	pub fn is_resolved(&self) -> bool { self.resolved }
 }
 
 // ============================ Wanting ============================
 
-fn wants_for(entity: &mut EntityWorldMut, component: ComponentId) -> Vec<(ComponentId, fn(&mut EntityWorldMut))> {
-	entity.world_scope(|world| world.resource::<ComponentDataRegistry>().wants_by_component.get(&component).cloned().unwrap_or_default())
+fn has_other_want(entity: &mut EntityWorldMut, component: ComponentId, want: ComponentId) -> bool {
+	let id = entity.id();
+	entity.world_scope(|world| {
+		let entity_ref = world.entity(id);
+		world.resource::<ComponentDataRegistry>()
+			.wants_by_component
+			.get(&component)
+			.is_some_and(|wants| wants.iter().any(|&(other, _)| other != want && entity_ref.contains_id(other)))
+	})
+}
+
+fn find_unwant(entity: &mut EntityWorldMut, component: ComponentId) -> Option<fn(&mut EntityWorldMut)> {
+	let id = entity.id();
+	entity.world_scope(|world| {
+		let entity_ref = world.entity(id);
+		world.resource::<ComponentDataRegistry>()
+			.wants_by_component
+			.get(&component)?
+			.iter()
+			.find(|&&(want, _)| entity_ref.contains_id(want))
+			.map(|&(_, unwant)| unwant)
+	})
 }
 
 pub fn want<DT: ComponentData>(entity: &mut EntityWorldMut, params: DT::Params) {
@@ -57,10 +79,10 @@ pub fn want<DT: ComponentData>(entity: &mut EntityWorldMut, params: DT::Params) 
 	}
 	let (component, want) = entity.world_scope(|world| (world.register_component::<DT::Component>(), world.register_component::<Want<DT>>()));
 	assert!(
-		!wants_for(entity, component).iter().any(|&(other, _)| other != want && entity.contains_id(other)),
+		!has_other_want(entity, component, want),
 		"an entity can only want a component from one data type",
 	);
-	entity.insert(Want::<DT> { params, count: 1, resolved: false });
+	entity.insert(Want::<DT>::new(params));
 }
 
 pub fn unwant<DT: ComponentData>(entity: &mut EntityWorldMut) {
@@ -76,8 +98,8 @@ pub fn unwant<DT: ComponentData>(entity: &mut EntityWorldMut) {
 }
 
 pub fn unwant_by_id(entity: &mut EntityWorldMut, component: ComponentId) {
-	match wants_for(entity, component).into_iter().find(|&(want, _)| entity.contains_id(want)) {
-		Some((_, unwant)) => unwant(entity),
+	match find_unwant(entity, component) {
+		Some(unwant) => unwant(entity),
 		None => bevy::log::warn!("Negative want on component. This should not happen with correct usage."),
 	}
 }

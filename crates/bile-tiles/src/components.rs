@@ -30,9 +30,7 @@ impl DesireForClass for EntityCommands<'_> {
 		self.queue(move |mut entity: EntityWorldMut| {
 			let component_id = entity.world_scope(|world| world.register_component::<DT::Component>());
 			let Some(mut desired_components) = entity.get_mut::<DesiredComponents>() else { return };
-			let count = desired_components.components_by_class.entry(class_id).or_default().entry(component_id).or_default();
-			*count += 1;
-			if *count == 1 {
+			if desired_components.add_desired(class_id, component_id) {
 				bile_components::want::<DT>(&mut entity, params);
 			}
 		})
@@ -65,6 +63,11 @@ impl DesireForClass for EntityCommands<'_> {
 }
 
 impl DesiredComponents {
+	pub fn add_desired(&mut self, class_id: ComponentId, component_id: ComponentId) -> bool {
+		let count = self.components_by_class.entry(class_id).or_default().entry(component_id).or_default();
+		*count += 1;
+		*count == 1
+	}
 	pub fn is_component_desired(&self, component_id: ComponentId) -> bool {
 		self.components_by_class.values().any(|components| components.contains_key(&component_id))
 	}
