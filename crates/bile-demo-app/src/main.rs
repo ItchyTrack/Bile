@@ -4,6 +4,7 @@ use bevy::{
 };
 use bile_region_loader::{RegionLoaderComponent, RegionLoaderPlugin};
 
+mod add_asset;
 mod grass;
 mod heightmap;
 mod lod_camera;
