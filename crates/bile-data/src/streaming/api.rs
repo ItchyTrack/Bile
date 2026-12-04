@@ -45,11 +45,11 @@ pub struct Requester<'w, 's, DT: DataType> {
 
 impl<DT: DataType> Requester<'_, '_, DT> {
 	pub fn request(&mut self, request: Request<DT>, requester_node: Entity) -> StreamId {
-		let _ = span!("streaming::Requester::request");
+		let _zone = span!("streaming::Requester::request");
 		self.storage.request(&mut self.storage_params, requester_node, request)
 	}
 	pub fn cancel(&mut self, params: &DT::Params, latest: DirtyState, oldest: Option<u64>, requester_node: Entity) {
-		let _ = span!("streaming::Requester::cancel");
+		let _zone = span!("streaming::Requester::cancel");
 		self.storage.cancel(&mut self.storage_params, requester_node, params, latest, oldest);
 	}
 }
@@ -141,11 +141,11 @@ pub struct DataPasser<'w, 's, DT: DataType> {
 
 impl<DT: DataType> DataPasser<'_, '_, DT> {
 	pub fn push(&mut self, stream_id: StreamId, dirty_state: DirtyState, data: DT::Data) {
-		let _ = span!("streaming::DataPasser::push");
+		let _zone = span!("streaming::DataPasser::push");
 		self.storage.push(&mut self.storage_params, stream_id, dirty_state, data);
 	}
 	pub fn finish(&mut self, stream_id: StreamId) {
-		let _ = span!("streaming::DataPasser::finish");
+		let _zone = span!("streaming::DataPasser::finish");
 		self.storage.finish(&mut self.storage_params, stream_id);
 	}
 }
@@ -163,7 +163,7 @@ impl<DT: DataType> DataDirtier<'_, '_, DT> {
 		self.bile_state_tick.current_tick()
 	}
 	pub fn mark_dirty(&mut self, params: &DT::Params, last_clean_tick: u64, diff: Option<&DT::Diff>) {
-		let _ = span!("streaming::DataDirtier::mark_dirty");
+		let _zone = span!("streaming::DataDirtier::mark_dirty");
 		self.storage.dirty_data(&mut self.storage_params, params, last_clean_tick, diff);
 	}
 }
