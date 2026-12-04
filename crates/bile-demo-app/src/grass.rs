@@ -1,18 +1,19 @@
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use bevy::{
 	asset::RenderAssetUsages,
 	ecs::component::ComponentIdFor,
 	mesh::{Indices, PrimitiveTopology},
 	prelude::*,
-	tasks::{block_on, AsyncComputeTaskPool, Task},
 };
-use bevy_trait_query::RegisterExt;
 use bile_components::{AddComponentData, ComponentData};
-use bile_data::{BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request, simple::api::{DataDirtier, DataPasser, FulfillerAPI, Requester, RequesterAPI, SimpleFulfillerAPI, SimpleRequesterAPI}};
+use bile_data::{
+	DataType,
+	async_compute::{Before, During, DuringQuery, simple::{AsyncComputeSimple, BileAddAsyncComputeSimple, Simple}},
+};
 use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, TileKey};
 
-use crate::{heightmap::{Heightmap, Heights, Raised}, terrain::TerrainClass};
+use crate::{add_asset::{AddAsset, AddAssetQueryExt}, heightmap::{Heightmap, Heights}, terrain::TerrainClass};
 
 const BLADES_PER_TILE: u32 = 6000;
 const BLADE_HEIGHT: f32 = 0.9;
@@ -39,74 +40,26 @@ impl ComponentData for GrassMesh {
 	type Component = Grass;
 }
 
-#[derive(Component, Default)]
-struct GrassMeshNode {
-	requested: Vec<TileKey>,
-	dropped: Vec<TileKey>,
-	dirtied: Vec<(TileKey, u64)>,
-	ready: Vec<(TileKey, Arc<Heights>)>,
-	building: Vec<(TileKey, Task<Option<Mesh>>)>,
-}
+#[derive(Default)]
+struct GrassMeshBuilder;
 
-impl SimpleFulfillerAPI<GrassMesh> for GrassMeshNode {
-	fn cost(&self, _request: &Request<GrassMesh>) -> Option<f32> { Some(1.0) }
+impl AsyncComputeSimple for GrassMeshBuilder {
+	type Output = GrassMesh;
+	type Query = (Before<Simple<Heightmap>>, During<AddAsset<Mesh>>);
 
-	fn request(&mut self, request: Request<GrassMesh>) {
-		self.dropped.retain(|key| *key != request.params);
-		self.requested.push(request.params);
+	fn query_params(&self, &tile_key: &TileKey) -> (TileKey, ()) {
+		(tile_key, ())
 	}
 
-	fn cancel(&mut self, tile_key: &TileKey, latest: DirtyState, oldest: Option<u64>) {
-		// It only makes up to date meshes, so it stops when everything is cancelled
-		if latest != DirtyState::UpToDate || oldest.is_some() { return; }
-		self.requested.retain(|key| key != tile_key);
-		self.ready.retain(|(key, _)| key != tile_key);
-		self.building.retain(|(key, _)| key != tile_key);
-		self.dropped.push(*tile_key);
-	}
-}
-
-impl SimpleRequesterAPI<Heightmap> for GrassMeshNode {
-	fn pass_data(&mut self, tile_key: &TileKey, _dirty_state: DirtyState, heights: &Arc<Heights>) {
-		self.ready.push((*tile_key, heights.clone()));
-	}
-
-	fn dirty_data(&mut self, tile_key: &TileKey, last_clean_tick: u64, _diff: Option<&Raised>) {
-		self.ready.retain(|(key, _)| key != tile_key);
-		self.building.retain(|(key, _)| key != tile_key);
-		self.requested.push(*tile_key);
-		self.dirtied.push((*tile_key, last_clean_tick));
-	}
-}
-
-fn dirty_grass_meshes(node: Single<&mut GrassMeshNode>, mut dirtier: DataDirtier<GrassMesh>) {
-	for (tile_key, last_clean_tick) in node.into_inner().dirtied.drain(..) {
-		dirtier.mark_dirty(&tile_key, last_clean_tick, None);
-	}
-}
-
-fn update_grass_meshes(
-	node: Single<(Entity, &mut GrassMeshNode)>,
-	mut heightmaps: Requester<Heightmap>,
-	mut passer: DataPasser<GrassMesh>,
-	mut meshes: ResMut<Assets<Mesh>>,
-) {
-	let (entity, mut node) = node.into_inner();
-	let node = &mut *node;
-	for tile_key in node.dropped.drain(..) {
-		heightmaps.cancel(entity, &tile_key, DirtyState::UpToDate, None);
-	}
-	for tile_key in std::mem::take(&mut node.requested) {
-		if let Some((heights, _)) = heightmaps.request(entity, &Request::new(tile_key, DirtyState::UpToDate)) {
-			node.ready.push((tile_key, heights));
+	fn compute(
+		&self,
+		&tile_key: &TileKey,
+		(heights, assets): (Arc<Heights>, DuringQuery<AddAsset<Mesh>>),
+	) -> impl Future<Output = Option<Grass>> + Send + 'static {
+		async move {
+			let mesh = build_grass_mesh(&heights, tile_key)?;
+			Some(Grass(assets.add(mesh).await))
 		}
-	}
-	for (tile_key, heights) in node.ready.drain(..) {
-		node.building.push((tile_key, AsyncComputeTaskPool::get().spawn(async move { build_grass_mesh(&heights, tile_key) })));
-	}
-	for (tile_key, task) in node.building.extract_if(.., |(_, task)| task.is_finished()) {
-		let component = block_on(task).map(|mesh| Grass(meshes.add(mesh)));
-		passer.pass_data(entity, &tile_key, DirtyState::UpToDate, component);
 	}
 }
 
@@ -202,12 +155,9 @@ pub struct GrassPlugin;
 
 impl Plugin for GrassPlugin {
 	fn build(&self, app: &mut App) {
-		app.world_mut().spawn(GrassMeshNode::default());
 		app.add_component_data::<GrassMesh>()
-			.register_component_as::<dyn FulfillerAPI<GrassMesh>, GrassMeshNode>()
-			.register_component_as::<dyn RequesterAPI<Heightmap>, GrassMeshNode>()
+			.add_async_compute_simple(GrassMeshBuilder)
 			.add_systems(Startup, setup_grass_material)
-			.add_systems(BileDataSchedule, (dirty_grass_meshes.in_set(BileDataSystemSet::PropagateDirty), update_grass_meshes.in_set(BileDataSystemSet::Request)))
 			.add_systems(PostUpdate, spawn_grass_blades)
 			.add_observer(despawn_grass_blades)
 			.add_systems(BileTilesSchedule, decide_grass_components.in_set(BileTilesSystemSet::UpdateWantedComponents));

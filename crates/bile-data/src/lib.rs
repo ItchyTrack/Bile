@@ -1,5 +1,6 @@
 #![allow(type_alias_bounds)]
 
+pub mod async_compute;
 pub mod setup;
 pub mod dyn_system_params;
 pub mod btree_drain;
