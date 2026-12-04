@@ -5,10 +5,18 @@ use bevy_trait_query::{One, RegisterExt};
 use rustc_hash::FxHashMap;
 use tracy_client::span;
 
-use crate::{DirtyState, cancel_range::in_cancel_range, dyn_system_params::{DynParam, RegisterDynParam}, setup::{DataType, Request}};
-use super::api::{DynFulfillerParams, DynStorageFulfillerParams, FulfillerParams, StorageFulfillerAPI};
+use crate::{DirtyState, cancel_range::in_cancel_range, dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam}, setup::{DataType, Request}};
+use super::api::{DynStorageFulfillerParams, StorageFulfillerAPI};
 
 // ============================ Diff Fulfiller API ============================
+
+pub struct DiffFulfillerParams<DT: DataType>(PhantomData<DT>);
+
+impl<DT: DataType> Default for DiffFulfillerParams<DT> {
+	fn default() -> Self { Self(Default::default()) }
+}
+
+pub type DynDiffFulfillerParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, DiffFulfillerParams<DT>>;
 
 // The diffs are the first dirties the stored data lacks, whole ticks up to the first dirty without a diff.
 // A storage that keeps them asks these next to the fulfillers, with the out of date data.
@@ -16,21 +24,21 @@ use super::api::{DynFulfillerParams, DynStorageFulfillerParams, FulfillerParams,
 pub trait DiffFulfillerAPI<DT: DataType> {
 	fn cost(
 		&self,
-		fulfiller_params: &mut DynFulfillerParams<DT>,
+		fulfiller_params: &mut DynDiffFulfillerParams<DT>,
 		request: &Request<DT>,
 		diffs: &[DT::Diff],
 	) -> Option<f32>; // None if the diffs can not be applied
 	// Returns the data with the diffs applied, or None and it is passed later
 	fn request(
 		&mut self,
-		fulfiller_params: &mut DynFulfillerParams<DT>,
+		fulfiller_params: &mut DynDiffFulfillerParams<DT>,
 		request: Request<DT>,
 		data: DT::Data,
 		diffs: Vec<DT::Diff>,
 	) -> Option<DT::Data>;
 	fn cancel(
 		&mut self,
-		fulfiller_params: &mut DynFulfillerParams<DT>,
+		fulfiller_params: &mut DynDiffFulfillerParams<DT>,
 		params: &DT::Params,
 		latest: DirtyState,
 		oldest: Option<u64>, // None if everything before latest
@@ -52,8 +60,7 @@ pub type DiffApplyingNodes<'w, 's, DT> = Query<'w, 's, (One<&'static mut dyn Dif
 
 pub struct DiffFulfillerSystemParams<DT: DataType>(PhantomData<DT>);
 
-// The params of the producing nodes, as a node can be both. Only one of them is used at a time.
-impl<DT: DataType> DynParam<FulfillerParams<DT>> for DiffFulfillerSystemParams<DT> {
+impl<DT: DataType> DynParam<DiffFulfillerParams<DT>> for DiffFulfillerSystemParams<DT> {
 	type Param = DiffApplyingNodes<'static, 'static, DT>;
 }
 
@@ -86,7 +93,7 @@ impl<DT: DataType> DiffFulfiller<DT> {
 impl<DT: DataType> DiffFulfillerAPI<DT> for DiffFulfiller<DT> {
 	fn cost(
 		&self,
-		fulfiller_params: &mut DynFulfillerParams<DT>,
+		fulfiller_params: &mut DynDiffFulfillerParams<DT>,
 		request: &Request<DT>,
 		diffs: &[DT::Diff],
 	) -> Option<f32> {
@@ -95,7 +102,7 @@ impl<DT: DataType> DiffFulfillerAPI<DT> for DiffFulfiller<DT> {
 
 	fn request(
 		&mut self,
-		fulfiller_params: &mut DynFulfillerParams<DT>,
+		fulfiller_params: &mut DynDiffFulfillerParams<DT>,
 		request: Request<DT>,
 		mut data: DT::Data,
 		diffs: Vec<DT::Diff>,
@@ -109,7 +116,7 @@ impl<DT: DataType> DiffFulfillerAPI<DT> for DiffFulfiller<DT> {
 
 	fn cancel(
 		&mut self,
-		_fulfiller_params: &mut DynFulfillerParams<DT>,
+		_fulfiller_params: &mut DynDiffFulfillerParams<DT>,
 		params: &DT::Params,
 		latest: DirtyState,
 		oldest: Option<u64>, // None if everything before latest
@@ -154,6 +161,6 @@ impl BileRegisterDiff for App {
 		}
 		self.register_component_as::<dyn DiffApplyingNode<DT>, C>()
 			.register_component_as::<dyn DiffFulfillerAPI<DT>, DiffFulfiller<DT>>()
-			.register_dyn_param::<FulfillerParams<DT>, DiffFulfillerSystemParams<DT>>()
+			.register_dyn_param::<DiffFulfillerParams<DT>, DiffFulfillerSystemParams<DT>>()
 	}
 }

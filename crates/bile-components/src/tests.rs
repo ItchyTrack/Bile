@@ -1,9 +1,9 @@
 use bevy::ecs::system::RunSystemOnce;
+use bevy_trait_query::RegisterExt;
 use bile_data::{
 	BileDataPlugin,
+	simple::api::{DataDirtier, DataPasser, FulfillerAPI, Requester, RequesterAPI, SimpleFulfillerAPI, SimpleRequesterAPI},
 	simple::diff::{BileRegisterDiff, DiffApplyingNode},
-	simple::consuming::{BileRegisterSimpleConsumer, ConsumingNodeAPI, Requester},
-	simple::producing::{BileRegisterSimpleProducer, DataDirtier, DataPasser, ProducingNodeAPI},
 };
 
 use crate::*;
@@ -41,7 +41,7 @@ struct Producer {
 	cancels: Vec<(u32, DirtyState, Option<u64>)>,
 }
 
-impl ProducingNodeAPI<Num> for Producer {
+impl SimpleFulfillerAPI<Num> for Producer {
 	fn cost(&self, _request: &Request<Num>) -> Option<f32> { Some(1.0) }
 	fn request(&mut self, request: Request<Num>) { self.requests.push(request.params); }
 	fn cancel(&mut self, params: &u32, latest: DirtyState, oldest: Option<u64>) { self.cancels.push((*params, latest, oldest)); }
@@ -54,7 +54,7 @@ fn setup() -> (App, Entity, Entity) {
 	app.add_plugins(BileDataPlugin);
 	app.add_component_data::<Num>()
 		.add_component_data::<OtherNum>()
-		.register_producer_simple::<Num, Producer>();
+		.register_component_as::<dyn FulfillerAPI<Num>, Producer>();
 	let producer = app.world_mut().spawn(Producer::default()).id();
 	let entity = app.world_mut().spawn_empty().id();
 	(app, producer, entity)
@@ -292,7 +292,7 @@ fn diffs_applied_later_reach_the_component() {
 #[derive(Component, Default)]
 struct Consumer(Vec<Option<Value>>);
 
-impl ConsumingNodeAPI<Num> for Consumer {
+impl SimpleRequesterAPI<Num> for Consumer {
 	fn pass_data(&mut self, _params: &u32, _dirty_state: DirtyState, data: &Option<Value>) { self.0.push(data.clone()); }
 	fn dirty_data(&mut self, _params: &u32, _last_clean_tick: u64, _diff: Option<&u32>) {}
 }
@@ -310,7 +310,7 @@ fn cancel(app: &mut App, consumer: Entity) {
 #[test]
 fn nodes_share_the_data_with_the_components() {
 	let (mut app, source, entity) = setup();
-	app.register_consumer_simple::<Num, Consumer>();
+	app.register_component_as::<dyn RequesterAPI<Num>, Consumer>();
 	let consumer = app.world_mut().spawn(Consumer::default()).id();
 	want::<Num>(&mut app.world_mut().entity_mut(entity), 3);
 	app.update();
@@ -343,7 +343,7 @@ fn nodes_share_the_data_with_the_components() {
 #[test]
 fn a_node_waiting_for_wanted_data_gets_it() {
 	let (mut app, source, entity) = setup();
-	app.register_consumer_simple::<Num, Consumer>();
+	app.register_component_as::<dyn RequesterAPI<Num>, Consumer>();
 	let consumer = app.world_mut().spawn(Consumer::default()).id();
 	want::<Num>(&mut app.world_mut().entity_mut(entity), 3);
 	app.update();
@@ -364,7 +364,7 @@ fn a_node_waiting_for_wanted_data_gets_it() {
 #[test]
 fn a_want_keeps_the_data_a_node_no_longer_uses() {
 	let (mut app, source, entity) = setup();
-	app.register_consumer_simple::<Num, Consumer>();
+	app.register_component_as::<dyn RequesterAPI<Num>, Consumer>();
 	let consumer = app.world_mut().spawn(Consumer::default()).id();
 	assert_eq!(request(&mut app, consumer), None);
 	pass(&mut app, source, 3, Some(Value(30)));
@@ -380,7 +380,7 @@ fn a_want_keeps_the_data_a_node_no_longer_uses() {
 fn component_data_can_be_added_after_its_nodes() {
 	let mut app = App::new();
 	app.add_plugins(BileDataPlugin);
-	app.register_producer_simple::<Num, Producer>().add_component_data::<Num>();
+	app.register_component_as::<dyn FulfillerAPI<Num>, Producer>().add_component_data::<Num>();
 	let source = app.world_mut().spawn(Producer::default()).id();
 	let entity = app.world_mut().spawn_empty().id();
 	want::<Num>(&mut app.world_mut().entity_mut(entity), 3);

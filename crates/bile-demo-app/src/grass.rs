@@ -7,8 +7,9 @@ use bevy::{
 	prelude::*,
 	tasks::{block_on, AsyncComputeTaskPool, Task},
 };
+use bevy_trait_query::RegisterExt;
 use bile_components::{AddComponentData, ComponentData};
-use bile_data::{BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request, simple::{self, consuming::BileRegisterSimpleConsumer, producing::BileRegisterSimpleProducer}};
+use bile_data::{BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request, simple::api::{DataDirtier, DataPasser, FulfillerAPI, Requester, RequesterAPI, SimpleFulfillerAPI, SimpleRequesterAPI}};
 use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, TileKey};
 
 use crate::{heightmap::{Heightmap, Heights, Raised}, terrain::TerrainClass};
@@ -47,7 +48,7 @@ struct GrassMeshNode {
 	building: Vec<(TileKey, Task<Option<Mesh>>)>,
 }
 
-impl simple::producing::ProducingNodeAPI<GrassMesh> for GrassMeshNode {
+impl SimpleFulfillerAPI<GrassMesh> for GrassMeshNode {
 	fn cost(&self, _request: &Request<GrassMesh>) -> Option<f32> { Some(1.0) }
 
 	fn request(&mut self, request: Request<GrassMesh>) {
@@ -65,7 +66,7 @@ impl simple::producing::ProducingNodeAPI<GrassMesh> for GrassMeshNode {
 	}
 }
 
-impl simple::consuming::ConsumingNodeAPI<Heightmap> for GrassMeshNode {
+impl SimpleRequesterAPI<Heightmap> for GrassMeshNode {
 	fn pass_data(&mut self, tile_key: &TileKey, _dirty_state: DirtyState, heights: &Arc<Heights>) {
 		self.ready.push((*tile_key, heights.clone()));
 	}
@@ -78,7 +79,7 @@ impl simple::consuming::ConsumingNodeAPI<Heightmap> for GrassMeshNode {
 	}
 }
 
-fn dirty_grass_meshes(node: Single<&mut GrassMeshNode>, mut dirtier: simple::producing::DataDirtier<GrassMesh>) {
+fn dirty_grass_meshes(node: Single<&mut GrassMeshNode>, mut dirtier: DataDirtier<GrassMesh>) {
 	for (tile_key, last_clean_tick) in node.into_inner().dirtied.drain(..) {
 		dirtier.mark_dirty(&tile_key, last_clean_tick, None);
 	}
@@ -86,8 +87,8 @@ fn dirty_grass_meshes(node: Single<&mut GrassMeshNode>, mut dirtier: simple::pro
 
 fn update_grass_meshes(
 	node: Single<(Entity, &mut GrassMeshNode)>,
-	mut heightmaps: simple::consuming::Requester<Heightmap>,
-	mut passer: simple::producing::DataPasser<GrassMesh>,
+	mut heightmaps: Requester<Heightmap>,
+	mut passer: DataPasser<GrassMesh>,
 	mut meshes: ResMut<Assets<Mesh>>,
 ) {
 	let (entity, mut node) = node.into_inner();
@@ -203,8 +204,8 @@ impl Plugin for GrassPlugin {
 	fn build(&self, app: &mut App) {
 		app.world_mut().spawn(GrassMeshNode::default());
 		app.add_component_data::<GrassMesh>()
-			.register_producer_simple::<GrassMesh, GrassMeshNode>()
-			.register_consumer_simple::<Heightmap, GrassMeshNode>()
+			.register_component_as::<dyn FulfillerAPI<GrassMesh>, GrassMeshNode>()
+			.register_component_as::<dyn RequesterAPI<Heightmap>, GrassMeshNode>()
 			.add_systems(Startup, setup_grass_material)
 			.add_systems(BileDataSchedule, (dirty_grass_meshes.in_set(BileDataSystemSet::PropagateDirty), update_grass_meshes.in_set(BileDataSystemSet::Request)))
 			.add_systems(PostUpdate, spawn_grass_blades)
