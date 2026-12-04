@@ -70,6 +70,8 @@ pub fn modify_tile_classes(
 	mut tile_instances: Query<(Entity, &mut TileInstances), Without<DesiredComponents>>,
 	mut desired_components: Query<&mut DesiredComponents, Without<TileInstances>>,
 	mut ready_messages: MessageWriter<TileClassReady>,
+	mut added_classes: Local<Vec<ComponentId>>,
+	mut removed_classes: Local<Vec<ComponentId>>,
 ) {
 	for (instances_entity, mut tile_instance) in &mut tile_instances {
 		if tile_instance.tile_class_additions.is_empty() && tile_instance.added_classes.is_empty() {
@@ -82,22 +84,34 @@ pub fn modify_tile_classes(
 					bevy::log::error!("desired_component was not found for entity {}", entity);
 					continue;
 				};
-				let mut entity_commands = commands.entity(entity);
+				added_classes.clear();
+				removed_classes.clear();
 				for (class, delta) in class_additions {
 					if desired_component.update_class(class, delta) {
 						if delta > 0 {
-							unsafe { entity_commands.insert_by_id(class, ()); }
+							added_classes.push(class);
 						} else {
-							for component_id in desired_component.remove_class_components(class) {
-								entity_commands.unwant_by_id(component_id);
-							}
-							entity_commands.remove_by_id(class);
+							removed_classes.push(class);
 						}
 					}
 				}
+				if added_classes.is_empty() && removed_classes.is_empty() {
+					continue;
+				}
+				let mut entity_commands = commands.entity(entity);
 				if desired_component.get_classes().is_empty() {
 					entity_commands.despawn();
 					tile_instance.key_to_entity.remove(tile_key);
+					continue;
+				}
+				for class in added_classes.iter().copied() {
+					unsafe { entity_commands.insert_by_id(class, ()); }
+				}
+				for class in removed_classes.iter().copied() {
+					for component_id in desired_component.remove_class_components(class) {
+						entity_commands.unwant_by_id(component_id);
+					}
+					entity_commands.remove_by_id(class);
 				}
 			} else {
 				let mut desired_component = DesiredComponents::default();
