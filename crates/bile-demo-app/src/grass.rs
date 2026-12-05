@@ -2,18 +2,18 @@ use std::{future::Future, sync::Arc};
 
 use bevy::{
 	asset::RenderAssetUsages,
-	ecs::component::ComponentIdFor,
+	ecs::{component::ComponentIdFor, system::lifetimeless::SResMut},
 	mesh::{Indices, PrimitiveTopology},
 	prelude::*,
 };
 use bile_components::{AddComponentData, ComponentData};
 use bile_data::{
 	DataType,
-	async_compute::{Before, During, DuringQuery, simple::{AsyncComputeSimple, BileAddAsyncComputeSimple, Simple}},
+	async_compute::{BileAddAsyncComputeSimple, MainThread, Simple, SimpleSender},
 };
 use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, TileKey};
 
-use crate::{add_asset::{AddAsset, AddAssetQueryExt}, heightmap::{Heightmap, Heights}, terrain::TerrainClass};
+use crate::{heightmap::{Heightmap, Heights}, terrain::TerrainClass};
 
 const BLADES_PER_TILE: u32 = 6000;
 const BLADE_HEIGHT: f32 = 0.9;
@@ -40,26 +40,18 @@ impl ComponentData for GrassMesh {
 	type Component = Grass;
 }
 
-#[derive(Default)]
-struct GrassMeshBuilder;
-
-impl AsyncComputeSimple for GrassMeshBuilder {
-	type Output = GrassMesh;
-	type Query = (Before<Simple<Heightmap>>, During<AddAsset<Mesh>>);
-
-	fn query_params(&self, &tile_key: &TileKey) -> (TileKey, ()) {
-		(tile_key, ())
-	}
-
-	fn compute(
-		&self,
-		&tile_key: &TileKey,
-		(heights, assets): (Arc<Heights>, DuringQuery<AddAsset<Mesh>>),
-	) -> impl Future<Output = Option<Grass>> + Send + 'static {
-		async move {
-			let mesh = build_grass_mesh(&heights, tile_key)?;
-			Some(Grass(assets.add(mesh).await))
-		}
+fn compute_grass_mesh(
+	In((tile_key, heights, sender)): In<(TileKey, Arc<Heights>, SimpleSender<GrassMesh>)>,
+	meshes: MainThread<SResMut<Assets<Mesh>>>,
+) -> impl Future<Output = ()> + Send + 'static {
+	async move {
+		let Some(mesh) = build_grass_mesh(&heights, tile_key) else {
+			sender.pass(None);
+			return;
+		};
+		meshes.run(move |mut meshes| {
+			sender.pass(Some(Grass(meshes.add(mesh))));
+		});
 	}
 }
 
@@ -156,7 +148,9 @@ pub struct GrassPlugin;
 impl Plugin for GrassPlugin {
 	fn build(&self, app: &mut App) {
 		app.add_component_data::<GrassMesh>()
-			.add_async_compute_simple(GrassMeshBuilder)
+			.compute_simple::<GrassMesh>()
+			.before::<Simple<Heightmap>>(|&tile_key| tile_key)
+			.run(compute_grass_mesh)
 			.add_systems(Startup, setup_grass_material)
 			.add_systems(PostUpdate, spawn_grass_blades)
 			.add_observer(despawn_grass_blades)

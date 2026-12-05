@@ -2,20 +2,20 @@ use std::{future::Future, sync::Arc};
 
 use bevy::{
 	asset::RenderAssetUsages,
-	ecs::component::ComponentIdFor,
+	ecs::{component::ComponentIdFor, system::lifetimeless::SResMut},
 	mesh::{Indices, PrimitiveTopology},
 	prelude::*,
 };
 use bile_components::{AddComponentData, ComponentData};
 use bile_data::{
 	DataType,
-	async_compute::{Before, During, DuringQuery, simple::{AsyncComputeSimple, BileAddAsyncComputeSimple, Simple}},
+	async_compute::{BileAddAsyncComputeSimple, MainThread, Simple, SimpleSender},
 };
 use bile_math::NonZeroRegion;
 use bile_scene::NodeBounds;
 use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, RegisterTileClass, TileKey};
 
-use crate::{MainRenderingLoader, add_asset::{AddAsset, AddAssetQueryExt}, heightmap::{Heightmap, Heights}};
+use crate::{MainRenderingLoader, heightmap::{Heightmap, Heights}};
 
 pub const TILE_SIZE: u32 = 64;
 const TILE_QUADS: usize = crate::heightmap::HEIGHTMAP_QUADS;
@@ -50,26 +50,18 @@ impl ComponentData for TerrainMesh {
 	type Component = Mesh3d;
 }
 
-#[derive(Default)]
-struct TerrainMeshBuilder;
-
-impl AsyncComputeSimple for TerrainMeshBuilder {
-	type Output = TerrainMesh;
-	type Query = (Before<Simple<Heightmap>>, During<AddAsset<Mesh>>);
-
-	fn query_params(&self, &tile_key: &TileKey) -> (TileKey, ()) {
-		(tile_key, ())
-	}
-
-	fn compute(
-		&self,
-		&tile_key: &TileKey,
-		(heights, assets): (Arc<Heights>, DuringQuery<AddAsset<Mesh>>),
-	) -> impl Future<Output = Option<Mesh3d>> + Send + 'static {
-		async move {
-			let mesh = build_tile_mesh(&heights, tile_key)?;
-			Some(Mesh3d(assets.add(mesh).await))
-		}
+fn build_terrain_mesh(
+	In((tile_key, heights, sender)): In<(TileKey, Arc<Heights>, SimpleSender<TerrainMesh>)>,
+	meshes: MainThread<SResMut<Assets<Mesh>>>,
+) -> impl Future<Output = ()> + Send + 'static {
+	async move {
+		let Some(mesh) = build_tile_mesh(&heights, tile_key) else {
+			sender.pass(None);
+			return;
+		};
+		meshes.run(move |mut meshes| {
+			sender.pass(Some(Mesh3d(meshes.add(mesh))));
+		});
 	}
 }
 
@@ -163,7 +155,9 @@ impl Plugin for TerrainPlugin {
 		app.world_mut().register_component::<TerrainClass>();
 		app.register_tile_class::<TerrainClass>()
 			.add_component_data::<TerrainMesh>()
-			.add_async_compute_simple(TerrainMeshBuilder)
+			.compute_simple::<TerrainMesh>()
+			.before::<Simple<Heightmap>>(|&tile_key| tile_key)
+			.run(build_terrain_mesh)
 			.add_systems(Startup, spawn_terrain)
 			.add_systems(PostUpdate, add_terrain_materials)
 			.add_systems(BileTilesSchedule, decide_terrain_components.in_set(BileTilesSystemSet::UpdateWantedComponents));

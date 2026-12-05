@@ -4,11 +4,12 @@ use crate::{DataType, DirtyState};
 
 /// Abstracts the output transport (`simple`, `streaming`, or `streaming::gather`)
 /// for [`AsyncComputeNode`](super::AsyncComputeNode).
-pub trait OutputBackend: Send + Sync + 'static {
+pub trait OutputBackend: Sized + Send + Sync + 'static {
 	type Data: DataType;
 	type RequestMeta: Copy + Send + Sync + 'static;
 	type EntryState: Default + Send + Sync + 'static;
 	type TaskContext: Clone + Send + Sync + 'static;
+	type TaskSender: Send + Sync + 'static;
 	type TaskOutput: Send + 'static;
 	type PasserParam: SystemParam + 'static;
 	type DirtierParam: SystemParam + 'static;
@@ -20,6 +21,11 @@ pub trait OutputBackend: Send + Sync + 'static {
 	fn is_active(entry: &Self::EntryState) -> bool;
 	fn should_notify_dirty(entry: &Self::EntryState) -> bool;
 	fn new_context() -> Self::TaskContext;
+	fn make_sender(context: &Self::TaskContext) -> Self::TaskSender;
+	fn cancel_context(context: &Self::TaskContext);
+	fn can_finish(context: &Self::TaskContext, task_done: bool) -> bool;
+	fn take_task_output(context: &Self::TaskContext) -> Self::TaskOutput;
+	fn register_fulfiller<N: super::AsyncComputeImpl<Self>>(app: &mut App);
 
 	fn pump_running<'w, 's>(
 		_passer: &mut SystemParamItem<'w, 's, Self::PasserParam>,

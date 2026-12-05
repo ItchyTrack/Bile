@@ -1,10 +1,10 @@
-use std::{collections::BTreeSet, future::Future, marker::PhantomData};
-
-use bevy::{
-	ecs::system::SystemParamItem,
-	prelude::*,
-	tasks::{AsyncComputeTaskPool, Task},
+use std::{
+	collections::BTreeSet,
+	marker::PhantomData,
+	sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}},
 };
+
+use bevy::{ecs::system::SystemParamItem, prelude::*};
 use bevy_trait_query::RegisterExt;
 
 use crate::{
@@ -14,28 +14,115 @@ use crate::{
 	simple::api as simple_api,
 };
 use super::super::{
-	node::{AsyncComputeImpl, AsyncComputeNode, add_node_systems},
+	builder::AsyncComputeBuilder,
+	node::{AsyncComputeImpl, AsyncComputeNode},
 	output_backend::OutputBackend,
-	query::NodeQuery,
 };
 
-/// An async compute node fulfilling a `bile_data::simple` [`DataType`].
-pub trait AsyncComputeSimple: Send + Sync + 'static {
-	type Output: DataType;
-	type Query: NodeQuery;
+struct SimpleSenderInner<DT: DataType> {
+	data: Mutex<Option<DT::Data>>,
+	ready: AtomicBool,
+	cancelled: AtomicBool,
+	sender_count: AtomicUsize,
+}
 
-	fn cost(&self, request: &Request<Self::Output>) -> Option<f32> {
-		let _ = request;
-		Some(1.0)
+/// Handle passed into a `simple` async compute task to deliver its output.
+///
+/// May be passed directly inside the async task or moved into a [`MainThread::run`](crate::async_compute::MainThread::run)
+/// closure so the async task can finish immediately.
+pub struct SimpleSender<DT: DataType> {
+	inner: Arc<SimpleSenderInner<DT>>,
+}
+
+impl<DT: DataType> Clone for SimpleSender<DT> {
+	fn clone(&self) -> Self {
+		self.inner.sender_count.fetch_add(1, Ordering::Relaxed);
+		Self { inner: self.inner.clone() }
+	}
+}
+
+impl<DT: DataType> Drop for SimpleSender<DT> {
+	fn drop(&mut self) {
+		self.inner.sender_count.fetch_sub(1, Ordering::AcqRel);
+	}
+}
+
+impl<DT: DataType> SimpleSender<DT> {
+	/// Returns `true` if the node run has been cancelled or superseded.
+	pub fn is_cancelled(&self) -> bool {
+		self.inner.cancelled.load(Ordering::Acquire)
 	}
 
-	fn query_params(&self, params: &<Self::Output as DataType>::Params) -> <Self::Query as NodeQuery>::BeforeParams;
+	/// Delivers the computed output for this run.
+	pub fn pass(self, data: DT::Data) {
+		let mut guard = self.inner.data.lock().unwrap();
+		assert!(
+			guard.is_none(),
+			"SimpleSender::pass called more than once for {}",
+			std::any::type_name::<DT>(),
+		);
+		*guard = Some(data);
+		drop(guard);
+		self.inner.ready.store(true, Ordering::Release);
+	}
+}
 
-	fn compute(
-		&self,
-		params: &<Self::Output as DataType>::Params,
-		input: <Self::Query as NodeQuery>::Input,
-	) -> impl Future<Output = <Self::Output as DataType>::Data> + Send + 'static;
+#[doc(hidden)]
+pub struct SimpleContext<DT: DataType> {
+	inner: Arc<SimpleSenderInner<DT>>,
+}
+
+impl<DT: DataType> Clone for SimpleContext<DT> {
+	fn clone(&self) -> Self {
+		Self { inner: self.inner.clone() }
+	}
+}
+
+impl<DT: DataType> SimpleContext<DT> {
+	fn new() -> Self {
+		Self {
+			inner: Arc::new(SimpleSenderInner {
+				data: Mutex::new(None),
+				ready: AtomicBool::new(false),
+				cancelled: AtomicBool::new(false),
+				sender_count: AtomicUsize::new(0),
+			}),
+		}
+	}
+
+	fn make_sender(&self) -> SimpleSender<DT> {
+		self.inner.sender_count.fetch_add(1, Ordering::Relaxed);
+		SimpleSender { inner: self.inner.clone() }
+	}
+
+	fn cancel(&self) {
+		self.inner.cancelled.store(true, Ordering::Release);
+	}
+
+	fn can_finish(&self, task_done: bool) -> bool {
+		if self.inner.ready.load(Ordering::Acquire) {
+			return true;
+		}
+		if task_done && self.inner.sender_count.load(Ordering::Acquire) == 0 {
+			if self.inner.ready.load(Ordering::Acquire) {
+				return true;
+			}
+			panic!(
+				"Async compute task for {} finished and dropped all SimpleSenders without calling pass()",
+				std::any::type_name::<DT>(),
+			);
+		}
+		false
+	}
+
+	fn take_output(&self) -> DT::Data {
+		self.inner
+			.data
+			.lock()
+			.unwrap()
+			.take()
+			.expect("SimpleContext::take_output called before SimpleSender::pass")
+	}
 }
 
 pub struct SimpleOutput<DT: DataType>(PhantomData<fn() -> DT>);
@@ -50,7 +137,8 @@ impl<DT: DataType> OutputBackend for SimpleOutput<DT> {
 	type Data = DT;
 	type RequestMeta = ();
 	type EntryState = SimpleEntryState;
-	type TaskContext = ();
+	type TaskContext = SimpleContext<DT>;
+	type TaskSender = SimpleSender<DT>;
 	type TaskOutput = DT::Data;
 	type PasserParam = simple_api::DataPasser<'static, 'static, DT>;
 	type DirtierParam = simple_api::DataDirtier<'static, 'static, DT>;
@@ -82,14 +170,36 @@ impl<DT: DataType> OutputBackend for SimpleOutput<DT> {
 		entry.used.is_some()
 	}
 
-	fn new_context() {}
+	fn new_context() -> Self::TaskContext {
+		SimpleContext::new()
+	}
+
+	fn make_sender(context: &Self::TaskContext) -> Self::TaskSender {
+		context.make_sender()
+	}
+
+	fn cancel_context(context: &Self::TaskContext) {
+		context.cancel();
+	}
+
+	fn can_finish(context: &Self::TaskContext, task_done: bool) -> bool {
+		context.can_finish(task_done)
+	}
+
+	fn take_task_output(context: &Self::TaskContext) -> Self::TaskOutput {
+		context.take_output()
+	}
+
+	fn register_fulfiller<N: AsyncComputeImpl<Self>>(app: &mut App) {
+		app.register_component_as::<dyn simple_api::FulfillerAPI<DT>, AsyncComputeNode<N, Self>>();
+	}
 
 	fn on_finish<'w, 's>(
 		passer: &mut SystemParamItem<'w, 's, Self::PasserParam>,
 		node_entity: Entity,
 		params: &DT::Params,
 		entry: &mut Self::EntryState,
-		(): (),
+		_context: Self::TaskContext,
 		output: DT::Data,
 		run_dirty: DirtyState,
 	) -> bool {
@@ -109,50 +219,28 @@ impl<DT: DataType> OutputBackend for SimpleOutput<DT> {
 	}
 }
 
-impl<N: AsyncComputeSimple> AsyncComputeImpl<SimpleOutput<N::Output>> for N {
-	type Query = N::Query;
-
-	fn cost(&self, request: &Request<N::Output>) -> Option<f32> {
-		AsyncComputeSimple::cost(self, request)
-	}
-
-	fn query_params(&self, params: &<N::Output as DataType>::Params) -> <Self::Query as NodeQuery>::BeforeParams {
-		AsyncComputeSimple::query_params(self, params)
-	}
-
-	fn spawn(
-		&self,
-		params: &<N::Output as DataType>::Params,
-		input: <Self::Query as NodeQuery>::Input,
-		(): (),
-	) -> Task<<N::Output as DataType>::Data> {
-		AsyncComputeTaskPool::get().spawn(AsyncComputeSimple::compute(self, params, input))
-	}
-}
-
-impl<N: AsyncComputeSimple> simple_api::SimpleFulfillerAPI<N::Output> for AsyncComputeNode<N, SimpleOutput<N::Output>> {
-	fn cost(&self, request: &Request<N::Output>) -> Option<f32> {
+impl<DT: DataType, N: AsyncComputeImpl<SimpleOutput<DT>>> simple_api::SimpleFulfillerAPI<DT>
+	for AsyncComputeNode<N, SimpleOutput<DT>>
+{
+	fn cost(&self, request: &Request<DT>) -> Option<f32> {
 		AsyncComputeImpl::cost(self.inner(), request)
 	}
 
-	fn request(&mut self, request: Request<N::Output>) {
+	fn request(&mut self, request: Request<DT>) {
 		self.push_request((), request);
 	}
 
-	fn cancel(&mut self, params: &<N::Output as DataType>::Params, latest: DirtyState, oldest: Option<u64>) {
+	fn cancel(&mut self, params: &DT::Params, latest: DirtyState, oldest: Option<u64>) {
 		self.push_cancel(params.clone(), latest, oldest);
 	}
 }
 
 pub trait BileAddAsyncComputeSimple {
-	fn add_async_compute_simple<N: AsyncComputeSimple>(&mut self, node: N) -> &mut Self;
+	fn compute_simple<DT: DataType>(&mut self) -> AsyncComputeBuilder<'_, SimpleOutput<DT>>;
 }
 
 impl BileAddAsyncComputeSimple for App {
-	fn add_async_compute_simple<N: AsyncComputeSimple>(&mut self, node: N) -> &mut Self {
-		add_node_systems::<N, SimpleOutput<N::Output>>(self, node, |app| {
-			app.register_component_as::<dyn simple_api::FulfillerAPI<N::Output>, AsyncComputeNode<N, SimpleOutput<N::Output>>>();
-		});
-		self
+	fn compute_simple<DT: DataType>(&mut self) -> AsyncComputeBuilder<'_, SimpleOutput<DT>> {
+		AsyncComputeBuilder::new(self)
 	}
 }
