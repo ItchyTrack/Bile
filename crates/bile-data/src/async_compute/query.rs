@@ -1,4 +1,5 @@
 use std::{
+	hash::Hash,
 	marker::PhantomData,
 	pin::Pin,
 	sync::{Arc, Mutex},
@@ -9,7 +10,7 @@ use bevy::prelude::*;
 use rustc_hash::FxHashMap;
 
 use crate::{DirtyState, dyn_system_params::DynSystemParams};
-use super::query_source::{AsyncQueryParams, QuerySource};
+use super::query_source::{QuerySource, SingleDepTracker};
 
 // ============================ QueryBatch (for Before<B>) ============================
 
@@ -22,42 +23,91 @@ pub trait QueryBatch: Send + Sync + 'static {
 	type HeldDeps: Send + Sync + 'static;
 	type Completed: Send + 'static;
 	type Dirtied: Send + 'static;
+	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static>: Default + Send + Sync + 'static;
 
-	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>);
+	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>);
 
-	fn drain_dirtied(
+	fn drain_dirtied<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) -> Self::Dirtied;
 
-	fn drain_completed(
+	fn drain_completed<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) -> Self::Completed;
 
-	fn begin(
+	fn begin<K: ?Sized + 'static>(
 		params: Self::Params,
 		allowed_tick: DirtyState,
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) -> (Self::State, Self::HeldDeps);
 
-	fn advance(state: &mut Self::State, allowed_tick: DirtyState, completed: &Self::Completed);
+	fn advance<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		state: &mut Self::State,
+		allowed_tick: DirtyState,
+		completed: &Self::Completed,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	);
 
 	fn is_ready(state: &Self::State) -> bool;
 
 	fn take_output(state: Self::State) -> (Self::Output, DirtyState);
 
-	fn check_dirtied(deps: &Self::HeldDeps, dirtied: &Self::Dirtied) -> Option<u64>;
+	fn track_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		state: &Self::State,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	);
 
-	fn release(
+	fn untrack_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		state: &Self::State,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	);
+
+	fn track_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		deps: &Self::HeldDeps,
+		out_params: &Out,
+		delivered: bool,
+		tracker: &mut Self::Tracker<Out>,
+	);
+
+	fn untrack_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		deps: &Self::HeldDeps,
+		out_params: &Out,
+		delivered: bool,
+		tracker: &mut Self::Tracker<Out>,
+	);
+
+	fn promote_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		deps: &Self::HeldDeps,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	);
+
+	fn collect_waiting_completed<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		completed: &Self::Completed,
+		tracker: &Self::Tracker<Out>,
+		on_ready: &mut impl FnMut(&Out),
+	);
+
+	fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		dirtied: &Self::Dirtied,
+		tracker: &Self::Tracker<Out>,
+		on_entry: &mut impl FnMut(&Out, u64, bool, bool),
+	);
+
+	fn release<K: ?Sized + 'static>(
 		deps: Self::HeldDeps,
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	);
 }
 
@@ -72,39 +122,40 @@ impl<S: QuerySource> QueryBatch for S {
 	type Output = S::Output;
 	type State = SingleBatchState<S>;
 	type HeldDeps = (S::Params, DirtyState);
-	type Completed = Vec<(S::Params, DirtyState, S::Output)>;
-	type Dirtied = Vec<(S::Params, u64)>;
+	type Completed = FxHashMap<S::Params, Vec<(DirtyState, S::Output)>>;
+	type Dirtied = FxHashMap<S::Params, u64>;
+	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = SingleDepTracker<S::Params, Out>;
 
-	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) {
-		slots.push(S::register_and_spawn_slot(app));
+	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>) {
+		slots.push(S::register_and_spawn_slot::<K>(app));
 	}
 
-	fn drain_dirtied(
+	fn drain_dirtied<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) -> Self::Dirtied {
 		let slot = slots[*cursor];
 		*cursor += 1;
 		S::drain_dirtied(dyn_params, slot)
 	}
 
-	fn drain_completed(
+	fn drain_completed<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) -> Self::Completed {
 		let slot = slots[*cursor];
 		*cursor += 1;
 		S::drain_completed(dyn_params, slot)
 	}
 
-	fn begin(
+	fn begin<K: ?Sized + 'static>(
 		params: Self::Params,
 		allowed_tick: DirtyState,
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) -> (Self::State, Self::HeldDeps) {
 		let slot = slots[*cursor];
 		*cursor += 1;
@@ -114,13 +165,18 @@ impl<S: QuerySource> QueryBatch for S {
 		(SingleBatchState { params, result: immediate }, held)
 	}
 
-	fn advance(state: &mut Self::State, allowed_tick: DirtyState, completed: &Self::Completed) {
+	fn advance<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		state: &mut Self::State,
+		allowed_tick: DirtyState,
+		completed: &Self::Completed,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	) {
 		if state.result.is_some() { return; }
-		for (params, dirty_state, output) in completed {
-			if params == &state.params && dirty_state.satisfies(allowed_tick) {
-				state.result = Some((output.clone(), *dirty_state));
-				break;
-			}
+		let Some(items) = completed.get(&state.params) else { return };
+		if let Some((dirty_state, output)) = items.iter().rev().find(|(dirty_state, _)| dirty_state.satisfies(allowed_tick)) {
+			state.result = Some((output.clone(), *dirty_state));
+			tracker.untrack_waiting(&state.params, out_params);
 		}
 	}
 
@@ -132,15 +188,73 @@ impl<S: QuerySource> QueryBatch for S {
 		state.result.expect("QueryBatch::take_output called before ready")
 	}
 
-	fn check_dirtied((held_params, _): &Self::HeldDeps, dirtied: &Self::Dirtied) -> Option<u64> {
-		dirtied.iter().filter(|(p, _)| p == held_params).map(|&(_, tick)| tick).min()
+	fn track_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		state: &Self::State,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		if state.result.is_none() {
+			tracker.track_waiting(&state.params, out_params);
+		}
 	}
 
-	fn release(
+	fn untrack_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		state: &Self::State,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		if state.result.is_none() {
+			tracker.untrack_waiting(&state.params, out_params);
+		}
+	}
+
+	fn track_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		(params, _): &Self::HeldDeps,
+		out_params: &Out,
+		delivered: bool,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		tracker.track_held(params, out_params, delivered);
+	}
+
+	fn untrack_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		(params, _): &Self::HeldDeps,
+		out_params: &Out,
+		delivered: bool,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		tracker.untrack_held(params, out_params, delivered);
+	}
+
+	fn promote_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		(params, _): &Self::HeldDeps,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		tracker.promote_held(params, out_params);
+	}
+
+	fn collect_waiting_completed<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		completed: &Self::Completed,
+		tracker: &Self::Tracker<Out>,
+		on_ready: &mut impl FnMut(&Out),
+	) {
+		tracker.for_each_waiting_completed(completed, on_ready);
+	}
+
+	fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		dirtied: &Self::Dirtied,
+		tracker: &Self::Tracker<Out>,
+		on_entry: &mut impl FnMut(&Out, u64, bool, bool),
+	) {
+		tracker.for_each_held_dirtied(dirtied, on_entry);
+	}
+
+	fn release<K: ?Sized + 'static>(
 		(params, allowed_tick): Self::HeldDeps,
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) {
 		let slot = slots[*cursor];
 		*cursor += 1;
@@ -156,33 +270,34 @@ impl<B: QueryBatch> QueryBatch for Option<B> {
 	type HeldDeps = Option<B::HeldDeps>;
 	type Completed = B::Completed;
 	type Dirtied = B::Dirtied;
+	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = B::Tracker<Out>;
 
-	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) {
-		B::register_and_spawn_slots(app, slots);
+	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>) {
+		B::register_and_spawn_slots::<K>(app, slots);
 	}
 
-	fn drain_dirtied(
+	fn drain_dirtied<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) -> Self::Dirtied {
 		B::drain_dirtied(slots, cursor, dyn_params)
 	}
 
-	fn drain_completed(
+	fn drain_completed<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) -> Self::Completed {
 		B::drain_completed(slots, cursor, dyn_params)
 	}
 
-	fn begin(
+	fn begin<K: ?Sized + 'static>(
 		params: Self::Params,
 		allowed_tick: DirtyState,
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) -> (Self::State, Self::HeldDeps) {
 		let start = *cursor;
 		*cursor = start + B::SLOT_COUNT;
@@ -196,9 +311,15 @@ impl<B: QueryBatch> QueryBatch for Option<B> {
 		}
 	}
 
-	fn advance(state: &mut Self::State, allowed_tick: DirtyState, completed: &Self::Completed) {
+	fn advance<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		state: &mut Self::State,
+		allowed_tick: DirtyState,
+		completed: &Self::Completed,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	) {
 		if let Some(state) = state {
-			B::advance(state, allowed_tick, completed);
+			B::advance(state, allowed_tick, completed, out_params, tracker);
 		}
 	}
 
@@ -216,15 +337,79 @@ impl<B: QueryBatch> QueryBatch for Option<B> {
 		}
 	}
 
-	fn check_dirtied(deps: &Self::HeldDeps, dirtied: &Self::Dirtied) -> Option<u64> {
-		deps.as_ref().and_then(|d| B::check_dirtied(d, dirtied))
+	fn track_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		state: &Self::State,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		if let Some(s) = state {
+			B::track_waiting(s, out_params, tracker);
+		}
 	}
 
-	fn release(
+	fn untrack_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		state: &Self::State,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		if let Some(s) = state {
+			B::untrack_waiting(s, out_params, tracker);
+		}
+	}
+
+	fn track_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		deps: &Self::HeldDeps,
+		out_params: &Out,
+		delivered: bool,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		if let Some(d) = deps {
+			B::track_held(d, out_params, delivered, tracker);
+		}
+	}
+
+	fn untrack_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		deps: &Self::HeldDeps,
+		out_params: &Out,
+		delivered: bool,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		if let Some(d) = deps {
+			B::untrack_held(d, out_params, delivered, tracker);
+		}
+	}
+
+	fn promote_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		deps: &Self::HeldDeps,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		if let Some(d) = deps {
+			B::promote_held(d, out_params, tracker);
+		}
+	}
+
+	fn collect_waiting_completed<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		completed: &Self::Completed,
+		tracker: &Self::Tracker<Out>,
+		on_ready: &mut impl FnMut(&Out),
+	) {
+		B::collect_waiting_completed(completed, tracker, on_ready);
+	}
+
+	fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		dirtied: &Self::Dirtied,
+		tracker: &Self::Tracker<Out>,
+		on_entry: &mut impl FnMut(&Out, u64, bool, bool),
+	) {
+		B::collect_dirtied(dirtied, tracker, on_entry);
+	}
+
+	fn release<K: ?Sized + 'static>(
 		deps: Self::HeldDeps,
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) {
 		let start = *cursor;
 		*cursor = start + B::SLOT_COUNT;
@@ -243,33 +428,34 @@ impl<B: QueryBatch> QueryBatch for Vec<B> {
 	type HeldDeps = Vec<B::HeldDeps>;
 	type Completed = B::Completed;
 	type Dirtied = B::Dirtied;
+	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = B::Tracker<Out>;
 
-	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) {
-		B::register_and_spawn_slots(app, slots);
+	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>) {
+		B::register_and_spawn_slots::<K>(app, slots);
 	}
 
-	fn drain_dirtied(
+	fn drain_dirtied<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) -> Self::Dirtied {
 		B::drain_dirtied(slots, cursor, dyn_params)
 	}
 
-	fn drain_completed(
+	fn drain_completed<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) -> Self::Completed {
 		B::drain_completed(slots, cursor, dyn_params)
 	}
 
-	fn begin(
+	fn begin<K: ?Sized + 'static>(
 		params: Self::Params,
 		allowed_tick: DirtyState,
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) -> (Self::State, Self::HeldDeps) {
 		let start = *cursor;
 		*cursor = start + B::SLOT_COUNT;
@@ -284,9 +470,15 @@ impl<B: QueryBatch> QueryBatch for Vec<B> {
 		(states, deps)
 	}
 
-	fn advance(state: &mut Self::State, allowed_tick: DirtyState, completed: &Self::Completed) {
+	fn advance<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		state: &mut Self::State,
+		allowed_tick: DirtyState,
+		completed: &Self::Completed,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	) {
 		for item in state.iter_mut() {
-			B::advance(item, allowed_tick, completed);
+			B::advance(item, allowed_tick, completed, out_params, tracker);
 		}
 	}
 
@@ -305,15 +497,79 @@ impl<B: QueryBatch> QueryBatch for Vec<B> {
 		(outputs, min_dirty)
 	}
 
-	fn check_dirtied(deps: &Self::HeldDeps, dirtied: &Self::Dirtied) -> Option<u64> {
-		deps.iter().filter_map(|d| B::check_dirtied(d, dirtied)).min()
+	fn track_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		state: &Self::State,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		for item in state {
+			B::track_waiting(item, out_params, tracker);
+		}
 	}
 
-	fn release(
+	fn untrack_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		state: &Self::State,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		for item in state {
+			B::untrack_waiting(item, out_params, tracker);
+		}
+	}
+
+	fn track_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		deps: &Self::HeldDeps,
+		out_params: &Out,
+		delivered: bool,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		for d in deps {
+			B::track_held(d, out_params, delivered, tracker);
+		}
+	}
+
+	fn untrack_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		deps: &Self::HeldDeps,
+		out_params: &Out,
+		delivered: bool,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		for d in deps {
+			B::untrack_held(d, out_params, delivered, tracker);
+		}
+	}
+
+	fn promote_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		deps: &Self::HeldDeps,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		for d in deps {
+			B::promote_held(d, out_params, tracker);
+		}
+	}
+
+	fn collect_waiting_completed<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		completed: &Self::Completed,
+		tracker: &Self::Tracker<Out>,
+		on_ready: &mut impl FnMut(&Out),
+	) {
+		B::collect_waiting_completed(completed, tracker, on_ready);
+	}
+
+	fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		dirtied: &Self::Dirtied,
+		tracker: &Self::Tracker<Out>,
+		on_entry: &mut impl FnMut(&Out, u64, bool, bool),
+	) {
+		B::collect_dirtied(dirtied, tracker, on_entry);
+	}
+
+	fn release<K: ?Sized + 'static>(
 		deps: Self::HeldDeps,
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) {
 		let start = *cursor;
 		*cursor = start + B::SLOT_COUNT;
@@ -345,16 +601,29 @@ struct DuringSharedInner<S: QuerySource> {
 	cancelled: Vec<u64>,
 	results: FxHashMap<u64, S::Output>,
 	wakers: FxHashMap<u64, Waker>,
+	run_id: u64,
+	inbox: Arc<Mutex<Vec<u64>>>,
+	inbox_queued: bool,
 }
 
-impl<S: QuerySource> Default for DuringSharedInner<S> {
-	fn default() -> Self {
+impl<S: QuerySource> DuringSharedInner<S> {
+	fn new(run_id: u64, inbox: Arc<Mutex<Vec<u64>>>) -> Self {
 		Self {
 			next_call_id: 0,
 			outgoing: Vec::new(),
 			cancelled: Vec::new(),
 			results: FxHashMap::default(),
 			wakers: FxHashMap::default(),
+			run_id,
+			inbox,
+			inbox_queued: false,
+		}
+	}
+
+	fn notify_inbox(&mut self) {
+		if !self.inbox_queued {
+			self.inbox_queued = true;
+			self.inbox.lock().unwrap().push(self.run_id);
 		}
 	}
 }
@@ -426,6 +695,7 @@ impl<S: QuerySource> std::future::Future for DuringFuture<S> {
 			allowed_tick: this.allowed_tick,
 			waker: cx.waker().clone(),
 		});
+		inner.notify_inbox();
 		this.call_id = Some(call_id);
 		Poll::Pending
 	}
@@ -438,6 +708,7 @@ impl<S: QuerySource> Drop for DuringFuture<S> {
 			inner.results.remove(&call_id);
 			inner.wakers.remove(&call_id);
 			inner.cancelled.push(call_id);
+			inner.notify_inbox();
 		}
 	}
 }
@@ -445,13 +716,40 @@ impl<S: QuerySource> Drop for DuringFuture<S> {
 pub struct DuringRunState<S: QuerySource> {
 	shared: Arc<Mutex<DuringSharedInner<S>>>,
 	waiting: FxHashMap<u64, WaitingDuringCall<S>>,
+	waiting_by_params: FxHashMap<S::Params, Vec<u64>>,
 }
 
-impl<S: QuerySource> Default for DuringRunState<S> {
-	fn default() -> Self {
+fn resolve_during_ids<S: QuerySource>(
+	waiting: &FxHashMap<u64, WaitingDuringCall<S>>,
+	ids: &[u64],
+	items: &[(DirtyState, S::Output)],
+	resolved: &mut Vec<(u64, S::Output, DirtyState)>,
+) {
+	for &call_id in ids {
+		let wait = &waiting[&call_id];
+		if let Some((dirty_state, output)) = items.iter().rev().find(|(ds, _)| ds.satisfies(wait.allowed_tick)) {
+			resolved.push((call_id, output.clone(), *dirty_state));
+		}
+	}
+}
+
+impl<S: QuerySource> DuringRunState<S> {
+	fn new(run_id: u64, inbox: Arc<Mutex<Vec<u64>>>) -> Self {
 		Self {
-			shared: Arc::new(Mutex::new(DuringSharedInner::default())),
+			shared: Arc::new(Mutex::new(DuringSharedInner::new(run_id, inbox))),
 			waiting: FxHashMap::default(),
+			waiting_by_params: FxHashMap::default(),
+		}
+	}
+
+	fn remove_waiting_by_param(&mut self, params: &S::Params, call_id: u64) {
+		if let Some(ids) = self.waiting_by_params.get_mut(params) {
+			if let Some(pos) = ids.iter().position(|&id| id == call_id) {
+				ids.swap_remove(pos);
+			}
+			if ids.is_empty() {
+				self.waiting_by_params.remove(params);
+			}
 		}
 	}
 }
@@ -473,10 +771,11 @@ pub trait NodeQuery: Send + Sync + 'static {
 	type Input: Send + Sync + 'static;
 	type NodeInput<Params: Send + Sync + 'static, Sender: Send + Sync + 'static>: Send + Sync + 'static;
 	type BeforeState: Send + Sync + 'static;
-	type DuringState: Default + Send + Sync + 'static;
+	type DuringState: Send + Sync + 'static;
 	type HeldDeps: Send + Sync + 'static;
 	type Completed: Send + 'static;
 	type Dirtied: Send + 'static;
+	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static>: Default + Send + Sync + 'static;
 
 	fn make_node_input<Params: Send + Sync + 'static, Sender: Send + Sync + 'static>(
 		params: Params,
@@ -484,29 +783,37 @@ pub trait NodeQuery: Send + Sync + 'static {
 		sender: Sender,
 	) -> Self::NodeInput<Params, Sender>;
 
-	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>);
+	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>);
 
-	fn drain_dirtied(
+	fn drain_dirtied<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) -> Self::Dirtied;
 
-	fn drain_completed(
+	fn drain_completed<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) -> Self::Completed;
 
-	fn begin_run(
+	fn begin_run<K: ?Sized + 'static>(
 		before_params: Self::BeforeParams,
 		allowed_tick: DirtyState,
+		run_id: u64,
+		during_inbox: &Arc<Mutex<Vec<u64>>>,
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) -> (Self::BeforeState, Self::DuringState, Self::HeldDeps);
 
-	fn advance_before(before: &mut Self::BeforeState, allowed_tick: DirtyState, completed: &Self::Completed);
+	fn advance_before<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		before: &mut Self::BeforeState,
+		allowed_tick: DirtyState,
+		completed: &Self::Completed,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	);
 
 	fn is_before_ready(before: &Self::BeforeState) -> bool;
 
@@ -516,23 +823,74 @@ pub trait NodeQuery: Send + Sync + 'static {
 		allowed_tick: DirtyState,
 	) -> (Self::Input, DirtyState);
 
-	fn pump_during(
+	fn pump_during<K: ?Sized + 'static, Out: Eq + Hash + Clone + Send + Sync + 'static>(
 		during: &mut Self::DuringState,
 		deps: &mut Self::HeldDeps,
 		completed: &Self::Completed,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 		run_dirty: &mut DirtyState,
 	);
 
-	fn check_dirtied(deps: &Self::HeldDeps, dirtied: &Self::Dirtied) -> Option<u64>;
+	fn track_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		before: &Self::BeforeState,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	);
 
-	fn release_deps(
+	fn untrack_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		before: &Self::BeforeState,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	);
+
+	fn untrack_during_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		during: &Self::DuringState,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	);
+
+	fn track_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		deps: &Self::HeldDeps,
+		out_params: &Out,
+		delivered: bool,
+		tracker: &mut Self::Tracker<Out>,
+	);
+
+	fn untrack_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		deps: &Self::HeldDeps,
+		out_params: &Out,
+		delivered: bool,
+		tracker: &mut Self::Tracker<Out>,
+	);
+
+	fn promote_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		deps: &Self::HeldDeps,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	);
+
+	fn collect_completed_waiters<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		completed: &Self::Completed,
+		tracker: &Self::Tracker<Out>,
+		on_before: &mut impl FnMut(&Out),
+		on_during: &mut impl FnMut(&Out),
+	);
+
+	fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		dirtied: &Self::Dirtied,
+		tracker: &Self::Tracker<Out>,
+		on_entry: &mut impl FnMut(&Out, u64, bool, bool),
+	);
+
+	fn release_deps<K: ?Sized + 'static>(
 		deps: Self::HeldDeps,
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	);
 }
 
@@ -546,6 +904,7 @@ impl NodeQuery for () {
 	type HeldDeps = ();
 	type Completed = ();
 	type Dirtied = ();
+	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = ();
 
 	fn make_node_input<Params: Send + Sync + 'static, Sender: Send + Sync + 'static>(
 		params: Params,
@@ -555,32 +914,43 @@ impl NodeQuery for () {
 		(params, sender)
 	}
 
-	fn register_and_spawn_slots(_app: &mut App, _slots: &mut Vec<Entity>) {}
-	fn drain_dirtied(_: &[Entity], _: &mut usize, _: &mut DynSystemParams<AsyncQueryParams>) {}
-	fn drain_completed(_: &[Entity], _: &mut usize, _: &mut DynSystemParams<AsyncQueryParams>) {}
-	fn begin_run(
+	fn register_and_spawn_slots<K: ?Sized + 'static>(_app: &mut App, _slots: &mut Vec<Entity>) {}
+	fn drain_dirtied<K: ?Sized + 'static>(_: &[Entity], _: &mut usize, _: &mut DynSystemParams<K>) {}
+	fn drain_completed<K: ?Sized + 'static>(_: &[Entity], _: &mut usize, _: &mut DynSystemParams<K>) {}
+	fn begin_run<K: ?Sized + 'static>(
 		(): (),
 		_: DirtyState,
+		_: u64,
+		_: &Arc<Mutex<Vec<u64>>>,
 		_: &[Entity],
 		_: &mut usize,
-		_: &mut DynSystemParams<AsyncQueryParams>,
+		_: &mut DynSystemParams<K>,
 	) -> ((), (), ()) {
 		((), (), ())
 	}
-	fn advance_before(_: &mut (), _: DirtyState, _: &()) {}
+	fn advance_before<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &mut (), _: DirtyState, _: &(), _: &Out, _: &mut ()) {}
 	fn is_before_ready(_: &()) -> bool { true }
 	fn take_input((): (), _: &(), _: DirtyState) -> ((), DirtyState) { ((), DirtyState::UpToDate) }
-	fn pump_during(
+	fn pump_during<K: ?Sized + 'static, Out: Eq + Hash + Clone + Send + Sync + 'static>(
 		_: &mut (),
 		_: &mut (),
 		_: &(),
+		_: &Out,
+		_: &mut (),
 		_: &[Entity],
 		_: &mut usize,
-		_: &mut DynSystemParams<AsyncQueryParams>,
+		_: &mut DynSystemParams<K>,
 		_: &mut DirtyState,
 	) {}
-	fn check_dirtied(_: &(), _: &()) -> Option<u64> { None }
-	fn release_deps((): (), _: &[Entity], _: &mut usize, _: &mut DynSystemParams<AsyncQueryParams>) {}
+	fn track_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &(), _: &Out, _: &mut ()) {}
+	fn untrack_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &(), _: &Out, _: &mut ()) {}
+	fn untrack_during_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &(), _: &Out, _: &mut ()) {}
+	fn track_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &(), _: &Out, _: bool, _: &mut ()) {}
+	fn untrack_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &(), _: &Out, _: bool, _: &mut ()) {}
+	fn promote_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &(), _: &Out, _: &mut ()) {}
+	fn collect_completed_waiters<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &(), _: &(), _: &mut impl FnMut(&Out), _: &mut impl FnMut(&Out)) {}
+	fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &(), _: &(), _: &mut impl FnMut(&Out, u64, bool, bool)) {}
+	fn release_deps<K: ?Sized + 'static>((): (), _: &[Entity], _: &mut usize, _: &mut DynSystemParams<K>) {}
 }
 
 impl<B: QueryBatch> NodeQuery for Before<B> {
@@ -593,6 +963,7 @@ impl<B: QueryBatch> NodeQuery for Before<B> {
 	type HeldDeps = B::HeldDeps;
 	type Completed = B::Completed;
 	type Dirtied = B::Dirtied;
+	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = B::Tracker<Out>;
 
 	fn make_node_input<Params: Send + Sync + 'static, Sender: Send + Sync + 'static>(
 		params: Params,
@@ -602,39 +973,47 @@ impl<B: QueryBatch> NodeQuery for Before<B> {
 		(params, input, sender)
 	}
 
-	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) {
-		B::register_and_spawn_slots(app, slots);
+	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>) {
+		B::register_and_spawn_slots::<K>(app, slots);
 	}
 
-	fn drain_dirtied(
+	fn drain_dirtied<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) -> Self::Dirtied {
 		B::drain_dirtied(slots, cursor, dyn_params)
 	}
 
-	fn drain_completed(
+	fn drain_completed<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) -> Self::Completed {
 		B::drain_completed(slots, cursor, dyn_params)
 	}
 
-	fn begin_run(
+	fn begin_run<K: ?Sized + 'static>(
 		before_params: Self::BeforeParams,
 		allowed_tick: DirtyState,
+		_: u64,
+		_: &Arc<Mutex<Vec<u64>>>,
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) -> (Self::BeforeState, Self::DuringState, Self::HeldDeps) {
 		let (state, deps) = B::begin(before_params, allowed_tick, slots, cursor, dyn_params);
 		(state, (), deps)
 	}
 
-	fn advance_before(before: &mut Self::BeforeState, allowed_tick: DirtyState, completed: &Self::Completed) {
-		B::advance(before, allowed_tick, completed);
+	fn advance_before<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		before: &mut Self::BeforeState,
+		allowed_tick: DirtyState,
+		completed: &Self::Completed,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		B::advance(before, allowed_tick, completed, out_params, tracker);
 	}
 
 	fn is_before_ready(before: &Self::BeforeState) -> bool {
@@ -649,28 +1028,91 @@ impl<B: QueryBatch> NodeQuery for Before<B> {
 		B::take_output(before)
 	}
 
-	fn pump_during(
+	fn pump_during<K: ?Sized + 'static, Out: Eq + Hash + Clone + Send + Sync + 'static>(
 		_: &mut Self::DuringState,
 		_: &mut Self::HeldDeps,
 		_: &Self::Completed,
+		_: &Out,
+		_: &mut Self::Tracker<Out>,
 		slots: &[Entity],
 		cursor: &mut usize,
-		_: &mut DynSystemParams<AsyncQueryParams>,
+		_: &mut DynSystemParams<K>,
 		_: &mut DirtyState,
 	) {
 		let _ = slots;
 		*cursor += B::SLOT_COUNT;
 	}
 
-	fn check_dirtied(deps: &Self::HeldDeps, dirtied: &Self::Dirtied) -> Option<u64> {
-		B::check_dirtied(deps, dirtied)
+	fn track_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		before: &Self::BeforeState,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		B::track_waiting(before, out_params, tracker);
 	}
 
-	fn release_deps(
+	fn untrack_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		before: &Self::BeforeState,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		B::untrack_waiting(before, out_params, tracker);
+	}
+
+	fn untrack_during_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		_: &Self::DuringState,
+		_: &Out,
+		_: &mut Self::Tracker<Out>,
+	) {}
+
+	fn track_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		deps: &Self::HeldDeps,
+		out_params: &Out,
+		delivered: bool,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		B::track_held(deps, out_params, delivered, tracker);
+	}
+
+	fn untrack_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		deps: &Self::HeldDeps,
+		out_params: &Out,
+		delivered: bool,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		B::untrack_held(deps, out_params, delivered, tracker);
+	}
+
+	fn promote_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		deps: &Self::HeldDeps,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		B::promote_held(deps, out_params, tracker);
+	}
+
+	fn collect_completed_waiters<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		completed: &Self::Completed,
+		tracker: &Self::Tracker<Out>,
+		on_before: &mut impl FnMut(&Out),
+		_: &mut impl FnMut(&Out),
+	) {
+		B::collect_waiting_completed(completed, tracker, on_before);
+	}
+
+	fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		dirtied: &Self::Dirtied,
+		tracker: &Self::Tracker<Out>,
+		on_entry: &mut impl FnMut(&Out, u64, bool, bool),
+	) {
+		B::collect_dirtied(dirtied, tracker, on_entry);
+	}
+
+	fn release_deps<K: ?Sized + 'static>(
 		deps: Self::HeldDeps,
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) {
 		B::release(deps, slots, cursor, dyn_params);
 	}
@@ -684,8 +1126,9 @@ impl<S: QuerySource> NodeQuery for During<S> {
 	type BeforeState = ();
 	type DuringState = DuringRunState<S>;
 	type HeldDeps = Vec<(S::Params, DirtyState)>;
-	type Completed = Vec<(S::Params, DirtyState, S::Output)>;
-	type Dirtied = Vec<(S::Params, u64)>;
+	type Completed = FxHashMap<S::Params, Vec<(DirtyState, S::Output)>>;
+	type Dirtied = FxHashMap<S::Params, u64>;
+	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = SingleDepTracker<S::Params, Out>;
 
 	fn make_node_input<Params: Send + Sync + 'static, Sender: Send + Sync + 'static>(
 		params: Params,
@@ -695,43 +1138,45 @@ impl<S: QuerySource> NodeQuery for During<S> {
 		(params, input, sender)
 	}
 
-	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) {
-		slots.push(S::register_and_spawn_slot(app));
+	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>) {
+		slots.push(S::register_and_spawn_slot::<K>(app));
 	}
 
-	fn drain_dirtied(
+	fn drain_dirtied<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) -> Self::Dirtied {
 		let slot = slots[*cursor];
 		*cursor += 1;
 		S::drain_dirtied(dyn_params, slot)
 	}
 
-	fn drain_completed(
+	fn drain_completed<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) -> Self::Completed {
 		let slot = slots[*cursor];
 		*cursor += 1;
 		S::drain_completed(dyn_params, slot)
 	}
 
-	fn begin_run(
+	fn begin_run<K: ?Sized + 'static>(
 		(): (),
 		_: DirtyState,
+		run_id: u64,
+		during_inbox: &Arc<Mutex<Vec<u64>>>,
 		slots: &[Entity],
 		cursor: &mut usize,
-		_: &mut DynSystemParams<AsyncQueryParams>,
+		_: &mut DynSystemParams<K>,
 	) -> ((), Self::DuringState, Self::HeldDeps) {
 		let _ = slots[*cursor];
 		*cursor += 1;
-		((), DuringRunState::default(), Vec::new())
+		((), DuringRunState::new(run_id, during_inbox.clone()), Vec::new())
 	}
 
-	fn advance_before(_: &mut (), _: DirtyState, _: &Self::Completed) {}
+	fn advance_before<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &mut (), _: DirtyState, _: &Self::Completed, _: &Out, _: &mut Self::Tracker<Out>) {}
 
 	fn is_before_ready(_: &()) -> bool { true }
 
@@ -743,34 +1188,47 @@ impl<S: QuerySource> NodeQuery for During<S> {
 		(DuringQuery { shared: during.shared.clone(), default_allowed_tick: allowed_tick }, DirtyState::UpToDate)
 	}
 
-	fn pump_during(
+	fn pump_during<K: ?Sized + 'static, Out: Eq + Hash + Clone + Send + Sync + 'static>(
 		during: &mut Self::DuringState,
 		deps: &mut Self::HeldDeps,
 		completed: &Self::Completed,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 		run_dirty: &mut DirtyState,
 	) {
 		let slot = slots[*cursor];
 		*cursor += 1;
-		let outgoing = {
+		let (outgoing, cancelled) = {
 			let mut inner = during.shared.lock().unwrap();
-			for call_id in inner.cancelled.drain(..) {
-				during.waiting.remove(&call_id);
-			}
-			std::mem::take(&mut inner.outgoing)
+			inner.inbox_queued = false;
+			(
+				std::mem::take(&mut inner.outgoing),
+				std::mem::take(&mut inner.cancelled),
+			)
 		};
+
+		for call_id in cancelled {
+			if let Some(wait) = during.waiting.remove(&call_id) {
+				during.remove_waiting_by_param(&wait.params, call_id);
+				tracker.untrack_waiting(&wait.params, out_params);
+			}
+		}
 
 		let mut ready_to_deliver: Vec<(u64, S::Output, Waker)> = Vec::new();
 		for call in outgoing {
 			deps.push((call.params.clone(), call.allowed_tick));
+			tracker.track_held(&call.params, out_params, false);
 			if let Some((output, dirty_state)) = S::acquire(dyn_params, slot, &call.params, call.allowed_tick)
 				&& dirty_state.satisfies(call.allowed_tick)
 			{
 				*run_dirty = (*run_dirty).min(dirty_state);
 				ready_to_deliver.push((call.call_id, output, call.waker));
 			} else {
+				during.waiting_by_params.entry(call.params.clone()).or_default().push(call.call_id);
+				tracker.track_waiting(&call.params, out_params);
 				during.waiting.insert(call.call_id, WaitingDuringCall {
 					params: call.params,
 					allowed_tick: call.allowed_tick,
@@ -779,19 +1237,26 @@ impl<S: QuerySource> NodeQuery for During<S> {
 			}
 		}
 
-		if !during.waiting.is_empty() && !completed.is_empty() {
-			let mut resolved = Vec::new();
-			for (&call_id, wait) in &during.waiting {
-				if let Some((_, dirty_state, output)) = completed
-					.iter()
-					.find(|(params, dirty_state, _)| params == &wait.params && dirty_state.satisfies(wait.allowed_tick))
-				{
-					*run_dirty = (*run_dirty).min(*dirty_state);
-					resolved.push((call_id, output.clone()));
+		if !during.waiting_by_params.is_empty() && !completed.is_empty() {
+			let mut resolved: Vec<(u64, S::Output, DirtyState)> = Vec::new();
+			if during.waiting_by_params.len() <= completed.len() {
+				for (params, ids) in &during.waiting_by_params {
+					if let Some(items) = completed.get(params) {
+						resolve_during_ids(&during.waiting, ids, items, &mut resolved);
+					}
+				}
+			} else {
+				for (params, items) in completed {
+					if let Some(ids) = during.waiting_by_params.get(params) {
+						resolve_during_ids(&during.waiting, ids, items, &mut resolved);
+					}
 				}
 			}
-			for (call_id, output) in resolved {
+			for (call_id, output, dirty_state) in resolved {
+				*run_dirty = (*run_dirty).min(dirty_state);
 				if let Some(wait) = during.waiting.remove(&call_id) {
+					during.remove_waiting_by_param(&wait.params, call_id);
+					tracker.untrack_waiting(&wait.params, out_params);
 					ready_to_deliver.push((call_id, output, wait.waker));
 				}
 			}
@@ -814,19 +1279,73 @@ impl<S: QuerySource> NodeQuery for During<S> {
 		}
 	}
 
-	fn check_dirtied(deps: &Self::HeldDeps, dirtied: &Self::Dirtied) -> Option<u64> {
-		dirtied
-			.iter()
-			.filter(|(p, _)| deps.iter().any(|(held, _)| held == p))
-			.map(|&(_, tick)| tick)
-			.min()
+	fn track_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &(), _: &Out, _: &mut Self::Tracker<Out>) {}
+	fn untrack_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &(), _: &Out, _: &mut Self::Tracker<Out>) {}
+
+	fn untrack_during_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		during: &Self::DuringState,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		for (params, ids) in &during.waiting_by_params {
+			tracker.untrack_waiting_n(params, out_params, ids.len());
+		}
 	}
 
-	fn release_deps(
+	fn track_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		deps: &Self::HeldDeps,
+		out_params: &Out,
+		delivered: bool,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		for (params, _) in deps {
+			tracker.track_held(params, out_params, delivered);
+		}
+	}
+
+	fn untrack_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		deps: &Self::HeldDeps,
+		out_params: &Out,
+		delivered: bool,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		for (params, _) in deps {
+			tracker.untrack_held(params, out_params, delivered);
+		}
+	}
+
+	fn promote_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		deps: &Self::HeldDeps,
+		out_params: &Out,
+		tracker: &mut Self::Tracker<Out>,
+	) {
+		for (params, _) in deps {
+			tracker.promote_held(params, out_params);
+		}
+	}
+
+	fn collect_completed_waiters<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		completed: &Self::Completed,
+		tracker: &Self::Tracker<Out>,
+		_: &mut impl FnMut(&Out),
+		on_during: &mut impl FnMut(&Out),
+	) {
+		tracker.for_each_waiting_completed(completed, on_during);
+	}
+
+	fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		dirtied: &Self::Dirtied,
+		tracker: &Self::Tracker<Out>,
+		on_entry: &mut impl FnMut(&Out, u64, bool, bool),
+	) {
+		tracker.for_each_held_dirtied(dirtied, on_entry);
+	}
+
+	fn release_deps<K: ?Sized + 'static>(
 		deps: Self::HeldDeps,
 		slots: &[Entity],
 		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+		dyn_params: &mut DynSystemParams<K>,
 	) {
 		let slot = slots[*cursor];
 		*cursor += 1;
@@ -848,6 +1367,7 @@ macro_rules! impl_node_query_tuple {
 			type HeldDeps = ($($Q::HeldDeps,)+);
 			type Completed = ($($Q::Completed,)+);
 			type Dirtied = ($($Q::Dirtied,)+);
+			type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = ($($Q::Tracker<Out>,)+);
 
 			fn make_node_input<Params: Send + Sync + 'static, Sender: Send + Sync + 'static>(
 				params: Params,
@@ -857,39 +1377,47 @@ macro_rules! impl_node_query_tuple {
 				(params, input, sender)
 			}
 
-			fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) {
-				$($Q::register_and_spawn_slots(app, slots);)+
+			fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>) {
+				$($Q::register_and_spawn_slots::<K>(app, slots);)+
 			}
 
-			fn drain_dirtied(
+			fn drain_dirtied<K: ?Sized + 'static>(
 				slots: &[Entity],
 				cursor: &mut usize,
-				dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+				dyn_params: &mut DynSystemParams<K>,
 			) -> Self::Dirtied {
 				($($Q::drain_dirtied(slots, cursor, dyn_params),)+)
 			}
 
-			fn drain_completed(
+			fn drain_completed<K: ?Sized + 'static>(
 				slots: &[Entity],
 				cursor: &mut usize,
-				dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+				dyn_params: &mut DynSystemParams<K>,
 			) -> Self::Completed {
 				($($Q::drain_completed(slots, cursor, dyn_params),)+)
 			}
 
-			fn begin_run(
+			fn begin_run<K: ?Sized + 'static>(
 				before_params: Self::BeforeParams,
 				allowed_tick: DirtyState,
+				run_id: u64,
+				during_inbox: &Arc<Mutex<Vec<u64>>>,
 				slots: &[Entity],
 				cursor: &mut usize,
-				dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+				dyn_params: &mut DynSystemParams<K>,
 			) -> (Self::BeforeState, Self::DuringState, Self::HeldDeps) {
-				let res = ($($Q::begin_run(before_params.$idx, allowed_tick, slots, cursor, dyn_params),)+);
+				let res = ($($Q::begin_run(before_params.$idx, allowed_tick, run_id, during_inbox, slots, cursor, dyn_params),)+);
 				(($(res.$idx.0,)+), ($(res.$idx.1,)+), ($(res.$idx.2,)+))
 			}
 
-			fn advance_before(before: &mut Self::BeforeState, allowed_tick: DirtyState, completed: &Self::Completed) {
-				$($Q::advance_before(&mut before.$idx, allowed_tick, &completed.$idx);)+
+			fn advance_before<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+				before: &mut Self::BeforeState,
+				allowed_tick: DirtyState,
+				completed: &Self::Completed,
+				out_params: &Out,
+				tracker: &mut Self::Tracker<Out>,
+			) {
+				$($Q::advance_before(&mut before.$idx, allowed_tick, &completed.$idx, out_params, &mut tracker.$idx);)+
 			}
 
 			fn is_before_ready(before: &Self::BeforeState) -> bool {
@@ -910,33 +1438,92 @@ macro_rules! impl_node_query_tuple {
 				(input, min_dirty)
 			}
 
-			fn pump_during(
+			fn pump_during<K: ?Sized + 'static, Out: Eq + Hash + Clone + Send + Sync + 'static>(
 				during: &mut Self::DuringState,
 				deps: &mut Self::HeldDeps,
 				completed: &Self::Completed,
+				out_params: &Out,
+				tracker: &mut Self::Tracker<Out>,
 				slots: &[Entity],
 				cursor: &mut usize,
-				dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+				dyn_params: &mut DynSystemParams<K>,
 				run_dirty: &mut DirtyState,
 			) {
-				$($Q::pump_during(&mut during.$idx, &mut deps.$idx, &completed.$idx, slots, cursor, dyn_params, run_dirty);)+
+				$($Q::pump_during(&mut during.$idx, &mut deps.$idx, &completed.$idx, out_params, &mut tracker.$idx, slots, cursor, dyn_params, run_dirty);)+
 			}
 
-			fn check_dirtied(deps: &Self::HeldDeps, dirtied: &Self::Dirtied) -> Option<u64> {
-				let mut min_tick: Option<u64> = None;
-				$(
-					if let Some(tick) = $Q::check_dirtied(&deps.$idx, &dirtied.$idx) {
-						min_tick = Some(min_tick.map_or(tick, |prev| prev.min(tick)));
-					}
-				)+
-				min_tick
+			fn track_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+				before: &Self::BeforeState,
+				out_params: &Out,
+				tracker: &mut Self::Tracker<Out>,
+			) {
+				$($Q::track_waiting(&before.$idx, out_params, &mut tracker.$idx);)+
 			}
 
-			fn release_deps(
+			fn untrack_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+				before: &Self::BeforeState,
+				out_params: &Out,
+				tracker: &mut Self::Tracker<Out>,
+			) {
+				$($Q::untrack_waiting(&before.$idx, out_params, &mut tracker.$idx);)+
+			}
+
+			fn untrack_during_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+				during: &Self::DuringState,
+				out_params: &Out,
+				tracker: &mut Self::Tracker<Out>,
+			) {
+				$($Q::untrack_during_waiting(&during.$idx, out_params, &mut tracker.$idx);)+
+			}
+
+			fn track_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+				deps: &Self::HeldDeps,
+				out_params: &Out,
+				delivered: bool,
+				tracker: &mut Self::Tracker<Out>,
+			) {
+				$($Q::track_held(&deps.$idx, out_params, delivered, &mut tracker.$idx);)+
+			}
+
+			fn untrack_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+				deps: &Self::HeldDeps,
+				out_params: &Out,
+				delivered: bool,
+				tracker: &Self::Tracker<Out>,
+			) {
+				$($Q::untrack_held(&deps.$idx, out_params, delivered, &mut tracker.$idx);)+
+			}
+
+			fn promote_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+				deps: &Self::HeldDeps,
+				out_params: &Out,
+				tracker: &mut Self::Tracker<Out>,
+			) {
+				$($Q::promote_held(&deps.$idx, out_params, &mut tracker.$idx);)+
+			}
+
+			fn collect_completed_waiters<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+				completed: &Self::Completed,
+				tracker: &Self::Tracker<Out>,
+				on_before: &mut impl FnMut(&Out),
+				on_during: &mut impl FnMut(&Out),
+			) {
+				$($Q::collect_completed_waiters(&completed.$idx, &tracker.$idx, on_before, on_during);)+
+			}
+
+			fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+				dirtied: &Self::Dirtied,
+				tracker: &Self::Tracker<Out>,
+				on_entry: &mut impl FnMut(&Out, u64, bool, bool),
+			) {
+				$($Q::collect_dirtied(&dirtied.$idx, &tracker.$idx, on_entry);)+
+			}
+
+			fn release_deps<K: ?Sized + 'static>(
 				deps: Self::HeldDeps,
 				slots: &[Entity],
 				cursor: &mut usize,
-				dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+				dyn_params: &mut DynSystemParams<K>,
 			) {
 				$($Q::release_deps(deps.$idx, slots, cursor, dyn_params);)+
 			}
