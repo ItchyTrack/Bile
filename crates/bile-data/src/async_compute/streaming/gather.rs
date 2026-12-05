@@ -1,139 +1,183 @@
-use std::marker::PhantomData;
+use std::{future::Future, marker::PhantomData};
 
-use bevy::{ecs::system::SystemParamItem, prelude::*};
+use bevy::{ecs::system::{SystemParam, SystemParamFunction}, prelude::*};
 
 use crate::{
-	DataType, DirtyState, Request,
+	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request,
+	dyn_system_params::DynSystemParams,
 	streaming::{api as streaming_api, gather::{self, BileRegisterGather}},
 };
 use super::super::{
-	builder::AsyncComputeBuilder,
-	node::{AsyncComputeImpl, AsyncComputeNode},
-	output_backend::OutputBackend,
+	builder::{AsyncComputeBuilder, ComputeTarget, CostFn, register_node_once},
+	main_thread::BatchParam,
+	query::{NodeQuery, QueryMapper},
+	query_source::AsyncQueryParams,
 };
 use super::output::{
-	StreamContext, StreamEntryState, StreamPassOp, StreamSender,
-	stream_any_waiting_satisfied, stream_is_active, stream_on_cancel, stream_on_finish,
-	stream_on_request, stream_on_stale_abort, stream_pump_parts, stream_should_notify_dirty,
-	stream_target_tick,
+	StreamCore, StreamEvent, StreamPassOp, StreamSender,
+	stream_poll_outputs, stream_propagate_dirty, stream_spawn_ready_tasks, stream_update_requests,
 };
 
-pub struct GatherOutput<DT: DataType>(PhantomData<fn() -> DT>);
-
-impl<DT: DataType> OutputBackend for GatherOutput<DT> {
-	type Data = DT;
-	type RequestMeta = streaming_api::StreamId;
-	type EntryState = StreamEntryState;
-	type TaskContext = StreamContext<DT>;
-	type TaskSender = StreamSender<DT>;
-	type TaskOutput = ();
-	type PasserParam = gather::DataPasser<'static, 'static, DT>;
-	type DirtierParam = gather::DataDirtier<'static, 'static, DT>;
-
-	fn on_request(entry: &mut Self::EntryState, stream_id: streaming_api::StreamId, allowed_tick: DirtyState) {
-		stream_on_request(entry, stream_id, allowed_tick);
-	}
-	fn on_cancel(entry: &mut Self::EntryState, latest: DirtyState, oldest: Option<u64>) {
-		stream_on_cancel(entry, latest, oldest);
-	}
-	fn target_tick(entry: &Self::EntryState) -> Option<DirtyState> {
-		stream_target_tick(entry)
-	}
-	fn any_waiting_satisfied(entry: &Self::EntryState, dirty_state: DirtyState) -> bool {
-		stream_any_waiting_satisfied(entry, dirty_state)
-	}
-	fn is_active(entry: &Self::EntryState) -> bool {
-		stream_is_active(entry)
-	}
-	fn should_notify_dirty(entry: &Self::EntryState) -> bool {
-		stream_should_notify_dirty(entry)
-	}
-	fn new_context() -> Self::TaskContext {
-		StreamContext::new()
-	}
-	fn make_sender(context: &Self::TaskContext) -> Self::TaskSender {
-		context.make_sender()
-	}
-	fn cancel_context(context: &Self::TaskContext) {
-		context.cancel();
-	}
-	fn can_finish(context: &Self::TaskContext, task_done: bool) -> bool {
-		context.can_finish(task_done)
-	}
-	fn take_task_output(_context: &Self::TaskContext) {}
-	fn register_fulfiller<N: AsyncComputeImpl<Self>>(app: &mut App) {
-		app.register_producer_gather::<DT, AsyncComputeNode<N, Self>>();
-	}
-
-	fn pump_running<'w, 's>(
-		passer: &mut SystemParamItem<'w, 's, Self::PasserParam>,
-		node_entity: Entity,
-		params: &DT::Params,
-		entry: &mut Self::EntryState,
-		context: &Self::TaskContext,
-		run_dirty: DirtyState,
-	) -> bool {
-		stream_pump_parts(entry, context, run_dirty, |op| match op {
-			StreamPassOp::Push(stream_id, dirty, data) => passer.push(node_entity, stream_id, params, dirty, data),
-			StreamPassOp::Finish(stream_id) => passer.finish(node_entity, stream_id, params),
-		})
-	}
-
-	fn on_finish<'w, 's>(
-		passer: &mut SystemParamItem<'w, 's, Self::PasserParam>,
-		node_entity: Entity,
-		params: &DT::Params,
-		entry: &mut Self::EntryState,
-		context: Self::TaskContext,
-		(): (),
-		run_dirty: DirtyState,
-	) -> bool {
-		stream_on_finish(entry, context, run_dirty, |op| match op {
-			StreamPassOp::Push(stream_id, dirty, data) => passer.push(node_entity, stream_id, params, dirty, data),
-			StreamPassOp::Finish(stream_id) => passer.finish(node_entity, stream_id, params),
-		})
-	}
-
-	fn on_stale_abort<'w, 's>(
-		passer: &mut SystemParamItem<'w, 's, Self::PasserParam>,
-		node_entity: Entity,
-		params: &DT::Params,
-		entry: &mut Self::EntryState,
-	) {
-		stream_on_stale_abort(entry, |stream_id| passer.finish(node_entity, stream_id, params));
-	}
-
-	fn mark_dirty<'w, 's>(
-		dirtier: &mut SystemParamItem<'w, 's, Self::DirtierParam>,
-		params: &DT::Params,
-		tick: u64,
-	) {
-		dirtier.mark_dirty(params, tick, None);
-	}
+#[derive(Component)]
+pub struct GatherAsyncNode<DT: DataType, Q: NodeQuery, Map, Func, Marker> {
+	core: StreamCore<DT, Q, Map, Func>,
+	_marker: PhantomData<fn() -> Marker>,
 }
 
-impl<DT: DataType, N: AsyncComputeImpl<GatherOutput<DT>>> gather::ProducingNodeAPI<DT>
-	for AsyncComputeNode<N, GatherOutput<DT>>
+impl<DT, Q, Map, Func, Marker> gather::ProducingNodeAPI<DT>
+	for GatherAsyncNode<DT, Q, Map, Func, Marker>
+where
+	DT: DataType,
+	Q: NodeQuery,
+	Map: QueryMapper<DT::Params, Q>,
+	Func: Send + Sync + 'static,
+	Marker: 'static,
 {
 	fn cost(&self, request: &Request<DT>) -> Option<f32> {
-		AsyncComputeImpl::cost(self.inner(), request)
+		self.core.cost.eval(request)
 	}
 
 	fn request(&mut self, stream_id: streaming_api::StreamId, request: Request<DT>) {
-		self.push_request(stream_id, request);
+		self.core.events.push(StreamEvent::Request(stream_id, request));
 	}
 
 	fn cancel(&mut self, params: &DT::Params, latest: DirtyState, oldest: Option<u64>) {
-		self.push_cancel(params.clone(), latest, oldest);
+		self.core.events.push(StreamEvent::Cancel(params.clone(), latest, oldest));
+	}
+}
+
+fn propagate_dirty<DT, Q, Map, Func, Marker>(
+	mut params: ParamSet<(
+		Query<&mut GatherAsyncNode<DT, Q, Map, Func, Marker>>,
+		DynSystemParams<AsyncQueryParams>,
+		gather::DataDirtier<'static, 'static, DT>,
+	)>,
+) where
+	DT: DataType,
+	Q: NodeQuery,
+	Map: QueryMapper<DT::Params, Q>,
+	Func: Send + Sync + 'static,
+	Marker: 'static,
+{
+	stream_propagate_dirty(
+		&mut params,
+		|node| &node.core,
+		|node| &mut node.core,
+		|dirtier, p, tick| dirtier.mark_dirty(p, tick, None),
+	);
+}
+
+fn update_requests<DT, Q, Map, Func, Marker>(
+	mut params: ParamSet<(
+		Query<&mut GatherAsyncNode<DT, Q, Map, Func, Marker>>,
+		DynSystemParams<AsyncQueryParams>,
+	)>,
+) where
+	DT: DataType,
+	Q: NodeQuery,
+	Map: QueryMapper<DT::Params, Q>,
+	Func: Send + Sync + 'static,
+	Marker: 'static,
+{
+	stream_update_requests(&mut params, |node| &node.core, |node| &mut node.core);
+}
+
+fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
+	mut params: ParamSet<(
+		Query<(Entity, &mut GatherAsyncNode<DT, Q, Map, Func, Marker>)>,
+		BatchParam<'_, '_, Func::Param>,
+	)>,
+) where
+	DT: DataType,
+	Q: NodeQuery,
+	Map: QueryMapper<DT::Params, Q>,
+	Marker: 'static,
+	Func: SystemParamFunction<Marker, In = In<Q::NodeInput<DT::Params, StreamSender<DT>>>>,
+	Func::Out: Future<Output = ()> + Send + 'static,
+	Func::Param: 'static,
+{
+	stream_spawn_ready_tasks(&mut params, |node| &mut node.core);
+}
+
+fn pass_outputs<DT, Q, Map, Func, Marker>(
+	mut params: ParamSet<(
+		Query<(Entity, &mut GatherAsyncNode<DT, Q, Map, Func, Marker>)>,
+		gather::DataPasser<'static, 'static, DT>,
+	)>,
+) where
+	DT: DataType,
+	Q: NodeQuery,
+	Map: QueryMapper<DT::Params, Q>,
+	Func: Send + Sync + 'static,
+	Marker: 'static,
+{
+	let mut ops: Vec<(Entity, DT::Params, StreamPassOp<DT::Data>)> = Vec::new();
+	{
+		let mut nodes = params.p0();
+		stream_poll_outputs(&mut nodes, |node| &mut node.core, |node_entity, out_params, op| {
+			ops.push((node_entity, out_params.clone(), op));
+		});
+	}
+	if ops.is_empty() { return; }
+
+	let mut passer = params.p1();
+	for (node_entity, out_params, op) in ops {
+		match op {
+			StreamPassOp::Push(stream_id, dirty, data) => passer.push(node_entity, stream_id, &out_params, dirty, data),
+			StreamPassOp::Finish(stream_id) => passer.finish(node_entity, stream_id, &out_params),
+		}
+	}
+}
+
+/// [`ComputeTarget`] for `bile_data::streaming::gather` async compute producers.
+pub struct GatherTarget<DT: DataType>(PhantomData<fn() -> DT>);
+
+impl<DT: DataType> ComputeTarget for GatherTarget<DT> {
+	type Data = DT;
+	type Sender = StreamSender<DT>;
+
+	fn install<Q, Map, Func, Fut, Marker>(
+		app: &mut App,
+		map: Map,
+		cost: CostFn<DT>,
+		func: Func,
+	) where
+		Q: NodeQuery,
+		Map: QueryMapper<DT::Params, Q>,
+		Marker: 'static,
+		Fut: Future<Output = ()> + Send + 'static,
+		Func: SystemParamFunction<Marker, In = In<Q::NodeInput<DT::Params, StreamSender<DT>>>, Out = Fut>,
+		Func::Param: 'static,
+	{
+		let core = StreamCore::new(app, map, cost, func);
+		let _ = Func::Param::init_state(app.world_mut());
+		app.world_mut().spawn((
+			Name::new(std::any::type_name::<DT>()),
+			GatherAsyncNode::<DT, Q, Map, Func, Marker> {
+				core,
+				_marker: PhantomData,
+			},
+		));
+		register_node_once::<GatherAsyncNode<DT, Q, Map, Func, Marker>>(app, |app| {
+			app.register_producer_gather::<DT, GatherAsyncNode<DT, Q, Map, Func, Marker>>();
+			app.add_systems(BileDataSchedule, (
+				propagate_dirty::<DT, Q, Map, Func, Marker>.in_set(BileDataSystemSet::PropagateDirty),
+				(
+					update_requests::<DT, Q, Map, Func, Marker>,
+					spawn_ready_tasks::<DT, Q, Map, Func, Marker>,
+				).chain().in_set(BileDataSystemSet::Request),
+				pass_outputs::<DT, Q, Map, Func, Marker>.in_set(BileDataSystemSet::PassData),
+			));
+		});
 	}
 }
 
 pub trait BileAddAsyncComputeGather {
-	fn compute_gather<DT: DataType>(&mut self) -> AsyncComputeBuilder<'_, GatherOutput<DT>>;
+	fn compute_gather<DT: DataType>(&mut self) -> AsyncComputeBuilder<'_, GatherTarget<DT>>;
 }
 
 impl BileAddAsyncComputeGather for App {
-	fn compute_gather<DT: DataType>(&mut self) -> AsyncComputeBuilder<'_, GatherOutput<DT>> {
+	fn compute_gather<DT: DataType>(&mut self) -> AsyncComputeBuilder<'_, GatherTarget<DT>> {
 		AsyncComputeBuilder::new(self)
 	}
 }

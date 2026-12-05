@@ -9,7 +9,7 @@ use crate::{
 	dyn_system_params::DynSystemParams,
 };
 
-/// Key for [`DynSystemParams`] used by [`AsyncComputeNode`](super::AsyncComputeNode) query slots.
+/// Key for [`DynSystemParams`] used by async compute query slots.
 pub struct AsyncQueryParams;
 
 #[derive(Resource, Default)]
