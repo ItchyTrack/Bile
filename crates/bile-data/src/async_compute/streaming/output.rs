@@ -189,11 +189,11 @@ pub(crate) enum StreamPassOp<D> {
 	Finish(streaming_api::StreamId),
 }
 
-fn stream_push_part<DT: DataType>(
+fn stream_push_part<D: Clone>(
 	entry: &mut StreamEntryState,
-	data: DT::Data,
+	data: D,
 	run_dirty: DirtyState,
-	mut emit: impl FnMut(StreamPassOp<DT::Data>),
+	mut emit: impl FnMut(StreamPassOp<D>),
 ) -> bool {
 	let mut touched = false;
 	let mut i = 0;
@@ -552,7 +552,7 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 								discard_stream_run(&out_params, run, &mut core.dep_tracker, &mut core.runs_by_id, &mut core.to_release);
 							}
 							if let Some(deps) = entry.delivered_deps {
-								discard_stream_delivered(&out_params, deps, &mut core.dep_tracker, &mut core.to_release);
+								discard_stream_delivered::<DT, Q>(&out_params, deps, &mut core.dep_tracker, &mut core.to_release);
 							}
 							core.to_evaluate.remove(&out_params);
 							core.to_pump_during.remove(&out_params);
@@ -884,7 +884,7 @@ pub(crate) fn stream_poll_outputs<C, DT, Q, Map, Func>(
 					if delivered {
 						Q::promote_held(&run.deps, &out_params, &mut core.dep_tracker);
 						if let Some(old_deps) = entry.delivered_deps.replace(run.deps) {
-							discard_stream_delivered(&out_params, old_deps, &mut core.dep_tracker, &mut core.to_release);
+							discard_stream_delivered::<DT, Q>(&out_params, old_deps, &mut core.dep_tracker, &mut core.to_release);
 						}
 					} else {
 						Q::untrack_held(&run.deps, &out_params, false, &mut core.dep_tracker);
