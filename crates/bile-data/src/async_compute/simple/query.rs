@@ -9,7 +9,7 @@ use crate::{
 	dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam},
 	simple::api as simple_api,
 };
-use super::super::query_source::{AsyncQueryParams, QuerySource, mark_query_source_registered, release_hold};
+use super::super::query_source::{QuerySource, drain_dirtied_map, mark_query_source_registered, release_hold};
 
 /// Queries a `bile_data::simple` [`DataType`].
 pub struct Simple<DT: DataType>(PhantomData<fn() -> DT>);
@@ -43,7 +43,7 @@ impl<DT: DataType> simple_api::SimpleRequesterAPI<DT> for SimpleQuerySlot<DT> {
 
 struct SimpleSlotDynParam<DT: DataType>(PhantomData<fn() -> DT>);
 
-impl<DT: DataType> DynParam<AsyncQueryParams> for SimpleSlotDynParam<DT> {
+impl<K: ?Sized + 'static, DT: DataType> DynParam<K> for SimpleSlotDynParam<DT> {
 	type Param = (
 		Query<'static, 'static, &'static mut SimpleQuerySlot<DT>>,
 		simple_api::Requester<'static, 'static, DT>,
@@ -54,16 +54,16 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 	type Params = DT::Params;
 	type Output = DT::Data;
 
-	fn register_and_spawn_slot(app: &mut App) -> Entity {
+	fn register_and_spawn_slot<K: ?Sized + 'static>(app: &mut App) -> Entity {
 		if mark_query_source_registered::<SimpleQuerySlot<DT>>(app) {
-			app.register_component_as::<dyn simple_api::RequesterAPI<DT>, SimpleQuerySlot<DT>>()
-				.register_dyn_param::<AsyncQueryParams, SimpleSlotDynParam<DT>>();
+			app.register_component_as::<dyn simple_api::RequesterAPI<DT>, SimpleQuerySlot<DT>>();
 		}
+		app.register_dyn_param::<K, SimpleSlotDynParam<DT>>();
 		app.world_mut().spawn((Name::new("SimpleQuerySlot"), SimpleQuerySlot::<DT>::default())).id()
 	}
 
-	fn acquire(
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+	fn acquire<K: ?Sized + 'static>(
+		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
 		params: &Self::Params,
 		allowed_tick: DirtyState,
@@ -74,8 +74,8 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 		requester.request(slot, &Request::new(params.clone(), allowed_tick))
 	}
 
-	fn release(
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+	fn release<K: ?Sized + 'static>(
+		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
 		params: &Self::Params,
 		allowed_tick: DirtyState,
@@ -87,21 +87,28 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 		});
 	}
 
-	fn drain_dirtied(
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+	fn drain_dirtied<K: ?Sized + 'static>(
+		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
-	) -> Vec<(Self::Params, u64)> {
+	) -> FxHashMap<Self::Params, u64> {
 		let (mut slots, _) = dyn_params.get::<SimpleSlotDynParam<DT>>();
 		let mut slot_data = slots.get_mut(slot).expect("SimpleQuerySlot entity missing");
-		std::mem::take(&mut slot_data.dirtied)
+		drain_dirtied_map(&mut slot_data.dirtied)
 	}
 
-	fn drain_completed(
-		dyn_params: &mut DynSystemParams<AsyncQueryParams>,
+	fn drain_completed<K: ?Sized + 'static>(
+		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
-	) -> Vec<(Self::Params, DirtyState, Self::Output)> {
+	) -> FxHashMap<Self::Params, Vec<(DirtyState, Self::Output)>> {
 		let (mut slots, _) = dyn_params.get::<SimpleSlotDynParam<DT>>();
 		let mut slot_data = slots.get_mut(slot).expect("SimpleQuerySlot entity missing");
-		std::mem::take(&mut slot_data.passed)
+		if slot_data.passed.is_empty() { return FxHashMap::default(); }
+		let drained = std::mem::take(&mut slot_data.passed);
+		let mut out: FxHashMap<Self::Params, Vec<(DirtyState, Self::Output)>> =
+			FxHashMap::with_capacity_and_hasher(drained.len(), Default::default());
+		for (params, dirty_state, data) in drained {
+			out.entry(params).or_default().push((dirty_state, data));
+		}
+		out
 	}
 }

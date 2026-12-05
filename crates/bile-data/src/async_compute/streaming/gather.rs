@@ -11,7 +11,7 @@ use super::super::{
 	builder::{AsyncComputeBuilder, ComputeTarget, CostFn, register_node_once},
 	main_thread::BatchParam,
 	query::{NodeQuery, QueryMapper},
-	query_source::AsyncQueryParams,
+	query_source::NodeQueryParams,
 };
 use super::output::{
 	StreamCore, StreamEvent, StreamPassOp, StreamSender,
@@ -49,7 +49,7 @@ where
 fn propagate_dirty<DT, Q, Map, Func, Marker>(
 	mut params: ParamSet<(
 		Query<&mut GatherAsyncNode<DT, Q, Map, Func, Marker>>,
-		DynSystemParams<AsyncQueryParams>,
+		DynSystemParams<NodeQueryParams<Q>>,
 		gather::DataDirtier<'static, 'static, DT>,
 	)>,
 ) where
@@ -70,7 +70,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 fn update_requests<DT, Q, Map, Func, Marker>(
 	mut params: ParamSet<(
 		Query<&mut GatherAsyncNode<DT, Q, Map, Func, Marker>>,
-		DynSystemParams<AsyncQueryParams>,
+		DynSystemParams<NodeQueryParams<Q>>,
 	)>,
 ) where
 	DT: DataType,
