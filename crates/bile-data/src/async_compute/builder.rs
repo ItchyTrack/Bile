@@ -1,29 +1,26 @@
-use std::{future::Future, marker::PhantomData};
+use std::{any::TypeId, future::Future, marker::PhantomData};
 
-use bevy::{
-	ecs::system::{SystemParamFunction, SystemParamItem},
-	prelude::*,
-	tasks::{AsyncComputeTaskPool, Task},
-};
+use bevy::{ecs::system::SystemParamFunction, prelude::*};
+use rustc_hash::FxHashSet;
 
 use crate::{DataType, Request};
 use super::{
-	node::{AsyncComputeImpl, add_node_systems},
-	output_backend::OutputBackend,
 	query::{AppendQuery, Before, During, NodeQuery, QueryBatch, QueryMapper},
 	query_source::QuerySource,
 };
 
-enum CostFn<DT: DataType> {
-	Default,
-	Custom(Box<dyn Fn(&Request<DT>) -> Option<f32> + Send + Sync>),
-}
+/// Optional cost evaluator for async compute nodes. Defaults to `Some(1.0)`.
+pub struct CostFn<DT: DataType>(Option<Box<dyn Fn(&Request<DT>) -> Option<f32> + Send + Sync>>);
 
 impl<DT: DataType> CostFn<DT> {
-	fn eval(&self, request: &Request<DT>) -> Option<f32> {
-		match self {
-			Self::Default => Some(1.0),
-			Self::Custom(f) => f(request),
+	pub(crate) fn default_cost() -> Self {
+		Self(None)
+	}
+
+	pub(crate) fn eval(&self, request: &Request<DT>) -> Option<f32> {
+		match &self.0 {
+			None => Some(1.0),
+			Some(f) => f(request),
 		}
 	}
 }
@@ -37,75 +34,52 @@ impl<Params: 'static, B: QueryBatch> QueryMapper<Params, Before<B>> for BeforeMa
 	}
 }
 
-#[doc(hidden)]
-pub struct FnNode<Out: OutputBackend, Q: NodeQuery, Map, Func, Marker> {
-	map: Map,
-	cost: CostFn<Out::Data>,
-	func: Func,
-	_marker: PhantomData<fn() -> (Out, Q, Marker)>,
-}
+/// Target node type installed by [`AsyncComputeBuilder::run`].
+pub trait ComputeTarget: Sized + 'static {
+	type Data: DataType;
+	type Sender: Send + Sync + 'static;
 
-impl<Out, Q, Map, Func, Marker> AsyncComputeImpl<Out> for FnNode<Out, Q, Map, Func, Marker>
-where
-	Out: OutputBackend,
-	Q: NodeQuery,
-	Map: QueryMapper<<Out::Data as DataType>::Params, Q>,
-	Marker: 'static,
-	Func: SystemParamFunction<Marker, In = In<Q::NodeInput<<Out::Data as DataType>::Params, Out::TaskSender>>>,
-	Func::Out: Future<Output = ()> + Send + 'static,
-	Func::Param: 'static,
-{
-	type Query = Q;
-	type SpawnParam = Func::Param;
-
-	fn cost(&self, request: &Request<Out::Data>) -> Option<f32> {
-		self.cost.eval(request)
-	}
-
-	fn query_params(&self, params: &<Out::Data as DataType>::Params) -> Q::BeforeParams {
-		self.map.map(params)
-	}
-
-	fn spawn(
-		&mut self,
-		params: &<Out::Data as DataType>::Params,
-		input: Q::Input,
-		sender: Out::TaskSender,
-		system_params: SystemParamItem<'_, '_, Self::SpawnParam>,
-	) -> Task<()> {
-		let sys_input = Q::make_node_input(params.clone(), input, sender);
-		let fut = self.func.run(sys_input, system_params);
-		AsyncComputeTaskPool::get().spawn(fut)
-	}
+	fn install<Q, Map, Func, Fut, Marker>(
+		app: &mut App,
+		map: Map,
+		cost: CostFn<Self::Data>,
+		func: Func,
+	) where
+		Q: NodeQuery,
+		Map: QueryMapper<<Self::Data as DataType>::Params, Q>,
+		Marker: 'static,
+		Fut: Future<Output = ()> + Send + 'static,
+		Func: SystemParamFunction<Marker, In = In<Q::NodeInput<<Self::Data as DataType>::Params, Self::Sender>>, Out = Fut>,
+		Func::Param: 'static;
 }
 
 /// Fluent builder for registering a function-based async compute node on [`App`].
-pub struct AsyncComputeBuilder<'a, Out: OutputBackend, Q: NodeQuery = (), Map = ()> {
+pub struct AsyncComputeBuilder<'a, Target: ComputeTarget, Q: NodeQuery = (), Map = ()> {
 	app: &'a mut App,
 	map: Map,
-	cost: CostFn<Out::Data>,
-	_marker: PhantomData<fn() -> (Out, Q)>,
+	cost: CostFn<Target::Data>,
+	_marker: PhantomData<fn() -> (Target, Q)>,
 }
 
-impl<'a, Out: OutputBackend> AsyncComputeBuilder<'a, Out, (), ()> {
-	pub(crate) fn new(app: &'a mut App) -> Self {
+impl<'a, Target: ComputeTarget> AsyncComputeBuilder<'a, Target, (), ()> {
+	pub fn new(app: &'a mut App) -> Self {
 		Self {
 			app,
 			map: (),
-			cost: CostFn::Default,
+			cost: CostFn::default_cost(),
 			_marker: PhantomData,
 		}
 	}
 }
 
-impl<'a, Out: OutputBackend, Q: NodeQuery, Map> AsyncComputeBuilder<'a, Out, Q, Map> {
+impl<'a, Target: ComputeTarget, Q: NodeQuery, Map> AsyncComputeBuilder<'a, Target, Q, Map> {
 	/// Adds a `Before` query dependency resolved before the async task spawns.
 	pub fn before<B: QueryBatch>(
 		self,
-		map: impl Fn(&<Out::Data as DataType>::Params) -> B::Params + Send + Sync + 'static,
-	) -> AsyncComputeBuilder<'a, Out, Q::Query, Q::Map>
+		map: impl Fn(&<Target::Data as DataType>::Params) -> B::Params + Send + Sync + 'static,
+	) -> AsyncComputeBuilder<'a, Target, Q::Query, Q::Map>
 	where
-		Q: AppendQuery<Map, Before<B>, BeforeMap<<Out::Data as DataType>::Params, B>>,
+		Q: AppendQuery<Map, Before<B>, BeforeMap<<Target::Data as DataType>::Params, B>>,
 	{
 		let next_map = BeforeMap(Box::new(map));
 		AsyncComputeBuilder {
@@ -117,7 +91,7 @@ impl<'a, Out: OutputBackend, Q: NodeQuery, Map> AsyncComputeBuilder<'a, Out, Q, 
 	}
 
 	/// Adds a `During` query handle passed into the async task as [`DuringQuery<S>`](super::DuringQuery).
-	pub fn during<S: QuerySource>(self) -> AsyncComputeBuilder<'a, Out, Q::Query, Q::Map>
+	pub fn during<S: QuerySource>(self) -> AsyncComputeBuilder<'a, Target, Q::Query, Q::Map>
 	where
 		Q: AppendQuery<Map, During<S>, ()>,
 	{
@@ -132,28 +106,37 @@ impl<'a, Out: OutputBackend, Q: NodeQuery, Map> AsyncComputeBuilder<'a, Out, Q, 
 	/// Sets a custom cost function for fulfilling requests. Defaults to `Some(1.0)`.
 	pub fn cost(
 		mut self,
-		cost: impl Fn(&Request<Out::Data>) -> Option<f32> + Send + Sync + 'static,
+		cost: impl Fn(&Request<Target::Data>) -> Option<f32> + Send + Sync + 'static,
 	) -> Self {
-		self.cost = CostFn::Custom(Box::new(cost));
+		self.cost = CostFn(Some(Box::new(cost)));
 		self
 	}
 
 	/// Registers the Bevy-style compute system for this node on the [`App`].
 	pub fn run<F, Fut, Marker>(self, func: F) -> &'a mut App
 	where
-		Map: QueryMapper<<Out::Data as DataType>::Params, Q>,
+		Map: QueryMapper<<Target::Data as DataType>::Params, Q>,
 		Marker: 'static,
 		Fut: Future<Output = ()> + Send + 'static,
-		F: SystemParamFunction<Marker, In = In<Q::NodeInput<<Out::Data as DataType>::Params, Out::TaskSender>>, Out = Fut>,
+		F: SystemParamFunction<Marker, In = In<Q::NodeInput<<Target::Data as DataType>::Params, Target::Sender>>, Out = Fut>,
 		F::Param: 'static,
 	{
-		let node = FnNode::<Out, Q, Map, F, Marker> {
-			map: self.map,
-			cost: self.cost,
-			func,
-			_marker: PhantomData,
-		};
-		add_node_systems(self.app, node);
+		Target::install::<Q, Map, F, Fut, Marker>(self.app, self.map, self.cost, func);
 		self.app
+	}
+}
+
+#[derive(Resource, Default)]
+struct RegisteredAsyncNodes(FxHashSet<TypeId>);
+
+/// Runs `register` once per concrete component type `C` on `app`.
+pub(crate) fn register_node_once<C: 'static>(app: &mut App, register: impl FnOnce(&mut App)) {
+	let newly_registered = app
+		.world_mut()
+		.get_resource_or_init::<RegisteredAsyncNodes>()
+		.0
+		.insert(TypeId::of::<C>());
+	if newly_registered {
+		register(app);
 	}
 }

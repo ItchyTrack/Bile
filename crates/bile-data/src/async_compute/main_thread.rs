@@ -20,7 +20,7 @@ use crate::{BileDataSchedule, BileDataSystemSet};
 
 /// [`SystemParam`] wrapper that lets a non-exclusive system extract `P` multiple times
 /// in sequence without taking `&mut World`.
-pub(crate) struct BatchParam<'w, 's, P: SystemParam + 'static> {
+pub struct BatchParam<'w, 's, P: SystemParam + 'static> {
 	state: &'s mut P::State,
 	world: UnsafeWorldCell<'w>,
 	system_meta: SystemMeta,
@@ -32,7 +32,7 @@ impl<P: SystemParam + 'static> BatchParam<'_, '_, P> {
 	///
 	/// Each item is consumed and dropped before the next call starts, preserving Bevy's
 	/// single-access invariant for `P`.
-	pub(crate) fn run<R>(&mut self, f: impl FnOnce(SystemParamItem<'_, '_, P>) -> R) -> R {
+	pub fn run<R>(&mut self, f: impl FnOnce(SystemParamItem<'_, '_, P>) -> R) -> R {
 		// SAFETY: `self.state` registered `P`'s access in `init_access` and `self` is borrowed
 		// mutably, so at most one `SystemParamItem<P>` is live at a time.
 		let item = unsafe { P::get_param(self.state, &self.system_meta, self.world, self.change_tick) }
