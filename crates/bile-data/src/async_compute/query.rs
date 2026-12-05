@@ -1489,7 +1489,7 @@ macro_rules! impl_node_query_tuple {
 				deps: &Self::HeldDeps,
 				out_params: &Out,
 				delivered: bool,
-				tracker: &Self::Tracker<Out>,
+				tracker: &mut Self::Tracker<Out>,
 			) {
 				$($Q::untrack_held(&deps.$idx, out_params, delivered, &mut tracker.$idx);)+
 			}

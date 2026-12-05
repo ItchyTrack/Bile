@@ -352,11 +352,14 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 			});
 			for (out_params, (active_tick, delivered_tick)) in affected {
 				let Some(entry) = node.entries.get_mut(&out_params) else { continue };
-				if let Some(tick) = active_tick && let Some(run) = &mut entry.active_run {
+				let dirty = if let Some(tick) = active_tick && let Some(run) = &mut entry.active_run {
 					run.dirty_state = run.dirty_state.min(DirtyState::Dirty { tick });
-					if !entry.any_waiting_satisfied(run.dirty_state) {
-						node.to_evaluate.insert(out_params.clone());
-					}
+					Some(run.dirty_state)
+				} else {
+					None
+				};
+				if let Some(dirty) = dirty && !entry.any_waiting_satisfied(dirty) {
+					node.to_evaluate.insert(out_params.clone());
 				}
 				if let Some(tick) = delivered_tick && entry.used.is_some() {
 					to_mark_dirty.push((out_params, tick));
@@ -462,7 +465,7 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 								discard_simple_run(&out_params, run, &mut node.dep_tracker, &mut node.runs_by_id, &mut node.to_release);
 							}
 							if let Some(deps) = entry.delivered_deps {
-								discard_simple_delivered(&out_params, deps, &mut node.dep_tracker, &mut node.to_release);
+								discard_simple_delivered::<DT, Q>(&out_params, deps, &mut node.dep_tracker, &mut node.to_release);
 							}
 							node.to_evaluate.remove(&out_params);
 							node.to_pump_during.remove(&out_params);
@@ -766,7 +769,7 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 						if entry.finish(run.dirty_state) {
 							Q::promote_held(&run.deps, &out_params, &mut node.dep_tracker);
 							if let Some(old_deps) = entry.delivered_deps.replace(run.deps) {
-								discard_simple_delivered(&out_params, old_deps, &mut node.dep_tracker, &mut node.to_release);
+								discard_simple_delivered::<DT, Q>(&out_params, old_deps, &mut node.dep_tracker, &mut node.to_release);
 							}
 							to_pass.push((node_entity, out_params, run.dirty_state, data));
 						} else {
