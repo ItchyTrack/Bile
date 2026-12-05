@@ -17,7 +17,7 @@ use super::query_source::{AsyncQueryParams, QuerySource};
 pub trait QueryBatch: Send + Sync + 'static {
 	const SLOT_COUNT: usize;
 	type Params: Clone + Send + Sync + 'static;
-	type Output: Send + 'static;
+	type Output: Send + Sync + 'static;
 	type State: Send + Sync + 'static;
 	type HeldDeps: Send + Sync + 'static;
 	type Completed: Send + 'static;
@@ -470,12 +470,19 @@ pub struct During<S: QuerySource>(PhantomData<fn() -> S>);
 pub trait NodeQuery: Send + Sync + 'static {
 	const SLOT_COUNT: usize;
 	type BeforeParams: Clone + Send + Sync + 'static;
-	type Input: Send + 'static;
+	type Input: Send + Sync + 'static;
+	type NodeInput<Params: Send + Sync + 'static, Sender: Send + Sync + 'static>: Send + Sync + 'static;
 	type BeforeState: Send + Sync + 'static;
 	type DuringState: Default + Send + Sync + 'static;
 	type HeldDeps: Send + Sync + 'static;
 	type Completed: Send + 'static;
 	type Dirtied: Send + 'static;
+
+	fn make_node_input<Params: Send + Sync + 'static, Sender: Send + Sync + 'static>(
+		params: Params,
+		input: Self::Input,
+		sender: Sender,
+	) -> Self::NodeInput<Params, Sender>;
 
 	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>);
 
@@ -533,11 +540,20 @@ impl NodeQuery for () {
 	const SLOT_COUNT: usize = 0;
 	type BeforeParams = ();
 	type Input = ();
+	type NodeInput<Params: Send + Sync + 'static, Sender: Send + Sync + 'static> = (Params, Sender);
 	type BeforeState = ();
 	type DuringState = ();
 	type HeldDeps = ();
 	type Completed = ();
 	type Dirtied = ();
+
+	fn make_node_input<Params: Send + Sync + 'static, Sender: Send + Sync + 'static>(
+		params: Params,
+		(): (),
+		sender: Sender,
+	) -> (Params, Sender) {
+		(params, sender)
+	}
 
 	fn register_and_spawn_slots(_app: &mut App, _slots: &mut Vec<Entity>) {}
 	fn drain_dirtied(_: &[Entity], _: &mut usize, _: &mut DynSystemParams<AsyncQueryParams>) {}
@@ -571,11 +587,20 @@ impl<B: QueryBatch> NodeQuery for Before<B> {
 	const SLOT_COUNT: usize = B::SLOT_COUNT;
 	type BeforeParams = B::Params;
 	type Input = B::Output;
+	type NodeInput<Params: Send + Sync + 'static, Sender: Send + Sync + 'static> = (Params, B::Output, Sender);
 	type BeforeState = B::State;
 	type DuringState = ();
 	type HeldDeps = B::HeldDeps;
 	type Completed = B::Completed;
 	type Dirtied = B::Dirtied;
+
+	fn make_node_input<Params: Send + Sync + 'static, Sender: Send + Sync + 'static>(
+		params: Params,
+		input: B::Output,
+		sender: Sender,
+	) -> (Params, B::Output, Sender) {
+		(params, input, sender)
+	}
 
 	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) {
 		B::register_and_spawn_slots(app, slots);
@@ -655,11 +680,20 @@ impl<S: QuerySource> NodeQuery for During<S> {
 	const SLOT_COUNT: usize = 1;
 	type BeforeParams = ();
 	type Input = DuringQuery<S>;
+	type NodeInput<Params: Send + Sync + 'static, Sender: Send + Sync + 'static> = (Params, DuringQuery<S>, Sender);
 	type BeforeState = ();
 	type DuringState = DuringRunState<S>;
 	type HeldDeps = Vec<(S::Params, DirtyState)>;
 	type Completed = Vec<(S::Params, DirtyState, S::Output)>;
 	type Dirtied = Vec<(S::Params, u64)>;
+
+	fn make_node_input<Params: Send + Sync + 'static, Sender: Send + Sync + 'static>(
+		params: Params,
+		input: DuringQuery<S>,
+		sender: Sender,
+	) -> (Params, DuringQuery<S>, Sender) {
+		(params, input, sender)
+	}
 
 	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) {
 		slots.push(S::register_and_spawn_slot(app));
@@ -808,11 +842,20 @@ macro_rules! impl_node_query_tuple {
 			const SLOT_COUNT: usize = 0 $(+ $Q::SLOT_COUNT)+;
 			type BeforeParams = ($($Q::BeforeParams,)+);
 			type Input = ($($Q::Input,)+);
+			type NodeInput<Params: Send + Sync + 'static, Sender: Send + Sync + 'static> = (Params, ($($Q::Input,)+), Sender);
 			type BeforeState = ($($Q::BeforeState,)+);
 			type DuringState = ($($Q::DuringState,)+);
 			type HeldDeps = ($($Q::HeldDeps,)+);
 			type Completed = ($($Q::Completed,)+);
 			type Dirtied = ($($Q::Dirtied,)+);
+
+			fn make_node_input<Params: Send + Sync + 'static, Sender: Send + Sync + 'static>(
+				params: Params,
+				input: Self::Input,
+				sender: Sender,
+			) -> (Params, Self::Input, Sender) {
+				(params, input, sender)
+			}
 
 			fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) {
 				$($Q::register_and_spawn_slots(app, slots);)+
@@ -909,3 +952,108 @@ impl_node_query_tuple!(0: Q0, 1: Q1, 2: Q2, 3: Q3, 4: Q4);
 impl_node_query_tuple!(0: Q0, 1: Q1, 2: Q2, 3: Q3, 4: Q4, 5: Q5);
 impl_node_query_tuple!(0: Q0, 1: Q1, 2: Q2, 3: Q3, 4: Q4, 5: Q5, 6: Q6);
 impl_node_query_tuple!(0: Q0, 1: Q1, 2: Q2, 3: Q3, 4: Q4, 5: Q5, 6: Q6, 7: Q7);
+
+// ============================ QueryMapper & AppendQuery ============================
+
+/// Maps output `Params` into a [`NodeQuery::BeforeParams`].
+pub trait QueryMapper<Params, Q: NodeQuery>: Send + Sync + 'static {
+	fn map(&self, params: &Params) -> Q::BeforeParams;
+}
+
+impl<Params> QueryMapper<Params, ()> for () {
+	fn map(&self, _params: &Params) {}
+}
+
+impl<Params, B: QueryBatch, F> QueryMapper<Params, Before<B>> for F
+where
+	F: Fn(&Params) -> B::Params + Send + Sync + 'static,
+{
+	fn map(&self, params: &Params) -> B::Params {
+		self(params)
+	}
+}
+
+impl<Params, S: QuerySource> QueryMapper<Params, During<S>> for () {
+	fn map(&self, _params: &Params) {}
+}
+
+macro_rules! impl_query_mapper_tuple {
+	($($idx:tt : $Q:ident : $M:ident),+) => {
+		impl<Params, $($Q: NodeQuery, $M: QueryMapper<Params, $Q>),+> QueryMapper<Params, ($($Q,)+)> for ($($M,)+) {
+			fn map(&self, params: &Params) -> ($($Q::BeforeParams,)+) {
+				($(self.$idx.map(params),)+)
+			}
+		}
+	};
+}
+
+impl_query_mapper_tuple!(0: Q0: M0);
+impl_query_mapper_tuple!(0: Q0: M0, 1: Q1: M1);
+impl_query_mapper_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2);
+impl_query_mapper_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2, 3: Q3: M3);
+impl_query_mapper_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2, 3: Q3: M3, 4: Q4: M4);
+impl_query_mapper_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2, 3: Q3: M3, 4: Q4: M4, 5: Q5: M5);
+impl_query_mapper_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2, 3: Q3: M3, 4: Q4: M4, 5: Q5: M5, 6: Q6: M6);
+impl_query_mapper_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2, 3: Q3: M3, 4: Q4: M4, 5: Q5: M5, 6: Q6: M6, 7: Q7: M7);
+
+/// Appends a [`Before`] or [`During`] entry onto an existing [`NodeQuery`] + mapper.
+pub trait AppendQuery<CurMap, Next: NodeQuery, NextMap> {
+	type Query: NodeQuery;
+	type Map: Send + Sync + 'static;
+
+	fn append(cur: CurMap, next: NextMap) -> Self::Map;
+}
+
+impl<Next: NodeQuery, NextMap: Send + Sync + 'static> AppendQuery<(), Next, NextMap> for () {
+	type Query = Next;
+	type Map = NextMap;
+
+	fn append((): (), next: NextMap) -> Self::Map {
+		next
+	}
+}
+
+impl<B: QueryBatch, CurMap: Send + Sync + 'static, Next: NodeQuery, NextMap: Send + Sync + 'static>
+	AppendQuery<CurMap, Next, NextMap> for Before<B>
+{
+	type Query = (Before<B>, Next);
+	type Map = (CurMap, NextMap);
+
+	fn append(cur: CurMap, next: NextMap) -> Self::Map {
+		(cur, next)
+	}
+}
+
+impl<S: QuerySource, CurMap: Send + Sync + 'static, Next: NodeQuery, NextMap: Send + Sync + 'static>
+	AppendQuery<CurMap, Next, NextMap> for During<S>
+{
+	type Query = (During<S>, Next);
+	type Map = (CurMap, NextMap);
+
+	fn append(cur: CurMap, next: NextMap) -> Self::Map {
+		(cur, next)
+	}
+}
+
+macro_rules! impl_append_query_tuple {
+	($($idx:tt : $Q:ident : $M:ident),+) => {
+		impl<$($Q: NodeQuery, $M: Send + Sync + 'static,)+ Next: NodeQuery, NextMap: Send + Sync + 'static>
+			AppendQuery<($($M,)+), Next, NextMap> for ($($Q,)+)
+		{
+			type Query = ($($Q,)+ Next);
+			type Map = ($($M,)+ NextMap);
+
+			fn append(cur: ($($M,)+), next: NextMap) -> Self::Map {
+				($(cur.$idx,)+ next)
+			}
+		}
+	};
+}
+
+impl_append_query_tuple!(0: Q0: M0);
+impl_append_query_tuple!(0: Q0: M0, 1: Q1: M1);
+impl_append_query_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2);
+impl_append_query_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2, 3: Q3: M3);
+impl_append_query_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2, 3: Q3: M3, 4: Q4: M4);
+impl_append_query_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2, 3: Q3: M3, 4: Q4: M4, 5: Q5: M5);
+impl_append_query_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2, 3: Q3: M3, 4: Q4: M4, 5: Q5: M5, 6: Q6: M6);

@@ -1,10 +1,10 @@
-use std::{collections::BTreeSet, future::Future, marker::PhantomData, sync::{Arc, Mutex}};
-
-use bevy::{
-	ecs::system::SystemParamItem,
-	prelude::*,
-	tasks::{AsyncComputeTaskPool, Task},
+use std::{
+	collections::BTreeSet,
+	marker::PhantomData,
+	sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}},
 };
+
+use bevy::{ecs::system::SystemParamItem, prelude::*};
 use bevy_trait_query::RegisterExt;
 
 use crate::{
@@ -14,57 +14,94 @@ use crate::{
 	streaming::api as streaming_api,
 };
 use super::super::{
-	node::{AsyncComputeImpl, AsyncComputeNode, add_node_systems},
+	builder::AsyncComputeBuilder,
+	node::{AsyncComputeImpl, AsyncComputeNode},
 	output_backend::OutputBackend,
-	query::NodeQuery,
 };
 
-/// Handle passed to [`AsyncComputeStream`] and [`AsyncComputeGather`](super::AsyncComputeGather)
-/// tasks to emit parts incrementally.
+struct StreamSenderInner<DT: DataType> {
+	parts: Mutex<Vec<DT::Data>>,
+	has_parts: AtomicBool,
+	cancelled: AtomicBool,
+	sender_count: AtomicUsize,
+}
+
+/// Handle passed into `streaming` and `streaming::gather` async compute tasks to emit parts incrementally.
 pub struct StreamSender<DT: DataType> {
-	parts: Arc<Mutex<Vec<DT::Data>>>,
+	inner: Arc<StreamSenderInner<DT>>,
 }
 
 impl<DT: DataType> Clone for StreamSender<DT> {
 	fn clone(&self) -> Self {
-		Self { parts: self.parts.clone() }
+		self.inner.sender_count.fetch_add(1, Ordering::Relaxed);
+		Self { inner: self.inner.clone() }
+	}
+}
+
+impl<DT: DataType> Drop for StreamSender<DT> {
+	fn drop(&mut self) {
+		self.inner.sender_count.fetch_sub(1, Ordering::AcqRel);
 	}
 }
 
 impl<DT: DataType> StreamSender<DT> {
-	pub(crate) fn new() -> Self {
-		Self { parts: Arc::new(Mutex::new(Vec::new())) }
+	/// Returns `true` if the node run has been cancelled or superseded.
+	pub fn is_cancelled(&self) -> bool {
+		self.inner.cancelled.load(Ordering::Acquire)
 	}
 
 	/// Queues one streamed part to be delivered on the next `BileDataSchedule::PassData` run.
 	pub fn push(&self, data: DT::Data) {
-		self.parts.lock().unwrap().push(data);
-	}
-
-	fn drain(&self) -> Vec<DT::Data> {
-		let mut parts = self.parts.lock().unwrap();
-		std::mem::take(&mut *parts)
+		let mut parts = self.inner.parts.lock().unwrap();
+		parts.push(data);
+		self.inner.has_parts.store(true, Ordering::Release);
 	}
 }
 
-/// An async compute node fulfilling a `bile_data::streaming` [`DataType`].
-pub trait AsyncComputeStream: Send + Sync + 'static {
-	type Output: DataType;
-	type Query: NodeQuery;
+#[doc(hidden)]
+pub struct StreamContext<DT: DataType> {
+	inner: Arc<StreamSenderInner<DT>>,
+}
 
-	fn cost(&self, request: &Request<Self::Output>) -> Option<f32> {
-		let _ = request;
-		Some(1.0)
+impl<DT: DataType> Clone for StreamContext<DT> {
+	fn clone(&self) -> Self {
+		Self { inner: self.inner.clone() }
+	}
+}
+
+impl<DT: DataType> StreamContext<DT> {
+	pub(crate) fn new() -> Self {
+		Self {
+			inner: Arc::new(StreamSenderInner {
+				parts: Mutex::new(Vec::new()),
+				has_parts: AtomicBool::new(false),
+				cancelled: AtomicBool::new(false),
+				sender_count: AtomicUsize::new(0),
+			}),
+		}
 	}
 
-	fn query_params(&self, params: &<Self::Output as DataType>::Params) -> <Self::Query as NodeQuery>::BeforeParams;
+	pub(crate) fn make_sender(&self) -> StreamSender<DT> {
+		self.inner.sender_count.fetch_add(1, Ordering::Relaxed);
+		StreamSender { inner: self.inner.clone() }
+	}
 
-	fn compute(
-		&self,
-		params: &<Self::Output as DataType>::Params,
-		input: <Self::Query as NodeQuery>::Input,
-		sender: StreamSender<Self::Output>,
-	) -> impl Future<Output = ()> + Send + 'static;
+	pub(crate) fn cancel(&self) {
+		self.inner.cancelled.store(true, Ordering::Release);
+	}
+
+	pub(crate) fn can_finish(&self, task_done: bool) -> bool {
+		task_done && self.inner.sender_count.load(Ordering::Acquire) == 0
+	}
+
+	fn drain(&self) -> Vec<DT::Data> {
+		if !self.inner.has_parts.load(Ordering::Acquire) {
+			return Vec::new();
+		}
+		let mut parts = self.inner.parts.lock().unwrap();
+		self.inner.has_parts.store(false, Ordering::Release);
+		std::mem::take(&mut *parts)
+	}
 }
 
 struct ActiveStream {
@@ -111,7 +148,7 @@ pub(crate) enum StreamPassOp<D> {
 
 pub(crate) fn stream_pump_parts<DT: DataType>(
 	entry: &mut StreamEntryState,
-	context: &StreamSender<DT>,
+	context: &StreamContext<DT>,
 	run_dirty: DirtyState,
 	mut emit: impl FnMut(StreamPassOp<DT::Data>),
 ) -> bool {
@@ -143,7 +180,7 @@ pub(crate) fn stream_pump_parts<DT: DataType>(
 
 pub(crate) fn stream_on_finish<DT: DataType>(
 	entry: &mut StreamEntryState,
-	context: StreamSender<DT>,
+	context: StreamContext<DT>,
 	run_dirty: DirtyState,
 	mut emit: impl FnMut(StreamPassOp<DT::Data>),
 ) -> bool {
@@ -184,7 +221,8 @@ impl<DT: DataType> OutputBackend for StreamOutput<DT> {
 	type Data = DT;
 	type RequestMeta = streaming_api::StreamId;
 	type EntryState = StreamEntryState;
-	type TaskContext = StreamSender<DT>;
+	type TaskContext = StreamContext<DT>;
+	type TaskSender = StreamSender<DT>;
 	type TaskOutput = ();
 	type PasserParam = streaming_api::DataPasser<'static, 'static, DT>;
 	type DirtierParam = streaming_api::DataDirtier<'static, 'static, DT>;
@@ -208,7 +246,20 @@ impl<DT: DataType> OutputBackend for StreamOutput<DT> {
 		stream_should_notify_dirty(entry)
 	}
 	fn new_context() -> Self::TaskContext {
-		StreamSender::new()
+		StreamContext::new()
+	}
+	fn make_sender(context: &Self::TaskContext) -> Self::TaskSender {
+		context.make_sender()
+	}
+	fn cancel_context(context: &Self::TaskContext) {
+		context.cancel();
+	}
+	fn can_finish(context: &Self::TaskContext, task_done: bool) -> bool {
+		context.can_finish(task_done)
+	}
+	fn take_task_output(_context: &Self::TaskContext) {}
+	fn register_fulfiller<N: AsyncComputeImpl<Self>>(app: &mut App) {
+		app.register_component_as::<dyn streaming_api::FulfillerAPI<DT>, AsyncComputeNode<N, Self>>();
 	}
 
 	fn pump_running<'w, 's>(
@@ -258,50 +309,28 @@ impl<DT: DataType> OutputBackend for StreamOutput<DT> {
 	}
 }
 
-impl<N: AsyncComputeStream> AsyncComputeImpl<StreamOutput<N::Output>> for N {
-	type Query = N::Query;
-
-	fn cost(&self, request: &Request<N::Output>) -> Option<f32> {
-		AsyncComputeStream::cost(self, request)
-	}
-
-	fn query_params(&self, params: &<N::Output as DataType>::Params) -> <Self::Query as NodeQuery>::BeforeParams {
-		AsyncComputeStream::query_params(self, params)
-	}
-
-	fn spawn(
-		&self,
-		params: &<N::Output as DataType>::Params,
-		input: <Self::Query as NodeQuery>::Input,
-		sender: StreamSender<N::Output>,
-	) -> Task<()> {
-		AsyncComputeTaskPool::get().spawn(AsyncComputeStream::compute(self, params, input, sender))
-	}
-}
-
-impl<N: AsyncComputeStream> streaming_api::FulfillerAPI<N::Output> for AsyncComputeNode<N, StreamOutput<N::Output>> {
-	fn cost(&self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<N::Output>, request: &Request<N::Output>) -> Option<f32> {
+impl<DT: DataType, N: AsyncComputeImpl<StreamOutput<DT>>> streaming_api::FulfillerAPI<DT>
+	for AsyncComputeNode<N, StreamOutput<DT>>
+{
+	fn cost(&self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, request: &Request<DT>) -> Option<f32> {
 		AsyncComputeImpl::cost(self.inner(), request)
 	}
 
-	fn request(&mut self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<N::Output>, stream_id: streaming_api::StreamId, request: Request<N::Output>) {
+	fn request(&mut self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, stream_id: streaming_api::StreamId, request: Request<DT>) {
 		self.push_request(stream_id, request);
 	}
 
-	fn cancel(&mut self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<N::Output>, params: &<N::Output as DataType>::Params, latest: DirtyState, oldest: Option<u64>) {
+	fn cancel(&mut self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, params: &DT::Params, latest: DirtyState, oldest: Option<u64>) {
 		self.push_cancel(params.clone(), latest, oldest);
 	}
 }
 
 pub trait BileAddAsyncComputeStream {
-	fn add_async_compute_stream<N: AsyncComputeStream>(&mut self, node: N) -> &mut Self;
+	fn compute_stream<DT: DataType>(&mut self) -> AsyncComputeBuilder<'_, StreamOutput<DT>>;
 }
 
 impl BileAddAsyncComputeStream for App {
-	fn add_async_compute_stream<N: AsyncComputeStream>(&mut self, node: N) -> &mut Self {
-		add_node_systems::<N, StreamOutput<N::Output>>(self, node, |app| {
-			app.register_component_as::<dyn streaming_api::FulfillerAPI<N::Output>, AsyncComputeNode<N, StreamOutput<N::Output>>>();
-		});
-		self
+	fn compute_stream<DT: DataType>(&mut self) -> AsyncComputeBuilder<'_, StreamOutput<DT>> {
+		AsyncComputeBuilder::new(self)
 	}
 }
