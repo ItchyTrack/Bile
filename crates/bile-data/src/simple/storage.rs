@@ -8,7 +8,7 @@ use bevy::{ecs::system::SystemParam, prelude::*};
 use bevy_trait_query::{One, RegisterExt};
 
 use crate::dyn_system_params::{DynParam, RegisterDynParam};
-use crate::{btree_drain, cancel_range::{cancel_range, in_cancel_range, unheld_ranges}, BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request};
+use crate::{cancel_range::{for_each_unheld_range, in_cancel_range}, BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request};
 use super::api::{DynFulfillerParams, DynRequesterParams, DynStorageFulfillerParams, DynStorageRequesterParams, FulfillerAPI, RequesterAPI, StorageFulfillerAPI, StorageFulfillerParams, StorageRequesterAPI, StorageRequesterParams};
 use super::diff::{DiffFulfillerAPI, DynDiffFulfillerParams};
 
@@ -19,6 +19,8 @@ pub struct StorageRequests<DT: DataType> {
 	requests: FxHashMap<DT::Params, Requests<DT>>,
 	applied: Vec<DT::Params>, // The diffs were applied right away, the requesters that wait get the data in the PassData stage
 	fell_short: Vec<Request<DT>>, // What the data of a diff applier is too old for, they are requested again in the Request stage
+	cancelled_scratch: Vec<DirtyState>,
+	cancel_ranges_scratch: Vec<(DirtyState, Option<u64>)>,
 }
 
 struct Requests<DT: DataType> {
@@ -32,7 +34,15 @@ struct Requests<DT: DataType> {
 }
 
 impl<DT: DataType> Default for StorageRequests<DT> {
-	fn default() -> Self { Self { requests: FxHashMap::default(), applied: Vec::new(), fell_short: Vec::new() } }
+	fn default() -> Self {
+		Self {
+			requests: FxHashMap::default(),
+			applied: Vec::new(),
+			fell_short: Vec::new(),
+			cancelled_scratch: Vec::new(),
+			cancel_ranges_scratch: Vec::new(),
+		}
+	}
 }
 
 impl<DT: DataType> Default for Requests<DT> {
@@ -44,8 +54,10 @@ impl<DT: DataType> StorageRequests<DT> {
 	pub fn request(&mut self, requester: Entity, request: &Request<DT>, served: Option<DirtyState>) {
 		let (waiting, usage) = self.requests.entry(request.params.clone()).or_default().requesters.entry(requester).or_default();
 		if let Some(dirty_state) = served {
-			let satisfied = btree_drain::set_drain_range(waiting, ..=dirty_state);
-			let wanted = satisfied.last().copied().map_or(request.allowed_tick, |wanted| wanted.max(request.allowed_tick));
+			let mut wanted = request.allowed_tick;
+			while waiting.first().is_some_and(|w| *w <= dirty_state) {
+				if let Some(w) = waiting.pop_first() { wanted = wanted.max(w); }
+			}
 			*usage = Some(wanted);
 		} else {
 			waiting.insert(request.allowed_tick);
@@ -86,6 +98,14 @@ impl<DT: DataType> StorageRequests<DT> {
 	}
 	pub fn take_applied(&mut self) -> Vec<DT::Params> { std::mem::take(&mut self.applied) }
 	pub fn take_fell_short(&mut self) -> Vec<Request<DT>> { std::mem::take(&mut self.fell_short) }
+	pub fn swap_applied(&mut self, out: &mut Vec<DT::Params>) {
+		out.clear();
+		std::mem::swap(&mut self.applied, out);
+	}
+	pub fn swap_fell_short(&mut self, out: &mut Vec<Request<DT>>) {
+		out.clear();
+		std::mem::swap(&mut self.fell_short, out);
+	}
 	// A fulfiller passed data, even if it is older than the stored data. Returns the state the data has, or None if it is
 	// not to be stored: the params are not requested, the fulfiller was not asked, or newer data replaced what a diff
 	// applier worked on.
@@ -106,7 +126,11 @@ impl<DT: DataType> StorageRequests<DT> {
 			return wanted.and(Some(dirty_state));
 		}
 		let (passed_on, used) = requests.fulfillers.get_mut(&fulfiller)?;
-		if let Some(&wanted) = btree_drain::set_drain_range(passed_on, ..=dirty_state).last() { *used = Some(wanted); }
+		let mut wanted = None;
+		while passed_on.first().is_some_and(|w| *w <= dirty_state) {
+			wanted = passed_on.pop_first();
+		}
+		if let Some(wanted) = wanted { *used = Some(wanted); }
 		Some(dirty_state)
 	}
 	// New data of the fulfiller was stored. Returns the requesters that waited for something it satisfies
@@ -139,7 +163,11 @@ impl<DT: DataType> StorageRequests<DT> {
 		let requests = self.requests.get_mut(params)?;
 		// The freshest request of a requester the data satisfies is what it uses
 		Some(requests.requesters.iter_mut().filter_map(move |(&requester, (waiting, usage))| {
-			*usage = Some(*btree_drain::set_drain_range(waiting, ..=dirty_state).last()?);
+			let mut wanted = None;
+			while waiting.first().is_some_and(|w| *w <= dirty_state) {
+				wanted = waiting.pop_first();
+			}
+			*usage = Some(wanted?);
 			Some(requester)
 		}))
 	}
@@ -159,15 +187,18 @@ impl<DT: DataType> StorageRequests<DT> {
 	}
 	// Returns what to cancel at which fulfiller. The params are no longer requested if every requester cancelled.
 	pub fn cancel(&mut self, requester: Entity, params: &DT::Params, latest: DirtyState, oldest: Option<u64>) -> Vec<(Entity, DirtyState, Option<u64>)> {
-		let Some(requests) = self.requests.get_mut(params) else { return Vec::new(); };
+		let Self { requests: all_requests, cancelled_scratch, cancel_ranges_scratch, .. } = self;
+		let Some(requests) = all_requests.get_mut(params) else { return Vec::new(); };
 		let Some((waiting, usage)) = requests.requesters.get_mut(&requester) else { return Vec::new(); };
-		let waited = !btree_drain::set_drain_range(waiting, cancel_range(latest, oldest)).is_empty();
+		let prev_len = waiting.len();
+		waiting.retain(|w| !in_cancel_range(*w, latest, oldest));
+		let waited = waiting.len() != prev_len;
 		let used = usage.is_some_and(|usage| in_cancel_range(usage, latest, oldest));
 		if used { *usage = None; }
 		if !waited && !used { return Vec::new(); }
 		if waiting.is_empty() && usage.is_none() { requests.requesters.remove(&requester); }
 		if requests.requesters.is_empty() {
-			let Requests { fulfillers, diffing, .. } = self.requests.remove(params).expect("It was just found");
+			let Requests { fulfillers, diffing, .. } = all_requests.remove(params).expect("It was just found");
 			return fulfillers.into_keys().chain(diffing.map(|(diff_fulfiller, ..)| diff_fulfiller)).map(|fulfiller| (fulfiller, DirtyState::UpToDate, None)).collect();
 		}
 		// Only what was passed on and nobody waits for anymore. A request served from the storage never reached the
@@ -177,14 +208,19 @@ impl<DT: DataType> StorageRequests<DT> {
 		let mut cancels = Vec::new();
 		if fulfillers.values().any(|(passed_on, used)| used.is_some() || !passed_on.iter().all(unwaited)) {
 			fulfillers.retain(|&fulfiller, (passed_on, used)| {
-				let mut cancelled: Vec<DirtyState> = passed_on.iter().copied().filter(unwaited).collect();
-				if *source == Some(fulfiller) && used.is_none() && cancelled.len() == passed_on.len() { cancelled.clear(); }
-				let held = passed_on.iter().copied().filter(|dirty_state| !cancelled.contains(dirty_state)).chain(*used);
-				let mut ranges = unheld_ranges(held, latest, oldest);
-				ranges.retain(|&(latest, oldest)| cancelled.iter().any(|&dirty_state| in_cancel_range(dirty_state, latest, oldest)));
+				cancelled_scratch.clear();
+				cancelled_scratch.extend(passed_on.iter().copied().filter(unwaited));
+				if *source == Some(fulfiller) && used.is_none() && cancelled_scratch.len() == passed_on.len() { cancelled_scratch.clear(); }
+				let held = passed_on.iter().copied().filter(|dirty_state| !cancelled_scratch.contains(dirty_state)).chain(*used);
+				cancel_ranges_scratch.clear();
+				for_each_unheld_range(held, latest, oldest, |l, o| {
+					if cancelled_scratch.iter().any(|&dirty_state| in_cancel_range(dirty_state, l, o)) {
+						cancel_ranges_scratch.push((l, o));
+					}
+				});
 				// What can not be cancelled without what it keeps stays in flight
-				passed_on.retain(|&dirty_state| !ranges.iter().any(|&(latest, oldest)| in_cancel_range(dirty_state, latest, oldest)));
-				cancels.extend(ranges.into_iter().map(|(latest, oldest)| (fulfiller, latest, oldest)));
+				passed_on.retain(|&dirty_state| !cancel_ranges_scratch.iter().any(|&(l, o)| in_cancel_range(dirty_state, l, o)));
+				cancels.extend(cancel_ranges_scratch.drain(..).map(|(l, o)| (fulfiller, l, o)));
 				!passed_on.is_empty() || used.is_some()
 			});
 		}
@@ -410,10 +446,11 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 	}
 }
 
-fn pass_applied<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut requesters: Requesters<DT>) {
+fn pass_applied<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut requesters: Requesters<DT>, mut applied: Local<Vec<DT::Params>>) {
 	let _zone = span!("simple::Storage::request_again");
 	let storage = &mut *storage;
-	for params in storage.requests.take_applied() {
+	storage.requests.swap_applied(&mut applied);
+	for params in applied.drain(..) {
 		let Some((dirty_state, Some(data))) = storage.data.get(&params) else { continue; };
 		let Some(satisfied_requesters) = storage.requests.satisfied(&params, *dirty_state) else { continue; };
 		requesters.pass_data(satisfied_requesters, &params, *dirty_state, data);
@@ -421,9 +458,10 @@ fn pass_applied<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut requesters: 
 }
 
 // What the data of a diff applier was too old for
-fn request_again<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut storage_params: DynStorageRequesterParams<DT>) {
+fn request_again<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut storage_params: DynStorageRequesterParams<DT>, mut fell_short: Local<Vec<Request<DT>>>) {
 	let _zone = span!("simple::Storage::request_again");
-	for request in storage.requests.take_fell_short() {
+	storage.requests.swap_fell_short(&mut fell_short);
+	for request in fell_short.drain(..) {
 		// Not if the stored data is enough by now, the requesters that wait get that in the PassData stage
 		if storage.data.get(&request.params).is_some_and(|(stored, _)| *stored >= request.allowed_tick) { continue; }
 		if storage.requests.is_waited(&request) && !storage.requests.is_in_flight(&request) { storage.fulfill(&mut storage_params, &request); }

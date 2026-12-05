@@ -10,7 +10,7 @@ use bevy::prelude::*;
 use rustc_hash::FxHashMap;
 
 use crate::{DirtyState, dyn_system_params::DynSystemParams};
-use super::query_source::{QuerySource, SingleDepTracker};
+use super::query_source::{CompletedBatch, QuerySource, SingleDepTracker};
 
 // ============================ QueryBatch (for Before<B>) ============================
 
@@ -21,8 +21,8 @@ pub trait QueryBatch: Send + Sync + 'static {
 	type Output: Send + Sync + 'static;
 	type State: Send + Sync + 'static;
 	type HeldDeps: Send + Sync + 'static;
-	type Completed: Send + 'static;
-	type Dirtied: Send + 'static;
+	type Completed: Default + Send + 'static;
+	type Dirtied: Default + Send + 'static;
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static>: Default + Send + Sync + 'static;
 
 	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>);
@@ -31,13 +31,15 @@ pub trait QueryBatch: Send + Sync + 'static {
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> Self::Dirtied;
+		out: &mut Self::Dirtied,
+	);
 
 	fn drain_completed<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> Self::Completed;
+		out: &mut Self::Completed,
+	);
 
 	fn begin<K: ?Sized + 'static>(
 		params: Self::Params,
@@ -122,7 +124,7 @@ impl<S: QuerySource> QueryBatch for S {
 	type Output = S::Output;
 	type State = SingleBatchState<S>;
 	type HeldDeps = (S::Params, DirtyState);
-	type Completed = FxHashMap<S::Params, Vec<(DirtyState, S::Output)>>;
+	type Completed = CompletedBatch<S::Params, S::Output>;
 	type Dirtied = FxHashMap<S::Params, u64>;
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = SingleDepTracker<S::Params, Out>;
 
@@ -134,20 +136,22 @@ impl<S: QuerySource> QueryBatch for S {
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> Self::Dirtied {
+		out: &mut Self::Dirtied,
+	) {
 		let slot = slots[*cursor];
 		*cursor += 1;
-		S::drain_dirtied(dyn_params, slot)
+		S::drain_dirtied(dyn_params, slot, out);
 	}
 
 	fn drain_completed<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> Self::Completed {
+		out: &mut Self::Completed,
+	) {
 		let slot = slots[*cursor];
 		*cursor += 1;
-		S::drain_completed(dyn_params, slot)
+		S::drain_completed(dyn_params, slot, out);
 	}
 
 	fn begin<K: ?Sized + 'static>(
@@ -173,9 +177,8 @@ impl<S: QuerySource> QueryBatch for S {
 		tracker: &mut Self::Tracker<Out>,
 	) {
 		if state.result.is_some() { return; }
-		let Some(items) = completed.get(&state.params) else { return };
-		if let Some((dirty_state, output)) = items.iter().rev().find(|(dirty_state, _)| dirty_state.satisfies(allowed_tick)) {
-			state.result = Some((output.clone(), *dirty_state));
+		if let Some((dirty_state, output)) = completed.find_satisfying(&state.params, allowed_tick) {
+			state.result = Some((output.clone(), dirty_state));
 			tracker.untrack_waiting(&state.params, out_params);
 		}
 	}
@@ -280,16 +283,18 @@ impl<B: QueryBatch> QueryBatch for Option<B> {
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> Self::Dirtied {
-		B::drain_dirtied(slots, cursor, dyn_params)
+		out: &mut Self::Dirtied,
+	) {
+		B::drain_dirtied(slots, cursor, dyn_params, out);
 	}
 
 	fn drain_completed<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> Self::Completed {
-		B::drain_completed(slots, cursor, dyn_params)
+		out: &mut Self::Completed,
+	) {
+		B::drain_completed(slots, cursor, dyn_params, out);
 	}
 
 	fn begin<K: ?Sized + 'static>(
@@ -438,16 +443,18 @@ impl<B: QueryBatch> QueryBatch for Vec<B> {
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> Self::Dirtied {
-		B::drain_dirtied(slots, cursor, dyn_params)
+		out: &mut Self::Dirtied,
+	) {
+		B::drain_dirtied(slots, cursor, dyn_params, out);
 	}
 
 	fn drain_completed<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> Self::Completed {
-		B::drain_completed(slots, cursor, dyn_params)
+		out: &mut Self::Completed,
+	) {
+		B::drain_completed(slots, cursor, dyn_params, out);
 	}
 
 	fn begin<K: ?Sized + 'static>(
@@ -717,18 +724,39 @@ pub struct DuringRunState<S: QuerySource> {
 	shared: Arc<Mutex<DuringSharedInner<S>>>,
 	waiting: FxHashMap<u64, WaitingDuringCall<S>>,
 	waiting_by_params: FxHashMap<S::Params, Vec<u64>>,
+	outgoing_buf: Vec<PendingDuringCall<S>>,
+	cancelled_buf: Vec<u64>,
+	ready_buf: Vec<(u64, S::Output, Waker)>,
+	resolved_buf: Vec<(u64, S::Output, DirtyState)>,
+	wake_buf: Vec<Waker>,
 }
 
 fn resolve_during_ids<S: QuerySource>(
 	waiting: &FxHashMap<u64, WaitingDuringCall<S>>,
 	ids: &[u64],
-	items: &[(DirtyState, S::Output)],
+	completed: &CompletedBatch<S::Params, S::Output>,
+	head: usize,
 	resolved: &mut Vec<(u64, S::Output, DirtyState)>,
 ) {
 	for &call_id in ids {
 		let wait = &waiting[&call_id];
-		if let Some((dirty_state, output)) = items.iter().rev().find(|(ds, _)| ds.satisfies(wait.allowed_tick)) {
-			resolved.push((call_id, output.clone(), *dirty_state));
+		if let Some((dirty_state, output)) = completed.find_satisfying_from(head, wait.allowed_tick) {
+			resolved.push((call_id, output.clone(), dirty_state));
+		}
+	}
+}
+
+fn remove_waiting_by_param<P: Eq + Hash>(
+	waiting_by_params: &mut FxHashMap<P, Vec<u64>>,
+	params: &P,
+	call_id: u64,
+) {
+	if let Some(ids) = waiting_by_params.get_mut(params) {
+		if let Some(pos) = ids.iter().position(|&id| id == call_id) {
+			ids.swap_remove(pos);
+		}
+		if ids.is_empty() {
+			waiting_by_params.remove(params);
 		}
 	}
 }
@@ -739,17 +767,11 @@ impl<S: QuerySource> DuringRunState<S> {
 			shared: Arc::new(Mutex::new(DuringSharedInner::new(run_id, inbox))),
 			waiting: FxHashMap::default(),
 			waiting_by_params: FxHashMap::default(),
-		}
-	}
-
-	fn remove_waiting_by_param(&mut self, params: &S::Params, call_id: u64) {
-		if let Some(ids) = self.waiting_by_params.get_mut(params) {
-			if let Some(pos) = ids.iter().position(|&id| id == call_id) {
-				ids.swap_remove(pos);
-			}
-			if ids.is_empty() {
-				self.waiting_by_params.remove(params);
-			}
+			outgoing_buf: Vec::new(),
+			cancelled_buf: Vec::new(),
+			ready_buf: Vec::new(),
+			resolved_buf: Vec::new(),
+			wake_buf: Vec::new(),
 		}
 	}
 }
@@ -773,8 +795,8 @@ pub trait NodeQuery: Send + Sync + 'static {
 	type BeforeState: Send + Sync + 'static;
 	type DuringState: Send + Sync + 'static;
 	type HeldDeps: Send + Sync + 'static;
-	type Completed: Send + 'static;
-	type Dirtied: Send + 'static;
+	type Completed: Default + Send + 'static;
+	type Dirtied: Default + Send + 'static;
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static>: Default + Send + Sync + 'static;
 
 	fn make_node_input<Params: Send + Sync + 'static, Sender: Send + Sync + 'static>(
@@ -789,13 +811,15 @@ pub trait NodeQuery: Send + Sync + 'static {
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> Self::Dirtied;
+		out: &mut Self::Dirtied,
+	);
 
 	fn drain_completed<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> Self::Completed;
+		out: &mut Self::Completed,
+	);
 
 	fn begin_run<K: ?Sized + 'static>(
 		before_params: Self::BeforeParams,
@@ -915,8 +939,8 @@ impl NodeQuery for () {
 	}
 
 	fn register_and_spawn_slots<K: ?Sized + 'static>(_app: &mut App, _slots: &mut Vec<Entity>) {}
-	fn drain_dirtied<K: ?Sized + 'static>(_: &[Entity], _: &mut usize, _: &mut DynSystemParams<K>) {}
-	fn drain_completed<K: ?Sized + 'static>(_: &[Entity], _: &mut usize, _: &mut DynSystemParams<K>) {}
+	fn drain_dirtied<K: ?Sized + 'static>(_: &[Entity], _: &mut usize, _: &mut DynSystemParams<K>, _: &mut ()) {}
+	fn drain_completed<K: ?Sized + 'static>(_: &[Entity], _: &mut usize, _: &mut DynSystemParams<K>, _: &mut ()) {}
 	fn begin_run<K: ?Sized + 'static>(
 		(): (),
 		_: DirtyState,
@@ -981,16 +1005,18 @@ impl<B: QueryBatch> NodeQuery for Before<B> {
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> Self::Dirtied {
-		B::drain_dirtied(slots, cursor, dyn_params)
+		out: &mut Self::Dirtied,
+	) {
+		B::drain_dirtied(slots, cursor, dyn_params, out);
 	}
 
 	fn drain_completed<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> Self::Completed {
-		B::drain_completed(slots, cursor, dyn_params)
+		out: &mut Self::Completed,
+	) {
+		B::drain_completed(slots, cursor, dyn_params, out);
 	}
 
 	fn begin_run<K: ?Sized + 'static>(
@@ -1126,7 +1152,7 @@ impl<S: QuerySource> NodeQuery for During<S> {
 	type BeforeState = ();
 	type DuringState = DuringRunState<S>;
 	type HeldDeps = Vec<(S::Params, DirtyState)>;
-	type Completed = FxHashMap<S::Params, Vec<(DirtyState, S::Output)>>;
+	type Completed = CompletedBatch<S::Params, S::Output>;
 	type Dirtied = FxHashMap<S::Params, u64>;
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = SingleDepTracker<S::Params, Out>;
 
@@ -1146,20 +1172,22 @@ impl<S: QuerySource> NodeQuery for During<S> {
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> Self::Dirtied {
+		out: &mut Self::Dirtied,
+	) {
 		let slot = slots[*cursor];
 		*cursor += 1;
-		S::drain_dirtied(dyn_params, slot)
+		S::drain_dirtied(dyn_params, slot, out);
 	}
 
 	fn drain_completed<K: ?Sized + 'static>(
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> Self::Completed {
+		out: &mut Self::Completed,
+	) {
 		let slot = slots[*cursor];
 		*cursor += 1;
-		S::drain_completed(dyn_params, slot)
+		S::drain_completed(dyn_params, slot, out);
 	}
 
 	fn begin_run<K: ?Sized + 'static>(
@@ -1201,35 +1229,46 @@ impl<S: QuerySource> NodeQuery for During<S> {
 	) {
 		let slot = slots[*cursor];
 		*cursor += 1;
-		let (outgoing, cancelled) = {
-			let mut inner = during.shared.lock().unwrap();
-			inner.inbox_queued = false;
-			(
-				std::mem::take(&mut inner.outgoing),
-				std::mem::take(&mut inner.cancelled),
-			)
-		};
+		let DuringRunState {
+			shared,
+			waiting,
+			waiting_by_params,
+			outgoing_buf,
+			cancelled_buf,
+			ready_buf,
+			resolved_buf,
+			wake_buf,
+		} = during;
 
-		for call_id in cancelled {
-			if let Some(wait) = during.waiting.remove(&call_id) {
-				during.remove_waiting_by_param(&wait.params, call_id);
+		outgoing_buf.clear();
+		cancelled_buf.clear();
+		{
+			let mut inner = shared.lock().unwrap();
+			inner.inbox_queued = false;
+			std::mem::swap(&mut inner.outgoing, outgoing_buf);
+			std::mem::swap(&mut inner.cancelled, cancelled_buf);
+		}
+
+		for call_id in cancelled_buf.drain(..) {
+			if let Some(wait) = waiting.remove(&call_id) {
+				remove_waiting_by_param(waiting_by_params, &wait.params, call_id);
 				tracker.untrack_waiting(&wait.params, out_params);
 			}
 		}
 
-		let mut ready_to_deliver: Vec<(u64, S::Output, Waker)> = Vec::new();
-		for call in outgoing {
+		ready_buf.clear();
+		for call in outgoing_buf.drain(..) {
 			deps.push((call.params.clone(), call.allowed_tick));
 			tracker.track_held(&call.params, out_params, false);
 			if let Some((output, dirty_state)) = S::acquire(dyn_params, slot, &call.params, call.allowed_tick)
 				&& dirty_state.satisfies(call.allowed_tick)
 			{
 				*run_dirty = (*run_dirty).min(dirty_state);
-				ready_to_deliver.push((call.call_id, output, call.waker));
+				ready_buf.push((call.call_id, output, call.waker));
 			} else {
-				during.waiting_by_params.entry(call.params.clone()).or_default().push(call.call_id);
+				waiting_by_params.entry(call.params.clone()).or_default().push(call.call_id);
 				tracker.track_waiting(&call.params, out_params);
-				during.waiting.insert(call.call_id, WaitingDuringCall {
+				waiting.insert(call.call_id, WaitingDuringCall {
 					params: call.params,
 					allowed_tick: call.allowed_tick,
 					waker: call.waker,
@@ -1237,43 +1276,41 @@ impl<S: QuerySource> NodeQuery for During<S> {
 			}
 		}
 
-		if !during.waiting_by_params.is_empty() && !completed.is_empty() {
-			let mut resolved: Vec<(u64, S::Output, DirtyState)> = Vec::new();
-			if during.waiting_by_params.len() <= completed.len() {
-				for (params, ids) in &during.waiting_by_params {
-					if let Some(items) = completed.get(params) {
-						resolve_during_ids(&during.waiting, ids, items, &mut resolved);
+		if !waiting_by_params.is_empty() && !completed.is_empty() {
+			resolved_buf.clear();
+			if waiting_by_params.len() <= completed.len() {
+				for (params, ids) in waiting_by_params.iter() {
+					if let Some(head) = completed.head(params) {
+						resolve_during_ids(waiting, ids, completed, head, resolved_buf);
 					}
 				}
 			} else {
-				for (params, items) in completed {
-					if let Some(ids) = during.waiting_by_params.get(params) {
-						resolve_during_ids(&during.waiting, ids, items, &mut resolved);
+				for (params, head) in completed.iter_heads() {
+					if let Some(ids) = waiting_by_params.get(params) {
+						resolve_during_ids(waiting, ids, completed, head, resolved_buf);
 					}
 				}
 			}
-			for (call_id, output, dirty_state) in resolved {
+			for (call_id, output, dirty_state) in resolved_buf.drain(..) {
 				*run_dirty = (*run_dirty).min(dirty_state);
-				if let Some(wait) = during.waiting.remove(&call_id) {
-					during.remove_waiting_by_param(&wait.params, call_id);
+				if let Some(wait) = waiting.remove(&call_id) {
+					remove_waiting_by_param(waiting_by_params, &wait.params, call_id);
 					tracker.untrack_waiting(&wait.params, out_params);
-					ready_to_deliver.push((call_id, output, wait.waker));
+					ready_buf.push((call_id, output, wait.waker));
 				}
 			}
 		}
 
-		if !ready_to_deliver.is_empty() {
-			let to_wake: Vec<Waker> = {
-				let mut inner = during.shared.lock().unwrap();
-				ready_to_deliver
-					.into_iter()
-					.map(|(call_id, output, waker)| {
-						inner.results.insert(call_id, output);
-						inner.wakers.remove(&call_id).unwrap_or(waker)
-					})
-					.collect()
-			};
-			for waker in to_wake {
+		if !ready_buf.is_empty() {
+			wake_buf.clear();
+			{
+				let mut inner = shared.lock().unwrap();
+				for (call_id, output, waker) in ready_buf.drain(..) {
+					inner.results.insert(call_id, output);
+					wake_buf.push(inner.wakers.remove(&call_id).unwrap_or(waker));
+				}
+			}
+			for waker in wake_buf.drain(..) {
 				waker.wake();
 			}
 		}
@@ -1385,16 +1422,18 @@ macro_rules! impl_node_query_tuple {
 				slots: &[Entity],
 				cursor: &mut usize,
 				dyn_params: &mut DynSystemParams<K>,
-			) -> Self::Dirtied {
-				($($Q::drain_dirtied(slots, cursor, dyn_params),)+)
+				out: &mut Self::Dirtied,
+			) {
+				$($Q::drain_dirtied(slots, cursor, dyn_params, &mut out.$idx);)+
 			}
 
 			fn drain_completed<K: ?Sized + 'static>(
 				slots: &[Entity],
 				cursor: &mut usize,
 				dyn_params: &mut DynSystemParams<K>,
-			) -> Self::Completed {
-				($($Q::drain_completed(slots, cursor, dyn_params),)+)
+				out: &mut Self::Completed,
+			) {
+				$($Q::drain_completed(slots, cursor, dyn_params, &mut out.$idx);)+
 			}
 
 			fn begin_run<K: ?Sized + 'static>(

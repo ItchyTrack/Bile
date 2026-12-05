@@ -9,7 +9,7 @@ use crate::{
 	dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam},
 	simple::api as simple_api,
 };
-use super::super::query_source::{QuerySource, drain_dirtied_map, mark_query_source_registered, release_hold};
+use super::super::query_source::{CompletedBatch, QuerySource, mark_query_source_registered, record_dirtied, release_hold};
 
 /// Queries a `bile_data::simple` [`DataType`].
 pub struct Simple<DT: DataType>(PhantomData<fn() -> DT>);
@@ -17,27 +17,27 @@ pub struct Simple<DT: DataType>(PhantomData<fn() -> DT>);
 #[derive(Component)]
 pub struct SimpleQuerySlot<DT: DataType> {
 	active: FxHashMap<DT::Params, FxHashMap<DirtyState, usize>>,
-	passed: Vec<(DT::Params, DirtyState, DT::Data)>,
-	dirtied: Vec<(DT::Params, u64)>,
+	passed: CompletedBatch<DT::Params, DT::Data>,
+	dirtied: FxHashMap<DT::Params, u64>,
 }
 
 impl<DT: DataType> Default for SimpleQuerySlot<DT> {
 	fn default() -> Self {
 		Self {
 			active: FxHashMap::default(),
-			passed: Vec::new(),
-			dirtied: Vec::new(),
+			passed: CompletedBatch::default(),
+			dirtied: FxHashMap::default(),
 		}
 	}
 }
 
 impl<DT: DataType> simple_api::SimpleRequesterAPI<DT> for SimpleQuerySlot<DT> {
 	fn pass_data(&mut self, params: &DT::Params, dirty_state: DirtyState, data: &DT::Data) {
-		self.passed.push((params.clone(), dirty_state, data.clone()));
+		self.passed.push_ref(params, dirty_state, data.clone());
 	}
 
 	fn dirty_data(&mut self, params: &DT::Params, last_clean_tick: u64, _diff: Option<&DT::Diff>) {
-		self.dirtied.push((params.clone(), last_clean_tick));
+		record_dirtied(&mut self.dirtied, params, last_clean_tick);
 	}
 }
 
@@ -90,25 +90,22 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 	fn drain_dirtied<K: ?Sized + 'static>(
 		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
-	) -> FxHashMap<Self::Params, u64> {
+		out: &mut FxHashMap<Self::Params, u64>,
+	) {
+		out.clear();
 		let (mut slots, _) = dyn_params.get::<SimpleSlotDynParam<DT>>();
 		let mut slot_data = slots.get_mut(slot).expect("SimpleQuerySlot entity missing");
-		drain_dirtied_map(&mut slot_data.dirtied)
+		std::mem::swap(&mut slot_data.dirtied, out);
 	}
 
 	fn drain_completed<K: ?Sized + 'static>(
 		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
-	) -> FxHashMap<Self::Params, Vec<(DirtyState, Self::Output)>> {
+		out: &mut CompletedBatch<Self::Params, Self::Output>,
+	) {
+		out.clear();
 		let (mut slots, _) = dyn_params.get::<SimpleSlotDynParam<DT>>();
 		let mut slot_data = slots.get_mut(slot).expect("SimpleQuerySlot entity missing");
-		if slot_data.passed.is_empty() { return FxHashMap::default(); }
-		let drained = std::mem::take(&mut slot_data.passed);
-		let mut out: FxHashMap<Self::Params, Vec<(DirtyState, Self::Output)>> =
-			FxHashMap::with_capacity_and_hasher(drained.len(), Default::default());
-		for (params, dirty_state, data) in drained {
-			out.entry(params).or_default().push((dirty_state, data));
-		}
-		out
+		std::mem::swap(&mut slot_data.passed, out);
 	}
 }

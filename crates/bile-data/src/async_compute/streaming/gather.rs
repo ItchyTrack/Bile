@@ -14,8 +14,9 @@ use super::super::{
 	query_source::NodeQueryParams,
 };
 use super::output::{
-	StreamCore, StreamEvent, StreamPassOp, StreamSender,
-	stream_poll_outputs, stream_propagate_dirty, stream_spawn_ready_tasks, stream_update_requests,
+	StreamCore, StreamEvent, StreamPassOp, StreamPollScratch, StreamPropagateScratch, StreamSender,
+	StreamSpawnScratch, StreamUpdateScratch, stream_poll_outputs, stream_propagate_dirty,
+	stream_spawn_ready_tasks, stream_update_requests,
 };
 
 #[derive(Component)]
@@ -52,6 +53,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 		DynSystemParams<NodeQueryParams<Q>>,
 		gather::DataDirtier<'static, 'static, DT>,
 	)>,
+	mut scratch: Local<StreamPropagateScratch<DT, Q>>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -61,6 +63,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 {
 	stream_propagate_dirty(
 		&mut params,
+		&mut scratch,
 		|node| &node.core,
 		|node| &mut node.core,
 		|dirtier, p, tick| dirtier.mark_dirty(p, tick, None),
@@ -72,6 +75,7 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 		Query<&mut GatherAsyncNode<DT, Q, Map, Func, Marker>>,
 		DynSystemParams<NodeQueryParams<Q>>,
 	)>,
+	mut scratch: Local<StreamUpdateScratch<DT, Q>>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -79,7 +83,7 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	stream_update_requests(&mut params, |node| &node.core, |node| &mut node.core);
+	stream_update_requests(&mut params, &mut scratch, |node| &node.core, |node| &mut node.core);
 }
 
 fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
@@ -87,6 +91,7 @@ fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
 		Query<(Entity, &mut GatherAsyncNode<DT, Q, Map, Func, Marker>)>,
 		BatchParam<'_, '_, Func::Param>,
 	)>,
+	mut scratch: Local<StreamSpawnScratch<DT, Q, Func>>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -96,7 +101,21 @@ fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
 	Func::Out: Future<Output = ()> + Send + 'static,
 	Func::Param: 'static,
 {
-	stream_spawn_ready_tasks(&mut params, |node| &mut node.core);
+	stream_spawn_ready_tasks(&mut params, &mut scratch, |node| &mut node.core);
+}
+
+struct GatherPassScratch<DT: DataType> {
+	poll: StreamPollScratch<DT>,
+	ops: Vec<(Entity, DT::Params, StreamPassOp<DT::Data>)>,
+}
+
+impl<DT: DataType> Default for GatherPassScratch<DT> {
+	fn default() -> Self {
+		Self {
+			poll: StreamPollScratch::default(),
+			ops: Vec::new(),
+		}
+	}
 }
 
 fn pass_outputs<DT, Q, Map, Func, Marker>(
@@ -104,6 +123,7 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 		Query<(Entity, &mut GatherAsyncNode<DT, Q, Map, Func, Marker>)>,
 		gather::DataPasser<'static, 'static, DT>,
 	)>,
+	mut scratch: Local<GatherPassScratch<DT>>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -111,17 +131,18 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	let mut ops: Vec<(Entity, DT::Params, StreamPassOp<DT::Data>)> = Vec::new();
+	let GatherPassScratch { poll, ops } = &mut *scratch;
+	ops.clear();
 	{
 		let mut nodes = params.p0();
-		stream_poll_outputs(&mut nodes, |node| &mut node.core, |node_entity, out_params, op| {
+		stream_poll_outputs(&mut nodes, poll, |node| &mut node.core, |node_entity, out_params, op| {
 			ops.push((node_entity, out_params.clone(), op));
 		});
 	}
 	if ops.is_empty() { return; }
 
 	let mut passer = params.p1();
-	for (node_entity, out_params, op) in ops {
+	for (node_entity, out_params, op) in ops.drain(..) {
 		match op {
 			StreamPassOp::Push(stream_id, dirty, data) => passer.push(node_entity, stream_id, &out_params, dirty, data),
 			StreamPassOp::Finish(stream_id) => passer.finish(node_entity, stream_id, &out_params),

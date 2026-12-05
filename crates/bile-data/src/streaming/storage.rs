@@ -5,7 +5,7 @@ use bevy_trait_query::{One, RegisterExt};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tracy_client::span;
 
-use crate::{DataType, DirtyState, Request, cancel_range::{in_cancel_range, unheld_ranges}, dyn_system_params::{DynParam, RegisterDynParam}};
+use crate::{DataType, DirtyState, Request, cancel_range::{for_each_unheld_range, in_cancel_range}, dyn_system_params::{DynParam, RegisterDynParam}};
 use super::api::{DynFulfillerParams, DynRequesterParams, DynStorageFulfillerParams, DynStorageRequesterParams, FulfillerAPI, RequesterAPI, StorageFulfillerAPI, StorageFulfillerParams, StorageRequesterAPI, StorageRequesterParams, StreamId};
 
 // ============================ Streaming Storage ============================
@@ -29,10 +29,22 @@ pub struct Storage<DT: DataType> {
 	next_stream_id: u64,
 	streams: FxHashMap<DT::Params, FxHashMap<StreamId, (DirtyState, FxHashSet<Entity>, bool)>>, // Params -> Stream -> The allowed tick it was requested with, its requesters, and if anything was passed on it
 	stream_params: FxHashMap<StreamId, DT::Params>, // The fulfillers pass by the stream alone
+	free_requester_sets: Vec<FxHashSet<Entity>>,
+	cancel_scratch: Vec<DirtyState>,
+	dirty_requesters_scratch: FxHashSet<Entity>,
 }
 
 impl<DT: DataType> Default for Storage<DT> {
-	fn default() -> Self { Self { next_stream_id: 0, streams: FxHashMap::default(), stream_params: FxHashMap::default() } }
+	fn default() -> Self {
+		Self {
+			next_stream_id: 0,
+			streams: FxHashMap::default(),
+			stream_params: FxHashMap::default(),
+			free_requester_sets: Vec::new(),
+			cancel_scratch: Vec::new(),
+			dirty_requesters_scratch: FxHashSet::default(),
+		}
+	}
 }
 
 impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
@@ -50,7 +62,9 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		}
 		let stream_id = StreamId(self.next_stream_id);
 		self.next_stream_id += 1;
-		streams.insert(stream_id, (request.allowed_tick, { let mut out = FxHashSet::default(); out.insert(requester); out }, false));
+		let mut out = self.free_requester_sets.pop().unwrap_or_default();
+		out.insert(requester);
+		streams.insert(stream_id, (request.allowed_tick, out, false));
 		self.stream_params.insert(stream_id, request.params.clone());
 		let (mut fulfillers, mut fulfiller_params) = storage_params.get::<StorageRequesterSystemParams<DT>>();
 		let fulfiller = fulfillers.iter()
@@ -71,24 +85,42 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		oldest: Option<u64>, // None if everything before latest
 	) {
 		let _zone = span!("streaming::Storage::cancel");
-		let Some(streams) = self.streams.get_mut(params) else { return; };
-		let mut cancelled = Vec::new();
+		let Self { streams: all_streams, stream_params, free_requester_sets, cancel_scratch, .. } = self;
+		let Some(streams) = all_streams.get_mut(params) else { return; };
+		cancel_scratch.clear();
+		let mut cancelled = std::mem::take(cancel_scratch);
 		streams.retain(|stream_id, (allowed_tick, requesters, _)| {
 			if !in_cancel_range(*allowed_tick, latest, oldest) || !requesters.remove(&requester) || !requesters.is_empty() { return true; }
-			self.stream_params.remove(stream_id);
+			stream_params.remove(stream_id);
+			free_requester_sets.push(std::mem::take(requesters));
 			cancelled.push(*allowed_tick);
 			false
 		});
-		let held: Vec<DirtyState> = streams.values().map(|(allowed_tick, _, _)| *allowed_tick).collect();
-		if streams.is_empty() { self.streams.remove(params); }
+		if cancelled.is_empty() {
+			if streams.is_empty() { all_streams.remove(params); }
+			*cancel_scratch = cancelled;
+			return;
+		}
 		// Only what no other stream still holds, the fulfillers are not told which stream it was
 		let (mut fulfillers, mut fulfiller_params) = storage_params.get::<StorageRequesterSystemParams<DT>>();
-		for (latest, oldest) in unheld_ranges(held, latest, oldest) {
-			if !cancelled.iter().any(|&allowed_tick| in_cancel_range(allowed_tick, latest, oldest)) { continue; }
-			for (_, mut fulfiller) in &mut fulfillers {
-				fulfiller.cancel(&mut fulfiller_params, params, latest, oldest);
-			}
+		if streams.is_empty() {
+			all_streams.remove(params);
+			for_each_unheld_range(std::iter::empty(), latest, oldest, |latest, oldest| {
+				for (_, mut fulfiller) in &mut fulfillers {
+					fulfiller.cancel(&mut fulfiller_params, params, latest, oldest);
+				}
+			});
+		} else {
+			let held = streams.values().map(|(allowed_tick, _, _)| *allowed_tick);
+			for_each_unheld_range(held, latest, oldest, |latest, oldest| {
+				if !cancelled.iter().any(|&allowed_tick| in_cancel_range(allowed_tick, latest, oldest)) { return; }
+				for (_, mut fulfiller) in &mut fulfillers {
+					fulfiller.cancel(&mut fulfiller_params, params, latest, oldest);
+				}
+			});
 		}
+		cancelled.clear();
+		*cancel_scratch = cancelled;
 	}
 }
 
@@ -134,12 +166,15 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		let _zone = span!("streaming::Storage::dirty_data");
 		let Some(streams) = self.streams.get(params) else { return; };
 		// Only the requesters that got something, once
-		let requesters: FxHashSet<Entity> = streams.values().filter(|(_, _, passed)| *passed).flat_map(|(_, requesters, _)| requesters.iter().copied()).collect();
+		self.dirty_requesters_scratch.clear();
+		let mut requesters = std::mem::take(&mut self.dirty_requesters_scratch);
+		requesters.extend(streams.values().filter(|(_, _, passed)| *passed).flat_map(|(_, requesters, _)| requesters.iter().copied()));
 		let (mut requester_apis, mut requester_params) = storage_params.get::<StorageFulfillerSystemParams<DT>>();
-		for requester in requesters {
+		for requester in requesters.drain() {
 			let Ok(mut requester) = requester_apis.get_mut(requester) else { continue; };
 			requester.dirty_data(&mut requester_params, params, last_clean_tick, diff);
 		}
+		self.dirty_requesters_scratch = requesters;
 	}
 }
 
