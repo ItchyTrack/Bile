@@ -5,7 +5,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
 	DirtyState,
-	cancel_range::{in_cancel_range, unheld_ranges},
+	cancel_range::{for_each_unheld_range, in_cancel_range},
 	dyn_system_params::DynSystemParams,
 };
 
@@ -62,13 +62,99 @@ pub trait QuerySource: Send + Sync + 'static {
 	fn drain_dirtied<K: ?Sized + 'static>(
 		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
-	) -> FxHashMap<Self::Params, u64>;
+		out: &mut FxHashMap<Self::Params, u64>,
+	);
 
-	/// Drains completed responses for this slot, grouped by dependency param.
+	/// Drains completed responses for this slot into `out`.
 	fn drain_completed<K: ?Sized + 'static>(
 		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
-	) -> FxHashMap<Self::Params, Vec<(DirtyState, Self::Output)>>;
+		out: &mut CompletedBatch<Self::Params, Self::Output>,
+	);
+}
+
+/// Reusable flat batch of completed query responses grouped by param key without per-key `Vec` allocations.
+pub struct CompletedBatch<P, Out> {
+	items: Vec<(DirtyState, Out, Option<usize>)>,
+	latest_by_param: FxHashMap<P, usize>,
+}
+
+impl<P, Out> Default for CompletedBatch<P, Out> {
+	fn default() -> Self {
+		Self {
+			items: Vec::new(),
+			latest_by_param: FxHashMap::default(),
+		}
+	}
+}
+
+impl<P: Eq + Hash, Out> CompletedBatch<P, Out> {
+	pub fn clear(&mut self) {
+		self.items.clear();
+		self.latest_by_param.clear();
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.latest_by_param.is_empty()
+	}
+
+	pub fn len(&self) -> usize {
+		self.latest_by_param.len()
+	}
+
+	pub fn push(&mut self, params: P, dirty_state: DirtyState, output: Out) {
+		let idx = self.items.len();
+		let prev = self.latest_by_param.insert(params, idx);
+		self.items.push((dirty_state, output, prev));
+	}
+
+	pub fn push_ref(&mut self, params: &P, dirty_state: DirtyState, output: Out)
+	where
+		P: Clone,
+	{
+		let idx = self.items.len();
+		if let Some(head) = self.latest_by_param.get_mut(params) {
+			let prev = *head;
+			*head = idx;
+			self.items.push((dirty_state, output, Some(prev)));
+		} else {
+			self.latest_by_param.insert(params.clone(), idx);
+			self.items.push((dirty_state, output, None));
+		}
+	}
+
+	pub fn contains_key(&self, params: &P) -> bool {
+		self.latest_by_param.contains_key(params)
+	}
+
+	pub fn keys(&self) -> impl Iterator<Item = &P> {
+		self.latest_by_param.keys()
+	}
+
+	pub fn iter_heads(&self) -> impl Iterator<Item = (&P, usize)> {
+		self.latest_by_param.iter().map(|(p, &head)| (p, head))
+	}
+
+	pub fn head(&self, params: &P) -> Option<usize> {
+		self.latest_by_param.get(params).copied()
+	}
+
+	/// Finds the newest completed item for `params` satisfying `allowed_tick`.
+	pub fn find_satisfying(&self, params: &P, allowed_tick: DirtyState) -> Option<(DirtyState, &Out)> {
+		let head = *self.latest_by_param.get(params)?;
+		self.find_satisfying_from(head, allowed_tick)
+	}
+
+	/// Finds the newest completed item reachable from `head` satisfying `allowed_tick`.
+	pub fn find_satisfying_from(&self, mut idx: usize, allowed_tick: DirtyState) -> Option<(DirtyState, &Out)> {
+		loop {
+			let (ds, out, prev) = &self.items[idx];
+			if ds.satisfies(allowed_tick) {
+				return Some((*ds, out));
+			}
+			idx = (*prev)?;
+		}
+	}
 }
 
 /// Reverse-indexed dependency tracker mapping upstream dependency params `P` to downstream node keys `Out`.
@@ -155,7 +241,7 @@ impl<P: Eq + Hash + Clone, Out: Eq + Hash + Clone> SingleDepTracker<P, Out> {
 
 	pub fn for_each_waiting_completed<V>(
 		&self,
-		completed: &FxHashMap<P, V>,
+		completed: &CompletedBatch<P, V>,
 		mut f: impl FnMut(&Out),
 	) {
 		if self.waiting.is_empty() || completed.is_empty() { return; }
@@ -204,17 +290,17 @@ impl<P: Eq + Hash + Clone, Out: Eq + Hash + Clone> SingleDepTracker<P, Out> {
 	}
 }
 
-/// Folds a slot's raw dirty notifications into the minimum clean tick per parameter.
-pub fn drain_dirtied_map<P: Eq + Hash>(dirtied: &mut Vec<(P, u64)>) -> FxHashMap<P, u64> {
-	if dirtied.is_empty() { return FxHashMap::default(); }
-	let drained = std::mem::take(dirtied);
-	let mut out = FxHashMap::with_capacity_and_hasher(drained.len(), Default::default());
-	for (params, tick) in drained {
-		out.entry(params)
-			.and_modify(|prev: &mut u64| *prev = (*prev).min(tick))
-			.or_insert(tick);
+/// Records the minimum clean tick per dirtied parameter in a slot's buffer.
+pub fn record_dirtied<P: Eq + Hash + Clone>(
+	dirtied: &mut FxHashMap<P, u64>,
+	params: &P,
+	last_clean_tick: u64,
+) {
+	if let Some(prev) = dirtied.get_mut(params) {
+		*prev = (*prev).min(last_clean_tick);
+	} else {
+		dirtied.insert(params.clone(), last_clean_tick);
 	}
-	out
 }
 
 /// Shared refcount helper for releasing `(params, allowed_tick)` holds on a slot.
@@ -235,9 +321,9 @@ pub fn release_hold<P: Eq + Hash>(
 		return;
 	}
 	let held = holds.keys().copied();
-	for (latest, oldest) in unheld_ranges(held, DirtyState::UpToDate, None) {
+	for_each_unheld_range(held, DirtyState::UpToDate, None, |latest, oldest| {
 		if in_cancel_range(allowed_tick, latest, oldest) {
 			cancel(latest, oldest);
 		}
-	}
+	});
 }

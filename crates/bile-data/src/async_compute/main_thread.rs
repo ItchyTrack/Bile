@@ -249,16 +249,18 @@ impl<O> Future for MainThreadFuture<O> {
 fn flush_main_thread<P: SystemParam + 'static>(
 	queue: Res<MainThreadQueue<P>>,
 	mut param: BatchParam<'_, '_, P>,
+	mut jobs: Local<Vec<Box<dyn ErasedMainJob<P>>>>,
 ) {
 	if !queue.0.has_jobs.load(Ordering::Acquire) {
 		return;
 	}
-	let jobs = {
+	{
 		let mut guard = queue.0.jobs.lock().unwrap();
 		queue.0.has_jobs.store(false, Ordering::Release);
-		std::mem::take(&mut *guard)
-	};
-	for job in jobs {
+		jobs.clear();
+		std::mem::swap(&mut *guard, &mut *jobs);
+	}
+	for job in jobs.drain(..) {
 		param.run(|item| job.call(item));
 	}
 }

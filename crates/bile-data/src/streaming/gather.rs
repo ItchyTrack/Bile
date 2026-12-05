@@ -30,10 +30,18 @@ impl<DT: DataType> DynParam<FulfillerParams<DT>> for GatherSystemParams<DT> {
 #[derive(Resource)]
 pub struct GatherFulfiller<DT: DataType> {
 	streams: FxHashMap<DT::Params, FxHashMap<StreamId, (DirtyState, FxHashMap<Entity, bool>)>>, // Params -> Stream -> The allowed tick it was requested with, and its nodes with if they still stream
+	free_node_maps: Vec<FxHashMap<Entity, bool>>,
+	cancel_nodes_scratch: FxHashSet<Entity>,
 }
 
 impl<DT: DataType> Default for GatherFulfiller<DT> {
-	fn default() -> Self { Self { streams: FxHashMap::default() } }
+	fn default() -> Self {
+		Self {
+			streams: FxHashMap::default(),
+			free_node_maps: Vec::new(),
+			cancel_nodes_scratch: FxHashSet::default(),
+		}
+	}
 }
 
 impl<DT: DataType> GatherFulfiller<DT> {
@@ -66,7 +74,8 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 		request: Request<DT>,
 	) {
 		let _zone = span!("streaming::GatherFulfiller::request");
-		let mut nodes = FxHashMap::default();
+		let mut nodes = self.free_node_maps.pop().unwrap_or_default();
+		nodes.clear();
 		for (entity, mut node) in &mut fulfiller_params.get::<GatherSystemParams<DT>>() {
 			if node.cost(&request).is_none() { continue; }
 			node.request(stream_id, request.clone());
@@ -82,18 +91,24 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 		oldest: Option<u64>, // None if everything before latest
 	) {
 		let _zone = span!("streaming::GatherFulfiller::cancel");
-		let Some(streams) = self.streams.get_mut(params) else { return; };
-		let mut nodes = FxHashSet::default();
+		let Self { streams: all_streams, free_node_maps, cancel_nodes_scratch } = self;
+		let Some(streams) = all_streams.get_mut(params) else { return; };
+		cancel_nodes_scratch.clear();
+		let mut nodes = std::mem::take(cancel_nodes_scratch);
 		streams.retain(|_, (allowed_tick, stream_nodes)| {
 			if !in_cancel_range(*allowed_tick, latest, oldest) { return true; }
 			nodes.extend(stream_nodes.keys().copied());
+			let mut recycled = std::mem::take(stream_nodes);
+			recycled.clear();
+			free_node_maps.push(recycled);
 			false
 		});
-		if streams.is_empty() { self.streams.remove(params); }
+		if streams.is_empty() { all_streams.remove(params); }
 		let mut producing_nodes = fulfiller_params.get::<GatherSystemParams<DT>>();
-		for entity in nodes {
+		for entity in nodes.drain() {
 			if let Ok((_, mut node)) = producing_nodes.get_mut(entity) { node.cancel(params, latest, oldest); }
 		}
+		*cancel_nodes_scratch = nodes;
 	}
 }
 
