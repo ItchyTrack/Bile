@@ -8,6 +8,7 @@ default = []
 tracy = ["tracy-client/enable"]
 
 [dependencies]
+variadics_please = { workspace = true }
 bevy = { workspace = true }
 bevy-trait-query = { workspace = true }
 downcast-rs = { workspace = true }

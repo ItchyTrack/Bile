@@ -21,6 +21,7 @@ default-members = [
 debug = true
 
 [workspace.dependencies]
+variadics_please = "2.0"
 bevy = "0.20"
 bevy_ecs = "0.20"
 bevy-trait-query = { git = "https://github.com/niknal357/bevy-trait-query", rev = "ce674cb52085dc169d06b1efadb02c6c3e92fcc0" }

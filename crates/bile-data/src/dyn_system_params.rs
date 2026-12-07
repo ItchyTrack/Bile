@@ -45,7 +45,6 @@ impl<P: SystemParam + 'static> ErasedParamState for ParamState<P> {
 	fn apply(&mut self, system_meta: &SystemMeta, world: &mut World) { P::apply(&mut self.0, system_meta, world); }
 	fn queue(&mut self, system_meta: &SystemMeta, world: DeferredWorld) { P::queue(&mut self.0, system_meta, world); }
 	unsafe fn validate(&mut self, system_meta: &SystemMeta, world: UnsafeWorldCell, change_tick: Tick) -> Result<(), SystemParamValidationError> {
-		// SAFETY: Upheld by the caller.
 		unsafe { P::get_param(&mut self.0, system_meta, world, change_tick) }.map(drop)
 	}
 }
@@ -140,7 +139,6 @@ unsafe impl<K: ?Sized + 'static> SystemParam for DynSystemParams<'_, '_, K> {
 	) -> Result<Self::Item<'w, 's>, SystemParamValidationError> {
 		// Validated eagerly, like `DynSystemParam`, so the system is skipped when a param is unavailable.
 		for (_, state) in state.iter_mut() {
-			// SAFETY: Upheld by the caller.
 			unsafe { state.validate(system_meta, world, change_tick) }?;
 		}
 		Ok(DynSystemParams { states: state, world, system_meta: system_meta.clone(), change_tick, _marker: PhantomData })
