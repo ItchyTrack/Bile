@@ -1,6 +1,6 @@
-use std::{future::Future, marker::PhantomData};
+use std::marker::PhantomData;
 
-use bevy::{ecs::system::{SystemParam, SystemParamFunction}, prelude::*};
+use bevy::{ecs::system::SystemParam, prelude::*};
 
 use crate::{
 	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request,
@@ -10,6 +10,7 @@ use crate::{
 use super::super::{
 	builder::{AsyncComputeBuilder, ComputeTarget, CostFn, register_node_once},
 	main_thread::BatchParam,
+	param::NodeFunction,
 	query::{NodeQuery, QueryMapper},
 	query_source::NodeQueryParams,
 };
@@ -89,7 +90,7 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
 	mut params: ParamSet<(
 		Query<(Entity, &mut GatherAsyncNode<DT, Q, Map, Func, Marker>)>,
-		BatchParam<'_, '_, Func::Param>,
+		BatchParam<'_, '_, Func::SysParam>,
 	)>,
 	mut scratch: Local<StreamSpawnScratch<DT, Q, Func>>,
 ) where
@@ -97,9 +98,7 @@ fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
 	Q: NodeQuery,
 	Map: QueryMapper<DT::Params, Q>,
 	Marker: 'static,
-	Func: SystemParamFunction<Marker, In = In<Q::NodeInput<DT::Params, StreamSender<DT>>>>,
-	Func::Out: Future<Output = ()> + Send + 'static,
-	Func::Param: 'static,
+	Func: NodeFunction<DT::Params, StreamSender<DT>, Marker, Query = Q>,
 {
 	stream_spawn_ready_tasks(&mut params, &mut scratch, |node| &mut node.core);
 }
@@ -157,7 +156,7 @@ impl<DT: DataType> ComputeTarget for GatherTarget<DT> {
 	type Data = DT;
 	type Sender = StreamSender<DT>;
 
-	fn install<Q, Map, Func, Fut, Marker>(
+	fn install<Q, Map, Func, Marker>(
 		app: &mut App,
 		map: Map,
 		cost: CostFn<DT>,
@@ -166,12 +165,10 @@ impl<DT: DataType> ComputeTarget for GatherTarget<DT> {
 		Q: NodeQuery,
 		Map: QueryMapper<DT::Params, Q>,
 		Marker: 'static,
-		Fut: Future<Output = ()> + Send + 'static,
-		Func: SystemParamFunction<Marker, In = In<Q::NodeInput<DT::Params, StreamSender<DT>>>, Out = Fut>,
-		Func::Param: 'static,
+		Func: NodeFunction<DT::Params, StreamSender<DT>, Marker, Query = Q>,
 	{
-		let core = StreamCore::new(app, map, cost, func);
-		let _ = Func::Param::init_state(app.world_mut());
+		let core = StreamCore::<DT, Q, Map, Func>::new(app, map, cost, func);
+		let _ = Func::SysParam::init_state(app.world_mut());
 		app.world_mut().spawn((
 			Name::new(std::any::type_name::<DT>()),
 			GatherAsyncNode::<DT, Q, Map, Func, Marker> {
