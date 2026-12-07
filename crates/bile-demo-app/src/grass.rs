@@ -1,4 +1,4 @@
-use std::{future::Future, sync::Arc};
+use std::future::Future;
 
 use bevy::{
 	asset::RenderAssetUsages,
@@ -9,7 +9,7 @@ use bevy::{
 use bile_components::{AddComponentData, ComponentData};
 use bile_data::{
 	DataType,
-	async_compute::{BileAddAsyncComputeSimple, MainThread, Simple, SimpleSender},
+	async_compute::{Before, BileAddAsyncComputeSimple, MainThread, Params, Simple, SimpleSender},
 };
 use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, TileKey};
 
@@ -41,11 +41,13 @@ impl ComponentData for GrassMesh {
 }
 
 fn compute_grass_mesh(
-	In((tile_key, heights, sender)): In<(TileKey, Arc<Heights>, SimpleSender<GrassMesh>)>,
+	tile_key: Params<TileKey>,
+	heights: Before<Simple<Heightmap>>,
+	sender: SimpleSender<GrassMesh>,
 	meshes: MainThread<SResMut<Assets<Mesh>>>,
 ) -> impl Future<Output = ()> + Send + 'static {
 	async move {
-		let Some(mesh) = build_grass_mesh(&heights, tile_key) else {
+		let Some(mesh) = build_grass_mesh(&heights, *tile_key) else {
 			sender.pass(None);
 			return;
 		};

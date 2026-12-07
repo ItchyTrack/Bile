@@ -1,6 +1,7 @@
 use std::{
 	hash::Hash,
 	marker::PhantomData,
+	ops::{Deref, DerefMut},
 	pin::Pin,
 	sync::{Arc, Mutex},
 	task::{Context, Poll, Waker},
@@ -8,7 +9,7 @@ use std::{
 
 use bevy::prelude::*;
 use rustc_hash::FxHashMap;
-use variadics_please::{all_tuples_enumerated};
+use variadics_please::all_tuples_enumerated;
 
 use crate::{DirtyState, dyn_system_params::DynSystemParams};
 use super::query_source::{CompletedBatch, QuerySource, SingleDepTracker};
@@ -779,32 +780,64 @@ impl<S: QuerySource> DuringRunState<S> {
 
 // ============================ NodeQuery & Wrappers ============================
 
-/// Queries that run *before* compute starts, delivering resolved values directly into `compute`.
-pub struct Before<B: QueryBatch>(PhantomData<fn() -> B>);
+/// Queries that run *before* compute starts, delivering resolved values directly into compute.
+///
+/// Also implements [`NodeParam`] so functions can accept `heights: Before<B>` directly.
+pub struct Before<B: QueryBatch>(pub B::Output);
+
+impl<B: QueryBatch> Before<B> {
+	pub fn into_inner(self) -> B::Output {
+		self.0
+	}
+}
+
+impl<B: QueryBatch<Output: Clone>> Clone for Before<B> {
+	fn clone(&self) -> Self {
+		Self(self.0.clone())
+	}
+}
+
+impl<B: QueryBatch<Output: std::fmt::Debug>> std::fmt::Debug for Before<B> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_tuple("Before").field(&self.0).finish()
+	}
+}
+
+impl<B: QueryBatch> Deref for Before<B> {
+	type Target = B::Output;
+
+	fn deref(&self) -> &Self::Target {
+		&self.0
+	}
+}
+
+impl<B: QueryBatch> DerefMut for Before<B> {
+	fn deref_mut(&mut self) -> &mut Self::Target {
+		&mut self.0
+	}
+}
+
+impl<B: QueryBatch> AsRef<B::Output> for Before<B> {
+	fn as_ref(&self) -> &B::Output {
+		&self.0
+	}
+}
 
 /// Queries that can be `.await`ed *during* compute via [`DuringQuery<S>`].
 pub struct During<S: QuerySource>(PhantomData<fn() -> S>);
 
 /// Composable query specification for async compute nodes.
 ///
-/// Implemented for `()`, [`Before<B>`], [`During<S>`], and tuples thereof.
+/// Open trait implemented for `()`, [`Before<B>`], [`During<S>`], [`CombinedQuery<B, D>`], and tuples thereof.
 pub trait NodeQuery: Send + Sync + 'static {
 	const SLOT_COUNT: usize;
-	type BeforeParams: Clone + Send + Sync + 'static;
-	type Input: Send + Sync + 'static;
-	type NodeInput<Params: Send + Sync + 'static, Sender: Send + Sync + 'static>: Send + Sync + 'static;
-	type BeforeState: Send + Sync + 'static;
-	type DuringState: Send + Sync + 'static;
+	type Params: Clone + Send + Sync + 'static;
+	type Output: Send + Sync + 'static;
+	type State: Send + Sync + 'static;
 	type HeldDeps: Send + Sync + 'static;
 	type Completed: Default + Send + 'static;
 	type Dirtied: Default + Send + 'static;
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static>: Default + Send + Sync + 'static;
-
-	fn make_node_input<Params: Send + Sync + 'static, Sender: Send + Sync + 'static>(
-		params: Params,
-		input: Self::Input,
-		sender: Sender,
-	) -> Self::NodeInput<Params, Sender>;
 
 	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>);
 
@@ -823,33 +856,32 @@ pub trait NodeQuery: Send + Sync + 'static {
 	);
 
 	fn begin_run<K: ?Sized + 'static>(
-		before_params: Self::BeforeParams,
+		params: Self::Params,
 		allowed_tick: DirtyState,
 		run_id: u64,
-		during_inbox: &Arc<Mutex<Vec<u64>>>,
+		wake_inbox: &Arc<Mutex<Vec<u64>>>,
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> (Self::BeforeState, Self::DuringState, Self::HeldDeps);
+	) -> (Self::State, Self::HeldDeps);
 
-	fn advance_before<Out: Eq + Hash + Clone + Send + Sync + 'static>(
-		before: &mut Self::BeforeState,
+	fn advance<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		state: &mut Self::State,
 		allowed_tick: DirtyState,
 		completed: &Self::Completed,
 		out_params: &Out,
 		tracker: &mut Self::Tracker<Out>,
 	);
 
-	fn is_before_ready(before: &Self::BeforeState) -> bool;
+	fn is_ready(state: &Self::State) -> bool;
 
-	fn take_input(
-		before: Self::BeforeState,
-		during: &Self::DuringState,
+	fn take_output(
+		state: &mut Self::State,
 		allowed_tick: DirtyState,
-	) -> (Self::Input, DirtyState);
+	) -> (Self::Output, DirtyState);
 
-	fn pump_during<K: ?Sized + 'static, Out: Eq + Hash + Clone + Send + Sync + 'static>(
-		during: &mut Self::DuringState,
+	fn pump<K: ?Sized + 'static, Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		state: &mut Self::State,
 		deps: &mut Self::HeldDeps,
 		completed: &Self::Completed,
 		out_params: &Out,
@@ -861,19 +893,13 @@ pub trait NodeQuery: Send + Sync + 'static {
 	);
 
 	fn track_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
-		before: &Self::BeforeState,
+		state: &Self::State,
 		out_params: &Out,
 		tracker: &mut Self::Tracker<Out>,
 	);
 
 	fn untrack_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
-		before: &Self::BeforeState,
-		out_params: &Out,
-		tracker: &mut Self::Tracker<Out>,
-	);
-
-	fn untrack_during_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
-		during: &Self::DuringState,
+		state: &Self::State,
 		out_params: &Out,
 		tracker: &mut Self::Tracker<Out>,
 	);
@@ -898,11 +924,10 @@ pub trait NodeQuery: Send + Sync + 'static {
 		tracker: &mut Self::Tracker<Out>,
 	);
 
-	fn collect_completed_waiters<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+	fn collect_waiting_completed<Out: Eq + Hash + Clone + Send + Sync + 'static>(
 		completed: &Self::Completed,
 		tracker: &Self::Tracker<Out>,
-		on_before: &mut impl FnMut(&Out),
-		on_during: &mut impl FnMut(&Out),
+		on_ready: &mut impl FnMut(&Out),
 	);
 
 	fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -919,84 +944,15 @@ pub trait NodeQuery: Send + Sync + 'static {
 	);
 }
 
-impl NodeQuery for () {
-	const SLOT_COUNT: usize = 0;
-	type BeforeParams = ();
-	type Input = ();
-	type NodeInput<Params: Send + Sync + 'static, Sender: Send + Sync + 'static> = (Params, Sender);
-	type BeforeState = ();
-	type DuringState = ();
-	type HeldDeps = ();
-	type Completed = ();
-	type Dirtied = ();
-	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = ();
-
-	fn make_node_input<Params: Send + Sync + 'static, Sender: Send + Sync + 'static>(
-		params: Params,
-		(): (),
-		sender: Sender,
-	) -> (Params, Sender) {
-		(params, sender)
-	}
-
-	fn register_and_spawn_slots<K: ?Sized + 'static>(_app: &mut App, _slots: &mut Vec<Entity>) {}
-	fn drain_dirtied<K: ?Sized + 'static>(_: &[Entity], _: &mut usize, _: &mut DynSystemParams<K>, _: &mut ()) {}
-	fn drain_completed<K: ?Sized + 'static>(_: &[Entity], _: &mut usize, _: &mut DynSystemParams<K>, _: &mut ()) {}
-	fn begin_run<K: ?Sized + 'static>(
-		(): (),
-		_: DirtyState,
-		_: u64,
-		_: &Arc<Mutex<Vec<u64>>>,
-		_: &[Entity],
-		_: &mut usize,
-		_: &mut DynSystemParams<K>,
-	) -> ((), (), ()) {
-		((), (), ())
-	}
-	fn advance_before<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &mut (), _: DirtyState, _: &(), _: &Out, _: &mut ()) {}
-	fn is_before_ready(_: &()) -> bool { true }
-	fn take_input((): (), _: &(), _: DirtyState) -> ((), DirtyState) { ((), DirtyState::UpToDate) }
-	fn pump_during<K: ?Sized + 'static, Out: Eq + Hash + Clone + Send + Sync + 'static>(
-		_: &mut (),
-		_: &mut (),
-		_: &(),
-		_: &Out,
-		_: &mut (),
-		_: &[Entity],
-		_: &mut usize,
-		_: &mut DynSystemParams<K>,
-		_: &mut DirtyState,
-	) {}
-	fn track_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &(), _: &Out, _: &mut ()) {}
-	fn untrack_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &(), _: &Out, _: &mut ()) {}
-	fn untrack_during_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &(), _: &Out, _: &mut ()) {}
-	fn track_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &(), _: &Out, _: bool, _: &mut ()) {}
-	fn untrack_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &(), _: &Out, _: bool, _: &mut ()) {}
-	fn promote_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &(), _: &Out, _: &mut ()) {}
-	fn collect_completed_waiters<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &(), _: &(), _: &mut impl FnMut(&Out), _: &mut impl FnMut(&Out)) {}
-	fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &(), _: &(), _: &mut impl FnMut(&Out, u64, bool, bool)) {}
-	fn release_deps<K: ?Sized + 'static>((): (), _: &[Entity], _: &mut usize, _: &mut DynSystemParams<K>) {}
-}
-
 impl<B: QueryBatch> NodeQuery for Before<B> {
 	const SLOT_COUNT: usize = B::SLOT_COUNT;
-	type BeforeParams = B::Params;
-	type Input = B::Output;
-	type NodeInput<Params: Send + Sync + 'static, Sender: Send + Sync + 'static> = (Params, B::Output, Sender);
-	type BeforeState = B::State;
-	type DuringState = ();
+	type Params = B::Params;
+	type Output = B::Output;
+	type State = Option<B::State>;
 	type HeldDeps = B::HeldDeps;
 	type Completed = B::Completed;
 	type Dirtied = B::Dirtied;
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = B::Tracker<Out>;
-
-	fn make_node_input<Params: Send + Sync + 'static, Sender: Send + Sync + 'static>(
-		params: Params,
-		input: B::Output,
-		sender: Sender,
-	) -> (Params, B::Output, Sender) {
-		(params, input, sender)
-	}
 
 	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>) {
 		B::register_and_spawn_slots::<K>(app, slots);
@@ -1021,42 +977,43 @@ impl<B: QueryBatch> NodeQuery for Before<B> {
 	}
 
 	fn begin_run<K: ?Sized + 'static>(
-		before_params: Self::BeforeParams,
+		params: Self::Params,
 		allowed_tick: DirtyState,
 		_: u64,
 		_: &Arc<Mutex<Vec<u64>>>,
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> (Self::BeforeState, Self::DuringState, Self::HeldDeps) {
-		let (state, deps) = B::begin(before_params, allowed_tick, slots, cursor, dyn_params);
-		(state, (), deps)
+	) -> (Self::State, Self::HeldDeps) {
+		let (state, deps) = B::begin(params, allowed_tick, slots, cursor, dyn_params);
+		(Some(state), deps)
 	}
 
-	fn advance_before<Out: Eq + Hash + Clone + Send + Sync + 'static>(
-		before: &mut Self::BeforeState,
+	fn advance<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		state: &mut Self::State,
 		allowed_tick: DirtyState,
 		completed: &Self::Completed,
 		out_params: &Out,
 		tracker: &mut Self::Tracker<Out>,
 	) {
-		B::advance(before, allowed_tick, completed, out_params, tracker);
+		if let Some(state) = state {
+			B::advance(state, allowed_tick, completed, out_params, tracker);
+		}
 	}
 
-	fn is_before_ready(before: &Self::BeforeState) -> bool {
-		B::is_ready(before)
+	fn is_ready(state: &Self::State) -> bool {
+		state.as_ref().is_none_or(B::is_ready)
 	}
 
-	fn take_input(
-		before: Self::BeforeState,
-		_: &Self::DuringState,
+	fn take_output(
+		state: &mut Self::State,
 		_: DirtyState,
-	) -> (Self::Input, DirtyState) {
-		B::take_output(before)
+	) -> (Self::Output, DirtyState) {
+		B::take_output(state.take().expect("Before::take_output called after output taken"))
 	}
 
-	fn pump_during<K: ?Sized + 'static, Out: Eq + Hash + Clone + Send + Sync + 'static>(
-		_: &mut Self::DuringState,
+	fn pump<K: ?Sized + 'static, Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		_: &mut Self::State,
 		_: &mut Self::HeldDeps,
 		_: &Self::Completed,
 		_: &Out,
@@ -1071,26 +1028,24 @@ impl<B: QueryBatch> NodeQuery for Before<B> {
 	}
 
 	fn track_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
-		before: &Self::BeforeState,
+		state: &Self::State,
 		out_params: &Out,
 		tracker: &mut Self::Tracker<Out>,
 	) {
-		B::track_waiting(before, out_params, tracker);
+		if let Some(state) = state {
+			B::track_waiting(state, out_params, tracker);
+		}
 	}
 
 	fn untrack_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
-		before: &Self::BeforeState,
+		state: &Self::State,
 		out_params: &Out,
 		tracker: &mut Self::Tracker<Out>,
 	) {
-		B::untrack_waiting(before, out_params, tracker);
+		if let Some(state) = state {
+			B::untrack_waiting(state, out_params, tracker);
+		}
 	}
-
-	fn untrack_during_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
-		_: &Self::DuringState,
-		_: &Out,
-		_: &mut Self::Tracker<Out>,
-	) {}
 
 	fn track_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
 		deps: &Self::HeldDeps,
@@ -1118,13 +1073,12 @@ impl<B: QueryBatch> NodeQuery for Before<B> {
 		B::promote_held(deps, out_params, tracker);
 	}
 
-	fn collect_completed_waiters<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+	fn collect_waiting_completed<Out: Eq + Hash + Clone + Send + Sync + 'static>(
 		completed: &Self::Completed,
 		tracker: &Self::Tracker<Out>,
-		on_before: &mut impl FnMut(&Out),
-		_: &mut impl FnMut(&Out),
+		on_ready: &mut impl FnMut(&Out),
 	) {
-		B::collect_waiting_completed(completed, tracker, on_before);
+		B::collect_waiting_completed(completed, tracker, on_ready);
 	}
 
 	fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -1147,23 +1101,13 @@ impl<B: QueryBatch> NodeQuery for Before<B> {
 
 impl<S: QuerySource> NodeQuery for During<S> {
 	const SLOT_COUNT: usize = 1;
-	type BeforeParams = ();
-	type Input = DuringQuery<S>;
-	type NodeInput<Params: Send + Sync + 'static, Sender: Send + Sync + 'static> = (Params, DuringQuery<S>, Sender);
-	type BeforeState = ();
-	type DuringState = DuringRunState<S>;
+	type Params = ();
+	type Output = DuringQuery<S>;
+	type State = DuringRunState<S>;
 	type HeldDeps = Vec<(S::Params, DirtyState)>;
 	type Completed = CompletedBatch<S::Params, S::Output>;
 	type Dirtied = FxHashMap<S::Params, u64>;
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = SingleDepTracker<S::Params, Out>;
-
-	fn make_node_input<Params: Send + Sync + 'static, Sender: Send + Sync + 'static>(
-		params: Params,
-		input: DuringQuery<S>,
-		sender: Sender,
-	) -> (Params, DuringQuery<S>, Sender) {
-		(params, input, sender)
-	}
 
 	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>) {
 		slots.push(S::register_and_spawn_slot::<K>(app));
@@ -1195,30 +1139,29 @@ impl<S: QuerySource> NodeQuery for During<S> {
 		(): (),
 		_: DirtyState,
 		run_id: u64,
-		during_inbox: &Arc<Mutex<Vec<u64>>>,
+		wake_inbox: &Arc<Mutex<Vec<u64>>>,
 		slots: &[Entity],
 		cursor: &mut usize,
 		_: &mut DynSystemParams<K>,
-	) -> ((), Self::DuringState, Self::HeldDeps) {
+	) -> (Self::State, Self::HeldDeps) {
 		let _ = slots[*cursor];
 		*cursor += 1;
-		((), DuringRunState::new(run_id, during_inbox.clone()), Vec::new())
+		(DuringRunState::new(run_id, wake_inbox.clone()), Vec::new())
 	}
 
-	fn advance_before<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &mut (), _: DirtyState, _: &Self::Completed, _: &Out, _: &mut Self::Tracker<Out>) {}
+	fn advance<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &mut Self::State, _: DirtyState, _: &Self::Completed, _: &Out, _: &mut Self::Tracker<Out>) {}
 
-	fn is_before_ready(_: &()) -> bool { true }
+	fn is_ready(_: &Self::State) -> bool { true }
 
-	fn take_input(
-		(): (),
-		during: &Self::DuringState,
+	fn take_output(
+		state: &mut Self::State,
 		allowed_tick: DirtyState,
-	) -> (Self::Input, DirtyState) {
-		(DuringQuery { shared: during.shared.clone(), default_allowed_tick: allowed_tick }, DirtyState::UpToDate)
+	) -> (Self::Output, DirtyState) {
+		(DuringQuery { shared: state.shared.clone(), default_allowed_tick: allowed_tick }, DirtyState::UpToDate)
 	}
 
-	fn pump_during<K: ?Sized + 'static, Out: Eq + Hash + Clone + Send + Sync + 'static>(
-		during: &mut Self::DuringState,
+	fn pump<K: ?Sized + 'static, Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		state: &mut Self::State,
 		deps: &mut Self::HeldDeps,
 		completed: &Self::Completed,
 		out_params: &Out,
@@ -1239,7 +1182,7 @@ impl<S: QuerySource> NodeQuery for During<S> {
 			ready_buf,
 			resolved_buf,
 			wake_buf,
-		} = during;
+		} = state;
 
 		outgoing_buf.clear();
 		cancelled_buf.clear();
@@ -1317,15 +1260,14 @@ impl<S: QuerySource> NodeQuery for During<S> {
 		}
 	}
 
-	fn track_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &(), _: &Out, _: &mut Self::Tracker<Out>) {}
-	fn untrack_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &(), _: &Out, _: &mut Self::Tracker<Out>) {}
+	fn track_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &Self::State, _: &Out, _: &mut Self::Tracker<Out>) {}
 
-	fn untrack_during_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
-		during: &Self::DuringState,
+	fn untrack_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		state: &Self::State,
 		out_params: &Out,
 		tracker: &mut Self::Tracker<Out>,
 	) {
-		for (params, ids) in &during.waiting_by_params {
+		for (params, ids) in &state.waiting_by_params {
 			tracker.untrack_waiting_n(params, out_params, ids.len());
 		}
 	}
@@ -1362,13 +1304,12 @@ impl<S: QuerySource> NodeQuery for During<S> {
 		}
 	}
 
-	fn collect_completed_waiters<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+	fn collect_waiting_completed<Out: Eq + Hash + Clone + Send + Sync + 'static>(
 		completed: &Self::Completed,
 		tracker: &Self::Tracker<Out>,
-		_: &mut impl FnMut(&Out),
-		on_during: &mut impl FnMut(&Out),
+		on_ready: &mut impl FnMut(&Out),
 	) {
-		tracker.for_each_waiting_completed(completed, on_during);
+		tracker.for_each_waiting_completed(completed, on_ready);
 	}
 
 	fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -1394,29 +1335,20 @@ impl<S: QuerySource> NodeQuery for During<S> {
 }
 
 macro_rules! impl_node_query_tuple {
-	($(($index:tt, $query:ident)),+) => {
-		impl<$($query: NodeQuery,)+> NodeQuery for ($($query,)+) {
-			const SLOT_COUNT: usize = 0 $(+ $query::SLOT_COUNT)+;
-			type BeforeParams = ($($query::BeforeParams,)+);
-			type Input = ($($query::Input,)+);
-			type NodeInput<Params: Send + Sync + 'static, Sender: Send + Sync + 'static> = (Params, ($($query::Input,)+), Sender);
-			type BeforeState = ($($query::BeforeState,)+);
-			type DuringState = ($($query::DuringState,)+);
-			type HeldDeps = ($($query::HeldDeps,)+);
-			type Completed = ($($query::Completed,)+);
-			type Dirtied = ($($query::Dirtied,)+);
-			type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = ($($query::Tracker<Out>,)+);
-
-			fn make_node_input<Params: Send + Sync + 'static, Sender: Send + Sync + 'static>(
-				params: Params,
-				input: Self::Input,
-				sender: Sender,
-			) -> (Params, Self::Input, Sender) {
-				(params, input, sender)
-			}
+	($(($index:tt, $query:ident)),*) => {
+		#[allow(unused_variables, unused_mut, clippy::unused_unit)]
+		impl<$($query: NodeQuery,)*> NodeQuery for ($($query,)*) {
+			const SLOT_COUNT: usize = 0 $(+ $query::SLOT_COUNT)*;
+			type Params = ($($query::Params,)*);
+			type Output = ($($query::Output,)*);
+			type State = ($($query::State,)*);
+			type HeldDeps = ($($query::HeldDeps,)*);
+			type Completed = ($($query::Completed,)*);
+			type Dirtied = ($($query::Dirtied,)*);
+			type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = ($($query::Tracker<Out>,)*);
 
 			fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>) {
-				$($query::register_and_spawn_slots::<K>(app, slots);)+
+				$($query::register_and_spawn_slots::<K>(app, slots);)*
 			}
 
 			fn drain_dirtied<K: ?Sized + 'static>(
@@ -1425,7 +1357,7 @@ macro_rules! impl_node_query_tuple {
 				dyn_params: &mut DynSystemParams<K>,
 				out: &mut Self::Dirtied,
 			) {
-				$($query::drain_dirtied(slots, cursor, dyn_params, &mut out.$index);)+
+				$($query::drain_dirtied(slots, cursor, dyn_params, &mut out.$index);)*
 			}
 
 			fn drain_completed<K: ?Sized + 'static>(
@@ -1434,52 +1366,51 @@ macro_rules! impl_node_query_tuple {
 				dyn_params: &mut DynSystemParams<K>,
 				out: &mut Self::Completed,
 			) {
-				$($query::drain_completed(slots, cursor, dyn_params, &mut out.$index);)+
+				$($query::drain_completed(slots, cursor, dyn_params, &mut out.$index);)*
 			}
 
 			fn begin_run<K: ?Sized + 'static>(
-				before_params: Self::BeforeParams,
+				params: Self::Params,
 				allowed_tick: DirtyState,
 				run_id: u64,
-				during_inbox: &Arc<Mutex<Vec<u64>>>,
+				wake_inbox: &Arc<Mutex<Vec<u64>>>,
 				slots: &[Entity],
 				cursor: &mut usize,
 				dyn_params: &mut DynSystemParams<K>,
-			) -> (Self::BeforeState, Self::DuringState, Self::HeldDeps) {
-				let res = ($($query::begin_run(before_params.$index, allowed_tick, run_id, during_inbox, slots, cursor, dyn_params),)+);
-				(($(res.$index.0,)+), ($(res.$index.1,)+), ($(res.$index.2,)+))
+			) -> (Self::State, Self::HeldDeps) {
+				let res = ($($query::begin_run(params.$index, allowed_tick, run_id, wake_inbox, slots, cursor, dyn_params),)*);
+				(($(res.$index.0,)*), ($(res.$index.1,)*))
 			}
 
-			fn advance_before<Out: Eq + Hash + Clone + Send + Sync + 'static>(
-				before: &mut Self::BeforeState,
+			fn advance<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+				state: &mut Self::State,
 				allowed_tick: DirtyState,
 				completed: &Self::Completed,
 				out_params: &Out,
 				tracker: &mut Self::Tracker<Out>,
 			) {
-				$($query::advance_before(&mut before.$index, allowed_tick, &completed.$index, out_params, &mut tracker.$index);)+
+				$($query::advance(&mut state.$index, allowed_tick, &completed.$index, out_params, &mut tracker.$index);)*
 			}
 
-			fn is_before_ready(before: &Self::BeforeState) -> bool {
-				true $(&& $query::is_before_ready(&before.$index))+
+			fn is_ready(state: &Self::State) -> bool {
+				true $(&& $query::is_ready(&state.$index))*
 			}
 
-			fn take_input(
-				before: Self::BeforeState,
-				during: &Self::DuringState,
+			fn take_output(
+				state: &mut Self::State,
 				allowed_tick: DirtyState,
-			) -> (Self::Input, DirtyState) {
+			) -> (Self::Output, DirtyState) {
 				let mut min_dirty = DirtyState::UpToDate;
-				let input = ($({
-					let (item, dirty) = $query::take_input(before.$index, &during.$index, allowed_tick);
+				let output = ($({
+					let (item, dirty) = $query::take_output(&mut state.$index, allowed_tick);
 					min_dirty = min_dirty.min(dirty);
 					item
-				},)+);
-				(input, min_dirty)
+				},)*);
+				(output, min_dirty)
 			}
 
-			fn pump_during<K: ?Sized + 'static, Out: Eq + Hash + Clone + Send + Sync + 'static>(
-				during: &mut Self::DuringState,
+			fn pump<K: ?Sized + 'static, Out: Eq + Hash + Clone + Send + Sync + 'static>(
+				state: &mut Self::State,
 				deps: &mut Self::HeldDeps,
 				completed: &Self::Completed,
 				out_params: &Out,
@@ -1489,31 +1420,23 @@ macro_rules! impl_node_query_tuple {
 				dyn_params: &mut DynSystemParams<K>,
 				run_dirty: &mut DirtyState,
 			) {
-				$($query::pump_during(&mut during.$index, &mut deps.$index, &completed.$index, out_params, &mut tracker.$index, slots, cursor, dyn_params, run_dirty);)+
+				$($query::pump(&mut state.$index, &mut deps.$index, &completed.$index, out_params, &mut tracker.$index, slots, cursor, dyn_params, run_dirty);)*
 			}
 
 			fn track_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
-				before: &Self::BeforeState,
+				state: &Self::State,
 				out_params: &Out,
 				tracker: &mut Self::Tracker<Out>,
 			) {
-				$($query::track_waiting(&before.$index, out_params, &mut tracker.$index);)+
+				$($query::track_waiting(&state.$index, out_params, &mut tracker.$index);)*
 			}
 
 			fn untrack_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
-				before: &Self::BeforeState,
+				state: &Self::State,
 				out_params: &Out,
 				tracker: &mut Self::Tracker<Out>,
 			) {
-				$($query::untrack_waiting(&before.$index, out_params, &mut tracker.$index);)+
-			}
-
-			fn untrack_during_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
-				during: &Self::DuringState,
-				out_params: &Out,
-				tracker: &mut Self::Tracker<Out>,
-			) {
-				$($query::untrack_during_waiting(&during.$index, out_params, &mut tracker.$index);)+
+				$($query::untrack_waiting(&state.$index, out_params, &mut tracker.$index);)*
 			}
 
 			fn track_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -1522,7 +1445,7 @@ macro_rules! impl_node_query_tuple {
 				delivered: bool,
 				tracker: &mut Self::Tracker<Out>,
 			) {
-				$($query::track_held(&deps.$index, out_params, delivered, &mut tracker.$index);)+
+				$($query::track_held(&deps.$index, out_params, delivered, &mut tracker.$index);)*
 			}
 
 			fn untrack_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -1531,7 +1454,7 @@ macro_rules! impl_node_query_tuple {
 				delivered: bool,
 				tracker: &mut Self::Tracker<Out>,
 			) {
-				$($query::untrack_held(&deps.$index, out_params, delivered, &mut tracker.$index);)+
+				$($query::untrack_held(&deps.$index, out_params, delivered, &mut tracker.$index);)*
 			}
 
 			fn promote_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -1539,16 +1462,15 @@ macro_rules! impl_node_query_tuple {
 				out_params: &Out,
 				tracker: &mut Self::Tracker<Out>,
 			) {
-				$($query::promote_held(&deps.$index, out_params, &mut tracker.$index);)+
+				$($query::promote_held(&deps.$index, out_params, &mut tracker.$index);)*
 			}
 
-			fn collect_completed_waiters<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+			fn collect_waiting_completed<Out: Eq + Hash + Clone + Send + Sync + 'static>(
 				completed: &Self::Completed,
 				tracker: &Self::Tracker<Out>,
-				on_before: &mut impl FnMut(&Out),
-				on_during: &mut impl FnMut(&Out),
+				on_ready: &mut impl FnMut(&Out),
 			) {
-				$($query::collect_completed_waiters(&completed.$index, &tracker.$index, on_before, on_during);)+
+				$($query::collect_waiting_completed(&completed.$index, &tracker.$index, on_ready);)*
 			}
 
 			fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -1556,7 +1478,7 @@ macro_rules! impl_node_query_tuple {
 				tracker: &Self::Tracker<Out>,
 				on_entry: &mut impl FnMut(&Out, u64, bool, bool),
 			) {
-				$($query::collect_dirtied(&dirtied.$index, &tracker.$index, on_entry);)+
+				$($query::collect_dirtied(&dirtied.$index, &tracker.$index, on_entry);)*
 			}
 
 			fn release_deps<K: ?Sized + 'static>(
@@ -1565,23 +1487,19 @@ macro_rules! impl_node_query_tuple {
 				cursor: &mut usize,
 				dyn_params: &mut DynSystemParams<K>,
 			) {
-				$($query::release_deps(deps.$index, slots, cursor, dyn_params);)+
+				$($query::release_deps(deps.$index, slots, cursor, dyn_params);)*
 			}
 		}
 	};
 }
 
-all_tuples_enumerated!(impl_node_query_tuple, 1, 12, Q);
+all_tuples_enumerated!(impl_node_query_tuple, 0, 12, Q);
 
-// ============================ QueryMapper & AppendQuery ============================
+// ============================ QueryMapper ============================
 
-/// Maps output `Params` into a [`NodeQuery::BeforeParams`].
+/// Maps output `Params` into a [`NodeQuery::Params`].
 pub trait QueryMapper<Params, Q: NodeQuery>: Send + Sync + 'static {
-	fn map(&self, params: &Params) -> Q::BeforeParams;
-}
-
-impl<Params> QueryMapper<Params, ()> for () {
-	fn map(&self, _params: &Params) {}
+	fn map(&self, params: &Params) -> Q::Params;
 }
 
 impl<Params, B: QueryBatch, F> QueryMapper<Params, Before<B>> for F
@@ -1598,69 +1516,14 @@ impl<Params, S: QuerySource> QueryMapper<Params, During<S>> for () {
 }
 
 macro_rules! impl_query_mapper_tuple {
-	($(($index:tt, $query:ident, $M:ident)),+) => {
-		impl<Params, $($query: NodeQuery, $M: QueryMapper<Params, $query>),+> QueryMapper<Params, ($($query,)+)> for ($($M,)+) {
-			fn map(&self, params: &Params) -> ($($query::BeforeParams,)+) {
-				($(self.$index.map(params),)+)
+	($(($index:tt, $query:ident, $M:ident)),*) => {
+		#[allow(unused_variables, clippy::unused_unit)]
+		impl<Params, $($query: NodeQuery, $M: QueryMapper<Params, $query>),*> QueryMapper<Params, ($($query,)*)> for ($($M,)*) {
+			fn map(&self, params: &Params) -> ($($query::Params,)*) {
+				($(self.$index.map(params),)*)
 			}
 		}
 	};
 }
 
-all_tuples_enumerated!(impl_query_mapper_tuple, 1, 12, Q, M);
-
-/// Appends a [`Before`] or [`During`] entry onto an existing [`NodeQuery`] + mapper.
-pub trait AppendQuery<CurMap, Next: NodeQuery, NextMap> {
-	type Query: NodeQuery;
-	type Map: Send + Sync + 'static;
-
-	fn append(cur: CurMap, next: NextMap) -> Self::Map;
-}
-
-impl<Next: NodeQuery, NextMap: Send + Sync + 'static> AppendQuery<(), Next, NextMap> for () {
-	type Query = Next;
-	type Map = NextMap;
-
-	fn append((): (), next: NextMap) -> Self::Map {
-		next
-	}
-}
-
-impl<B: QueryBatch, CurMap: Send + Sync + 'static, Next: NodeQuery, NextMap: Send + Sync + 'static>
-	AppendQuery<CurMap, Next, NextMap> for Before<B>
-{
-	type Query = (Before<B>, Next);
-	type Map = (CurMap, NextMap);
-
-	fn append(cur: CurMap, next: NextMap) -> Self::Map {
-		(cur, next)
-	}
-}
-
-impl<S: QuerySource, CurMap: Send + Sync + 'static, Next: NodeQuery, NextMap: Send + Sync + 'static>
-	AppendQuery<CurMap, Next, NextMap> for During<S>
-{
-	type Query = (During<S>, Next);
-	type Map = (CurMap, NextMap);
-
-	fn append(cur: CurMap, next: NextMap) -> Self::Map {
-		(cur, next)
-	}
-}
-
-macro_rules! impl_append_query_tuple {
-	($(($idx:tt, $Q:ident, $M:ident)),+) => {
-		impl<$($Q: NodeQuery, $M: Send + Sync + 'static,)+ Next: NodeQuery, NextMap: Send + Sync + 'static>
-			AppendQuery<($($M,)+), Next, NextMap> for ($($Q,)+)
-		{
-			type Query = ($($Q,)+ Next);
-			type Map = ($($M,)+ NextMap);
-
-			fn append(cur: ($($M,)+), next: NextMap) -> Self::Map {
-				($(cur.$idx,)+ next)
-			}
-		}
-	};
-}
-
-all_tuples_enumerated!(impl_append_query_tuple, 1, 11, Q, M);
+all_tuples_enumerated!(impl_query_mapper_tuple, 0, 12, Q, M);
