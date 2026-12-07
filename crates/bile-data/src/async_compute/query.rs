@@ -8,6 +8,7 @@ use std::{
 
 use bevy::prelude::*;
 use rustc_hash::FxHashMap;
+use variadics_please::{all_tuples_enumerated};
 
 use crate::{DirtyState, dyn_system_params::DynSystemParams};
 use super::query_source::{CompletedBatch, QuerySource, SingleDepTracker};
@@ -1393,18 +1394,18 @@ impl<S: QuerySource> NodeQuery for During<S> {
 }
 
 macro_rules! impl_node_query_tuple {
-	($($idx:tt : $Q:ident),+) => {
-		impl<$($Q: NodeQuery),+> NodeQuery for ($($Q,)+) {
-			const SLOT_COUNT: usize = 0 $(+ $Q::SLOT_COUNT)+;
-			type BeforeParams = ($($Q::BeforeParams,)+);
-			type Input = ($($Q::Input,)+);
-			type NodeInput<Params: Send + Sync + 'static, Sender: Send + Sync + 'static> = (Params, ($($Q::Input,)+), Sender);
-			type BeforeState = ($($Q::BeforeState,)+);
-			type DuringState = ($($Q::DuringState,)+);
-			type HeldDeps = ($($Q::HeldDeps,)+);
-			type Completed = ($($Q::Completed,)+);
-			type Dirtied = ($($Q::Dirtied,)+);
-			type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = ($($Q::Tracker<Out>,)+);
+	($(($index:tt, $query:ident)),+) => {
+		impl<$($query: NodeQuery,)+> NodeQuery for ($($query,)+) {
+			const SLOT_COUNT: usize = 0 $(+ $query::SLOT_COUNT)+;
+			type BeforeParams = ($($query::BeforeParams,)+);
+			type Input = ($($query::Input,)+);
+			type NodeInput<Params: Send + Sync + 'static, Sender: Send + Sync + 'static> = (Params, ($($query::Input,)+), Sender);
+			type BeforeState = ($($query::BeforeState,)+);
+			type DuringState = ($($query::DuringState,)+);
+			type HeldDeps = ($($query::HeldDeps,)+);
+			type Completed = ($($query::Completed,)+);
+			type Dirtied = ($($query::Dirtied,)+);
+			type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = ($($query::Tracker<Out>,)+);
 
 			fn make_node_input<Params: Send + Sync + 'static, Sender: Send + Sync + 'static>(
 				params: Params,
@@ -1415,7 +1416,7 @@ macro_rules! impl_node_query_tuple {
 			}
 
 			fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>) {
-				$($Q::register_and_spawn_slots::<K>(app, slots);)+
+				$($query::register_and_spawn_slots::<K>(app, slots);)+
 			}
 
 			fn drain_dirtied<K: ?Sized + 'static>(
@@ -1424,7 +1425,7 @@ macro_rules! impl_node_query_tuple {
 				dyn_params: &mut DynSystemParams<K>,
 				out: &mut Self::Dirtied,
 			) {
-				$($Q::drain_dirtied(slots, cursor, dyn_params, &mut out.$idx);)+
+				$($query::drain_dirtied(slots, cursor, dyn_params, &mut out.$index);)+
 			}
 
 			fn drain_completed<K: ?Sized + 'static>(
@@ -1433,7 +1434,7 @@ macro_rules! impl_node_query_tuple {
 				dyn_params: &mut DynSystemParams<K>,
 				out: &mut Self::Completed,
 			) {
-				$($Q::drain_completed(slots, cursor, dyn_params, &mut out.$idx);)+
+				$($query::drain_completed(slots, cursor, dyn_params, &mut out.$index);)+
 			}
 
 			fn begin_run<K: ?Sized + 'static>(
@@ -1445,8 +1446,8 @@ macro_rules! impl_node_query_tuple {
 				cursor: &mut usize,
 				dyn_params: &mut DynSystemParams<K>,
 			) -> (Self::BeforeState, Self::DuringState, Self::HeldDeps) {
-				let res = ($($Q::begin_run(before_params.$idx, allowed_tick, run_id, during_inbox, slots, cursor, dyn_params),)+);
-				(($(res.$idx.0,)+), ($(res.$idx.1,)+), ($(res.$idx.2,)+))
+				let res = ($($query::begin_run(before_params.$index, allowed_tick, run_id, during_inbox, slots, cursor, dyn_params),)+);
+				(($(res.$index.0,)+), ($(res.$index.1,)+), ($(res.$index.2,)+))
 			}
 
 			fn advance_before<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -1456,11 +1457,11 @@ macro_rules! impl_node_query_tuple {
 				out_params: &Out,
 				tracker: &mut Self::Tracker<Out>,
 			) {
-				$($Q::advance_before(&mut before.$idx, allowed_tick, &completed.$idx, out_params, &mut tracker.$idx);)+
+				$($query::advance_before(&mut before.$index, allowed_tick, &completed.$index, out_params, &mut tracker.$index);)+
 			}
 
 			fn is_before_ready(before: &Self::BeforeState) -> bool {
-				true $(&& $Q::is_before_ready(&before.$idx))+
+				true $(&& $query::is_before_ready(&before.$index))+
 			}
 
 			fn take_input(
@@ -1470,7 +1471,7 @@ macro_rules! impl_node_query_tuple {
 			) -> (Self::Input, DirtyState) {
 				let mut min_dirty = DirtyState::UpToDate;
 				let input = ($({
-					let (item, dirty) = $Q::take_input(before.$idx, &during.$idx, allowed_tick);
+					let (item, dirty) = $query::take_input(before.$index, &during.$index, allowed_tick);
 					min_dirty = min_dirty.min(dirty);
 					item
 				},)+);
@@ -1488,7 +1489,7 @@ macro_rules! impl_node_query_tuple {
 				dyn_params: &mut DynSystemParams<K>,
 				run_dirty: &mut DirtyState,
 			) {
-				$($Q::pump_during(&mut during.$idx, &mut deps.$idx, &completed.$idx, out_params, &mut tracker.$idx, slots, cursor, dyn_params, run_dirty);)+
+				$($query::pump_during(&mut during.$index, &mut deps.$index, &completed.$index, out_params, &mut tracker.$index, slots, cursor, dyn_params, run_dirty);)+
 			}
 
 			fn track_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -1496,7 +1497,7 @@ macro_rules! impl_node_query_tuple {
 				out_params: &Out,
 				tracker: &mut Self::Tracker<Out>,
 			) {
-				$($Q::track_waiting(&before.$idx, out_params, &mut tracker.$idx);)+
+				$($query::track_waiting(&before.$index, out_params, &mut tracker.$index);)+
 			}
 
 			fn untrack_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -1504,7 +1505,7 @@ macro_rules! impl_node_query_tuple {
 				out_params: &Out,
 				tracker: &mut Self::Tracker<Out>,
 			) {
-				$($Q::untrack_waiting(&before.$idx, out_params, &mut tracker.$idx);)+
+				$($query::untrack_waiting(&before.$index, out_params, &mut tracker.$index);)+
 			}
 
 			fn untrack_during_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -1512,7 +1513,7 @@ macro_rules! impl_node_query_tuple {
 				out_params: &Out,
 				tracker: &mut Self::Tracker<Out>,
 			) {
-				$($Q::untrack_during_waiting(&during.$idx, out_params, &mut tracker.$idx);)+
+				$($query::untrack_during_waiting(&during.$index, out_params, &mut tracker.$index);)+
 			}
 
 			fn track_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -1521,7 +1522,7 @@ macro_rules! impl_node_query_tuple {
 				delivered: bool,
 				tracker: &mut Self::Tracker<Out>,
 			) {
-				$($Q::track_held(&deps.$idx, out_params, delivered, &mut tracker.$idx);)+
+				$($query::track_held(&deps.$index, out_params, delivered, &mut tracker.$index);)+
 			}
 
 			fn untrack_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -1530,7 +1531,7 @@ macro_rules! impl_node_query_tuple {
 				delivered: bool,
 				tracker: &mut Self::Tracker<Out>,
 			) {
-				$($Q::untrack_held(&deps.$idx, out_params, delivered, &mut tracker.$idx);)+
+				$($query::untrack_held(&deps.$index, out_params, delivered, &mut tracker.$index);)+
 			}
 
 			fn promote_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -1538,7 +1539,7 @@ macro_rules! impl_node_query_tuple {
 				out_params: &Out,
 				tracker: &mut Self::Tracker<Out>,
 			) {
-				$($Q::promote_held(&deps.$idx, out_params, &mut tracker.$idx);)+
+				$($query::promote_held(&deps.$index, out_params, &mut tracker.$index);)+
 			}
 
 			fn collect_completed_waiters<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -1547,7 +1548,7 @@ macro_rules! impl_node_query_tuple {
 				on_before: &mut impl FnMut(&Out),
 				on_during: &mut impl FnMut(&Out),
 			) {
-				$($Q::collect_completed_waiters(&completed.$idx, &tracker.$idx, on_before, on_during);)+
+				$($query::collect_completed_waiters(&completed.$index, &tracker.$index, on_before, on_during);)+
 			}
 
 			fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -1555,7 +1556,7 @@ macro_rules! impl_node_query_tuple {
 				tracker: &Self::Tracker<Out>,
 				on_entry: &mut impl FnMut(&Out, u64, bool, bool),
 			) {
-				$($Q::collect_dirtied(&dirtied.$idx, &tracker.$idx, on_entry);)+
+				$($query::collect_dirtied(&dirtied.$index, &tracker.$index, on_entry);)+
 			}
 
 			fn release_deps<K: ?Sized + 'static>(
@@ -1564,20 +1565,13 @@ macro_rules! impl_node_query_tuple {
 				cursor: &mut usize,
 				dyn_params: &mut DynSystemParams<K>,
 			) {
-				$($Q::release_deps(deps.$idx, slots, cursor, dyn_params);)+
+				$($query::release_deps(deps.$index, slots, cursor, dyn_params);)+
 			}
 		}
 	};
 }
 
-impl_node_query_tuple!(0: Q0);
-impl_node_query_tuple!(0: Q0, 1: Q1);
-impl_node_query_tuple!(0: Q0, 1: Q1, 2: Q2);
-impl_node_query_tuple!(0: Q0, 1: Q1, 2: Q2, 3: Q3);
-impl_node_query_tuple!(0: Q0, 1: Q1, 2: Q2, 3: Q3, 4: Q4);
-impl_node_query_tuple!(0: Q0, 1: Q1, 2: Q2, 3: Q3, 4: Q4, 5: Q5);
-impl_node_query_tuple!(0: Q0, 1: Q1, 2: Q2, 3: Q3, 4: Q4, 5: Q5, 6: Q6);
-impl_node_query_tuple!(0: Q0, 1: Q1, 2: Q2, 3: Q3, 4: Q4, 5: Q5, 6: Q6, 7: Q7);
+all_tuples_enumerated!(impl_node_query_tuple, 1, 12, Q);
 
 // ============================ QueryMapper & AppendQuery ============================
 
@@ -1604,23 +1598,16 @@ impl<Params, S: QuerySource> QueryMapper<Params, During<S>> for () {
 }
 
 macro_rules! impl_query_mapper_tuple {
-	($($idx:tt : $Q:ident : $M:ident),+) => {
-		impl<Params, $($Q: NodeQuery, $M: QueryMapper<Params, $Q>),+> QueryMapper<Params, ($($Q,)+)> for ($($M,)+) {
-			fn map(&self, params: &Params) -> ($($Q::BeforeParams,)+) {
-				($(self.$idx.map(params),)+)
+	($(($index:tt, $query:ident, $M:ident)),+) => {
+		impl<Params, $($query: NodeQuery, $M: QueryMapper<Params, $query>),+> QueryMapper<Params, ($($query,)+)> for ($($M,)+) {
+			fn map(&self, params: &Params) -> ($($query::BeforeParams,)+) {
+				($(self.$index.map(params),)+)
 			}
 		}
 	};
 }
 
-impl_query_mapper_tuple!(0: Q0: M0);
-impl_query_mapper_tuple!(0: Q0: M0, 1: Q1: M1);
-impl_query_mapper_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2);
-impl_query_mapper_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2, 3: Q3: M3);
-impl_query_mapper_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2, 3: Q3: M3, 4: Q4: M4);
-impl_query_mapper_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2, 3: Q3: M3, 4: Q4: M4, 5: Q5: M5);
-impl_query_mapper_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2, 3: Q3: M3, 4: Q4: M4, 5: Q5: M5, 6: Q6: M6);
-impl_query_mapper_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2, 3: Q3: M3, 4: Q4: M4, 5: Q5: M5, 6: Q6: M6, 7: Q7: M7);
+all_tuples_enumerated!(impl_query_mapper_tuple, 1, 12, Q, M);
 
 /// Appends a [`Before`] or [`During`] entry onto an existing [`NodeQuery`] + mapper.
 pub trait AppendQuery<CurMap, Next: NodeQuery, NextMap> {
@@ -1662,7 +1649,7 @@ impl<S: QuerySource, CurMap: Send + Sync + 'static, Next: NodeQuery, NextMap: Se
 }
 
 macro_rules! impl_append_query_tuple {
-	($($idx:tt : $Q:ident : $M:ident),+) => {
+	($(($idx:tt, $Q:ident, $M:ident)),+) => {
 		impl<$($Q: NodeQuery, $M: Send + Sync + 'static,)+ Next: NodeQuery, NextMap: Send + Sync + 'static>
 			AppendQuery<($($M,)+), Next, NextMap> for ($($Q,)+)
 		{
@@ -1676,10 +1663,4 @@ macro_rules! impl_append_query_tuple {
 	};
 }
 
-impl_append_query_tuple!(0: Q0: M0);
-impl_append_query_tuple!(0: Q0: M0, 1: Q1: M1);
-impl_append_query_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2);
-impl_append_query_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2, 3: Q3: M3);
-impl_append_query_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2, 3: Q3: M3, 4: Q4: M4);
-impl_append_query_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2, 3: Q3: M3, 4: Q4: M4, 5: Q5: M5);
-impl_append_query_tuple!(0: Q0: M0, 1: Q1: M1, 2: Q2: M2, 3: Q3: M3, 4: Q4: M4, 5: Q5: M5, 6: Q6: M6);
+all_tuples_enumerated!(impl_append_query_tuple, 1, 11, Q, M);
