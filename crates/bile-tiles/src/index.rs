@@ -5,6 +5,7 @@ use std::hash::Hash;
 use bevy::prelude::*;
 use bile_math::NonZeroRegion;
 use rustc_hash::{FxHashMap, FxHashSet};
+use small_map::FxSmallSet;
 
 use crate::TileKey;
 
@@ -20,7 +21,7 @@ const LOD_COUNT: usize = MAX_LOD as usize + 1;
 #[derive(Debug, Clone)]
 struct Node<K> {
 	/// Keys binned at this level that intersect this bin.
-	keys: Vec<K>,
+	keys: FxSmallSet<8, K>,
 	/// Which of the eight child bins exist. A bin exists only while it or one of its descendants holds a key.
 	children: u8,
 }
@@ -59,12 +60,12 @@ impl<K: TileIndexKey> TileIndex<K> {
 				Entry::Occupied(mut entry) => {
 					let node = entry.get_mut();
 					if !node.keys.contains(&key) {
-						node.keys.push(key);
+						node.keys.insert(key);
 						inserted = true;
 					}
 				}
 				Entry::Vacant(entry) => {
-					entry.insert(Node { keys: vec![key], children: 0 });
+					entry.insert(Node { keys: FxSmallSet::<8, K>::from_iter([key]), children: 0 });
 					inserted = true;
 					self.link_to_parent(lod, bin);
 				}
@@ -164,7 +165,7 @@ impl<K: TileIndexKey> TileIndex<K> {
 					return;
 				}
 				Entry::Vacant(entry) => {
-					entry.insert(Node { keys: Vec::new(), children: bit });
+					entry.insert(Node { keys: FxSmallSet::default(), children: bit });
 				}
 			}
 			(lod, bin) = (lod + 1, parent);
