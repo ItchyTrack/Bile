@@ -13,7 +13,6 @@ use super::api::{DynFulfillerParams, DynStorageFulfillerParams, FulfillerAPI, Fu
 // A node produces a part of the data
 #[bevy_trait_query::queryable]
 pub trait ProducingNodeAPI<DT: DataType> {
-	fn cost(&self, request: &Request<DT>) -> Option<f32>; // None if the node has no part of the data
 	fn request(&mut self, stream_id: StreamId, request: Request<DT>);
 	fn cancel(&mut self, params: &DT::Params, latest: DirtyState, oldest: Option<u64>);
 }
@@ -61,11 +60,10 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 	fn cost(
 		&self,
 		fulfiller_params: &mut DynFulfillerParams<DT>,
-		request: &Request<DT>,
+		_request: &Request<DT>,
 	) -> Option<f32> {
 		let _zone = span!("streaming::GatherFulfiller::cost");
-		// The nodes stream at the same time, so it costs as much as the most expensive of them
-		fulfiller_params.get::<GatherSystemParams<DT>>().iter().filter_map(|(_, node)| node.cost(request)).reduce(f32::max)
+		(!fulfiller_params.get::<GatherSystemParams<DT>>().is_empty()).then_some(1.0)
 	}
 	fn request(
 		&mut self,
@@ -77,7 +75,6 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 		let mut nodes = self.free_node_maps.pop().unwrap_or_default();
 		nodes.clear();
 		for (entity, mut node) in &mut fulfiller_params.get::<GatherSystemParams<DT>>() {
-			if node.cost(&request).is_none() { continue; }
 			node.request(stream_id, request.clone());
 			nodes.insert(entity, true);
 		}

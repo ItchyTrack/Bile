@@ -30,7 +30,6 @@ impl FulfillerAPI<Parts> for Producer {
 	fn cancel(&mut self, _fulfiller_params: &mut DynFulfillerParams<Parts>, params: &u32, latest: DirtyState, oldest: Option<u64>) { self.cancels.push((*params, latest, oldest)); }
 }
 impl gather::ProducingNodeAPI<Parts> for Producer {
-	fn cost(&self, _request: &Request<Parts>) -> Option<f32> { self.cost }
 	fn request(&mut self, stream_id: StreamId, request: Request<Parts>) { self.requests.push((stream_id, request.params, request.allowed_tick)); }
 	fn cancel(&mut self, params: &u32, latest: DirtyState, oldest: Option<u64>) { self.cancels.push((*params, latest, oldest)); }
 }
@@ -196,7 +195,7 @@ fn cancel_only_reaches_what_nobody_holds() {
 // ============================ Gather ============================
 
 #[test]
-fn gather_asks_every_node_that_can_and_finishes_when_all_did() {
+fn gather_asks_every_node_and_finishes_when_all_did() {
 	let mut app = gather_app();
 	let x = app.world_mut().spawn(Producer::new(Some(1.0))).id();
 	let y = app.world_mut().spawn(Producer::new(Some(2.0))).id();
@@ -205,18 +204,19 @@ fn gather_asks_every_node_that_can_and_finishes_when_all_did() {
 	let stream = request(&mut app, a, 3, UP_TO_DATE);
 	assert_eq!(producer(&app, x).requests, vec![(stream, 3, UP_TO_DATE)]);
 	assert_eq!(producer(&app, y).requests, vec![(stream, 3, UP_TO_DATE)]);
-	assert!(producer(&app, z).requests.is_empty());
+	assert_eq!(producer(&app, z).requests, vec![(stream, 3, UP_TO_DATE)]);
 	gather_push(&mut app, x, stream, 3, 10);
 	gather_finish(&mut app, x, stream, 3);
-	// a node that finished or was not asked passes nothing
+	// a node that finished passes nothing
 	gather_push(&mut app, x, stream, 3, 90);
-	gather_push(&mut app, z, stream, 3, 99);
 	assert_eq!(events(&app, a), vec!["push 3 UpToDate 10"]);
-	gather_push(&mut app, y, stream, 3, 20);
+	gather_push(&mut app, z, stream, 3, 20);
+	gather_finish(&mut app, z, stream, 3);
+	assert_eq!(events(&app, a), vec!["push 3 UpToDate 10", "push 3 UpToDate 20"]);
 	gather_finish(&mut app, y, stream, 3);
 	assert_eq!(events(&app, a), vec!["push 3 UpToDate 10", "push 3 UpToDate 20", "finish 3"]);
 	cancel(&mut app, a, 3, UP_TO_DATE, None);
 	assert_eq!(producer(&app, x).cancels, vec![(3, UP_TO_DATE, None)]);
 	assert_eq!(producer(&app, y).cancels, vec![(3, UP_TO_DATE, None)]);
-	assert!(producer(&app, z).cancels.is_empty());
+	assert_eq!(producer(&app, z).cancels, vec![(3, UP_TO_DATE, None)]);
 }
