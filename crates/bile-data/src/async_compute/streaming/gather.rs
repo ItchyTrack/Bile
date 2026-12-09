@@ -35,10 +35,6 @@ where
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	fn cost(&self, request: &Request<DT>) -> Option<f32> {
-		self.core.cost.eval(request)
-	}
-
 	fn request(&mut self, stream_id: streaming_api::StreamId, request: Request<DT>) {
 		self.core.events.push(StreamEvent::Request(stream_id, request));
 	}
