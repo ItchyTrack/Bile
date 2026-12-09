@@ -21,7 +21,7 @@ use super::super::{
 };
 use super::api::{
 	DynOwnershipFulfillerParams, DynStorageOwnershipParams, OwnershipFulfillerAPI,
-	OwnershipFulfillerParams, StorageOwnershipAPI, StorageOwnershipParams,
+	StorageOwnershipAPI, StorageOwnershipParams,
 };
 
 // ============================ Storage Requests ============================
@@ -289,7 +289,7 @@ enum Fulfilling<DT: DataType> {
 }
 
 #[derive(SystemParam)]
-struct Fulfillers<'w, 's, DT: DataType> {
+pub struct Fulfillers<'w, 's, DT: DataType> {
 	params: ParamSet<'w, 's, (
 		(Query<'static, 'static, (Entity, One<&'static mut dyn FulfillerAPI<DT>>)>, DynFulfillerParams<'static, 'static, DT>),
 		(Query<'static, 'static, (Entity, One<&'static mut dyn DiffFulfillerAPI<DT>>)>, DynDiffFulfillerParams<'static, 'static, DT>),
@@ -342,7 +342,7 @@ impl<DT: DataType> Fulfillers<'_, '_, DT> {
 }
 
 #[derive(SystemParam)]
-struct Requesters<'w, 's, DT: DataType> {
+pub struct Requesters<'w, 's, DT: DataType> {
 	requesters: Query<'w, 's, One<&'static mut dyn RequesterAPI<DT>>>,
 	requester_params: DynRequesterParams<'w, 's, DT>,
 }
