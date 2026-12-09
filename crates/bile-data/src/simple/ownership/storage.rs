@@ -374,14 +374,7 @@ impl<DT: DataType> DynParam<StorageRequesterParams<DT>> for StorageRequesterSyst
 pub struct StorageFulfillerSystemParams<DT: DataType>(PhantomData<DT>);
 
 impl<DT: DataType> DynParam<StorageFulfillerParams<DT>> for StorageFulfillerSystemParams<DT> {
-	type Param = ParamSet<'static, 'static, (
-		Requesters<'static, 'static, DT>,
-		(
-			Query<'static, 'static, (Entity, One<&'static mut dyn OwnershipFulfillerAPI<DT>>)>,
-			DynFulfillerParams<'static, 'static, DT>,
-			DynOwnershipFulfillerParams<'static, 'static, DT>,
-		),
-	)>;
+	type Param = Requesters<'static, 'static, DT>;
 }
 
 pub struct StorageOwnershipSystemParams<DT: DataType>(PhantomData<DT>);
@@ -400,11 +393,19 @@ struct PendingTransfer<DT: DataType> {
 	waiting: Vec<Request<DT>>,
 }
 
+struct CompletedTransfer<DT: DataType> {
+	to: Entity,
+	dirty_state: DirtyState,
+	data: DT::Data,
+	waiting: Vec<Request<DT>>,
+}
+
 #[derive(Resource)]
 pub struct Storage<DT: DataType> {
 	data: FxHashMap<DT::Params, (DirtyState, Option<DT::Data>)>,
 	requests: StorageRequests<DT>,
 	transfers: FxHashMap<DT::Params, PendingTransfer<DT>>,
+	completed_transfers: FxHashMap<DT::Params, CompletedTransfer<DT>>,
 }
 
 impl<DT: DataType> Default for Storage<DT> {
@@ -413,6 +414,7 @@ impl<DT: DataType> Default for Storage<DT> {
 			data: FxHashMap::default(),
 			requests: StorageRequests::default(),
 			transfers: FxHashMap::default(),
+			completed_transfers: FxHashMap::default(),
 		}
 	}
 }
@@ -459,6 +461,33 @@ fn dispatch_waiting_to_owner<DT: DataType>(
 	still_waiting
 }
 
+fn push_unique_request<DT: DataType>(waiting: &mut Vec<Request<DT>>, request: &Request<DT>) {
+	if !waiting.iter().any(|existing| existing.allowed_tick == request.allowed_tick) {
+		waiting.push(request.clone());
+	}
+}
+
+fn complete_transfer<DT: DataType>(
+	requests: &mut StorageRequests<DT>,
+	params: &DT::Params,
+	completed: CompletedTransfer<DT>,
+	fulfillers: &mut Query<(Entity, One<&'static mut dyn OwnershipFulfillerAPI<DT>>)>,
+	fulfiller_params: &mut DynFulfillerParams<DT>,
+	ownership_params: &mut DynOwnershipFulfillerParams<DT>,
+) {
+	if let Ok((_, mut to_node)) = fulfillers.get_mut(completed.to) {
+		to_node.gain_ownership(ownership_params, params, completed.dirty_state, Some(completed.data));
+	}
+	let still_waiting = dispatch_waiting_to_owner(
+		requests,
+		completed.to,
+		fulfillers,
+		fulfiller_params,
+		completed.waiting,
+	);
+	debug_assert!(still_waiting.is_empty(), "new owner must accept requests after gain_ownership");
+}
+
 impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 	fn request(
 		&mut self,
@@ -469,9 +498,12 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		let _zone = span!("simple::ownership::Storage::request");
 		let mut fulfillers = storage_params.get::<StorageRequesterSystemParams<DT>>();
 		if let Some(transfer) = self.transfers.get_mut(&request.params) && !fulfillers.has_fulfiller(request) {
-			if !transfer.waiting.iter().any(|waiting| waiting.allowed_tick == request.allowed_tick) {
-				transfer.waiting.push(request.clone());
-			}
+			push_unique_request(&mut transfer.waiting, request);
+			self.requests.request(requester, request, None);
+			return None;
+		}
+		if let Some(completed) = self.completed_transfers.get_mut(&request.params) && !fulfillers.has_fulfiller(request) {
+			push_unique_request(&mut completed.waiting, request);
 			self.requests.request(requester, request, None);
 			return None;
 		}
@@ -503,6 +535,9 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		if let Some(transfer) = self.transfers.get_mut(params) {
 			transfer.waiting.retain(|request| self.requests.is_waited(request));
 		}
+		if let Some(completed) = self.completed_transfers.get_mut(params) {
+			completed.waiting.retain(|request| self.requests.is_waited(request));
+		}
 		if cancel.is_empty() { return; }
 		let mut fulfillers = storage_params.get::<StorageRequesterSystemParams<DT>>();
 		for (fulfiller, latest, oldest) in cancel {
@@ -523,25 +558,18 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		let _zone = span!("simple::ownership::Storage::pass_data");
 		if let Some(transfer) = self.transfers.get(params) && transfer.from == fulfiller {
 			let transfer = self.transfers.remove(params).expect("It was just found");
-			let mut system_params = storage_params.get::<StorageFulfillerSystemParams<DT>>();
-			let (mut fulfillers, mut fulfiller_params, mut ownership_params) = system_params.p1();
-			if let Ok((_, mut to_node)) = fulfillers.get_mut(transfer.to) {
-				to_node.gain_ownership(&mut ownership_params, params, dirty_state, Some(data));
-			}
-			let still_waiting = dispatch_waiting_to_owner(
-				&mut self.requests,
-				transfer.to,
-				&mut fulfillers,
-				&mut fulfiller_params,
-				transfer.waiting,
-			);
-			debug_assert!(still_waiting.is_empty(), "new owner must accept requests after gain_ownership");
+			self.completed_transfers.insert(params.clone(), CompletedTransfer {
+				to: transfer.to,
+				dirty_state,
+				data,
+				waiting: transfer.waiting,
+			});
 			return;
 		}
 		let Some(dirty_state) = self.requests.answered(fulfiller, params, dirty_state) else { return; };
-		if self.data.get(params).is_some_and(|(stored, _)| *stored > dirty_state) { return; }
+		if self.data.get(params).is_some_and(|(stored, _)| *stored > dirty_state) { return; };
 		let Some(requesters) = self.requests.pass_data(fulfiller, params, dirty_state) else { return; };
-		storage_params.get::<StorageFulfillerSystemParams<DT>>().p0().pass_data(requesters, params, dirty_state, &data);
+		storage_params.get::<StorageFulfillerSystemParams<DT>>().pass_data(requesters, params, dirty_state, &data);
 		self.data.insert(params.clone(), (dirty_state, Some(data)));
 	}
 
@@ -557,7 +585,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 			*dirty_state = (*dirty_state).min(DirtyState::Dirty { tick: last_clean_tick });
 		}
 		let Some(requesters) = self.requests.dirty_data(params, last_clean_tick, diff) else { return; };
-		storage_params.get::<StorageFulfillerSystemParams<DT>>().p0().dirty_data(requesters, params, last_clean_tick, diff);
+		storage_params.get::<StorageFulfillerSystemParams<DT>>().dirty_data(requesters, params, last_clean_tick, diff);
 	}
 }
 
@@ -571,6 +599,12 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 		let _zone = span!("simple::ownership::Storage::transfer");
 		let (mut fulfillers, mut fulfiller_params, mut ownership_params) = storage_params.get::<StorageOwnershipSystemParams<DT>>();
 
+		if let Some(completed) = self.completed_transfers.remove(&params) {
+			let same_target = completed.to == to;
+			complete_transfer(&mut self.requests, &params, completed, &mut fulfillers, &mut fulfiller_params, &mut ownership_params);
+			if same_target { return; }
+		}
+
 		if let Some(transfer) = self.transfers.get_mut(&params) {
 			if transfer.to == to { return; }
 			let previous_to = transfer.to;
@@ -581,9 +615,7 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 			let (_, _, to_rerequest) = self.requests.retract_fulfiller(previous_to, &params);
 			let mut waiting = std::mem::take(&mut transfer.waiting);
 			for request in to_rerequest {
-				if !waiting.iter().any(|existing| existing.allowed_tick == request.allowed_tick) {
-					waiting.push(request);
-				}
+				push_unique_request(&mut waiting, &request);
 			}
 			transfer.waiting = dispatch_waiting_to_owner(&mut self.requests, to, &mut fulfillers, &mut fulfiller_params, waiting);
 			return;
@@ -644,6 +676,26 @@ fn request_again<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut storage_par
 	}
 }
 
+pub(super) fn finish_transfers<DT: DataType>(
+	mut storage: ResMut<Storage<DT>>,
+	mut fulfillers: Query<(Entity, One<&'static mut dyn OwnershipFulfillerAPI<DT>>)>,
+	mut fulfiller_params: DynFulfillerParams<DT>,
+	mut ownership_params: DynOwnershipFulfillerParams<DT>,
+) {
+	let _zone = span!("simple::ownership::Storage::finish_transfers");
+	let storage = &mut *storage;
+	for (params, completed) in storage.completed_transfers.drain() {
+		complete_transfer(
+			&mut storage.requests,
+			&params,
+			completed,
+			&mut fulfillers,
+			&mut fulfiller_params,
+			&mut ownership_params,
+		);
+	}
+}
+
 pub trait BileAddOwnershipStorage {
 	fn add_ownership_storage<DT: DataType>(&mut self) -> &mut Self;
 }
@@ -657,7 +709,11 @@ impl BileAddOwnershipStorage for App {
 			.register_dyn_param::<StorageRequesterParams<DT>, StorageRequesterSystemParams<DT>>()
 			.register_dyn_param::<StorageFulfillerParams<DT>, StorageFulfillerSystemParams<DT>>()
 			.register_dyn_param::<StorageOwnershipParams<DT>, StorageOwnershipSystemParams<DT>>()
-			.add_systems(BileDataSchedule, (request_again::<DT>.in_set(BileDataSystemSet::Request), pass_applied::<DT>.in_set(BileDataSystemSet::PassData)))
+			.add_systems(BileDataSchedule, (
+				request_again::<DT>.in_set(BileDataSystemSet::Request),
+				pass_applied::<DT>.in_set(BileDataSystemSet::PassData),
+				finish_transfers::<DT>.in_set(BileDataSystemSet::Store),
+			))
 	}
 }
 
