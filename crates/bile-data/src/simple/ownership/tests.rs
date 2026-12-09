@@ -121,7 +121,8 @@ fn cancel(app: &mut App, node: Entity, params: u32, latest: DirtyState, oldest: 
 	app.world_mut().run_system_once(move |mut requester: Requester<Chunk>| requester.cancel(node, &params, latest, oldest)).unwrap()
 }
 fn pass(app: &mut App, source: Entity, params: u32, dirty_state: DirtyState, data: u32) {
-	app.world_mut().run_system_once(move |mut passer: DataPasser<Chunk>| passer.pass_data(source, &params, dirty_state, data)).unwrap()
+	app.world_mut().run_system_once(move |mut passer: DataPasser<Chunk>| passer.pass_data(source, &params, dirty_state, data)).unwrap();
+	app.world_mut().run_system_once(super::storage::finish_transfers::<Chunk>).unwrap();
 }
 fn transfer(app: &mut App, to: Entity, params: u32) {
 	app.world_mut().run_system_once(move |mut transferer: DataTransferer<Chunk>| transferer.transfer(to, params)).unwrap()
