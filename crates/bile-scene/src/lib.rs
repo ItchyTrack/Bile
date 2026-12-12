@@ -1,8 +1,10 @@
-mod node;
 mod bounds;
+mod bvh;
+mod node;
 
-pub use node::SceneNode;
 pub use bounds::NodeBounds;
+pub use bvh::{RootSceneBvh, SceneBvh, update_scene_bvhs};
+pub use node::{SceneNode, SceneNodeData, SceneNodeDataType, SceneNodeId, SceneNodePlugin};
 
 // The idea for bile scenes is simple. Add a bile datastreaming node that impls DataType
 // with the DataType being (data being a scene node bounds and params being the scene node id)

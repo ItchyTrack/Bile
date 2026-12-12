@@ -1,9 +1,13 @@
+mod bvh;
 mod key;
 mod index;
 mod components;
 mod tile_management;
 
-use bevy::{app::MainScheduleOrder, ecs::schedule::ScheduleLabel, prelude::*};
+use bevy::{app::MainScheduleOrder, ecs::{query::QueryFilter, schedule::ScheduleLabel}, prelude::*};
+use bile_data::{BileDataSchedule, BileDataSystemSet};
+use bile_scene::SceneNodePlugin;
+pub use bvh::TileBvh;
 pub use components::{DesireForClass, DesiredComponents, TileClassReady};
 pub use index::{TileIndex, TileIndexKey, TileKeyMap, TileKeySet};
 pub use key::TileKey;
@@ -26,6 +30,9 @@ pub struct TileDataPlugin;
 
 impl Plugin for TileDataPlugin {
 	fn build(&self, app: &mut App) {
+		if !app.is_plugin_added::<SceneNodePlugin>() {
+			app.add_plugins(SceneNodePlugin);
+		}
 		app.init_schedule(BileTilesSchedule);
 		app.world_mut()
 			.resource_mut::<MainScheduleOrder>()
@@ -42,7 +49,8 @@ impl Plugin for TileDataPlugin {
 			).chain(),
 		);
 
-		app.add_message::<TileClassReady>();
+		app.add_message::<TileClassReady>()
+			.add_message::<bile_components::ComponentResolved>();
 
 		app.add_systems(
 			BileTilesSchedule,
@@ -63,6 +71,21 @@ impl RegisterTileClass for App {
 		self.add_systems(
 			BileTilesSchedule,
 			components::remove_desired_components_for_removed_classes::<T>.in_set(BileTilesSystemSet::ComponentRequest),
+		)
+	}
+}
+
+pub trait RegisterTileBvh {
+	fn register_tile_bvh<F: QueryFilter + 'static>(&mut self) -> &mut Self;
+}
+
+impl RegisterTileBvh for App {
+	fn register_tile_bvh<F: QueryFilter + 'static>(&mut self) -> &mut Self {
+		self.add_systems(
+			BileDataSchedule,
+			bvh::update_tile_bvhs::<F>
+				.after(BileDataSystemSet::Store)
+				.before(BileDataSystemSet::UpdateStateTick),
 		)
 	}
 }

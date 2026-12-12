@@ -12,7 +12,7 @@ bevy = { workspace = true }
 bile-data = { workspace = true }
 bile-components = { workspace = true }
 bile-math = { workspace = true }
-bile-tiles = { workspace = true }
+rustc-hash = { workspace = true }
 
 [lints]
 workspace = true

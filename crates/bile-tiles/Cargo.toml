@@ -7,6 +7,8 @@ edition = "2024"
 bevy = { workspace = true }
 small-map = { workspace = true }
 bile-components = { workspace = true }
+bile-data = { workspace = true }
+bile-scene = { workspace = true }
 rustc-hash = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 bile-math = { workspace = true }

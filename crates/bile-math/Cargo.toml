@@ -6,10 +6,13 @@ edition = "2024"
 [features]
 default = []
 gpu_profiling = []
+tracy = ["tracy-client/enable"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 bevy = { workspace = true }
+tracy-client = { workspace = true }
+smallvec = "1.15"
 
 [lints]
 workspace = true
