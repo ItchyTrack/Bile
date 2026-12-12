@@ -93,7 +93,7 @@ where
 			visit(entity, world_tf);
 		}
 		let Some(children) = children else { return };
-		for &child in children.iter() {
+		for child in children.iter() {
 			let Ok((child_tf, _, _, _)) = self.nodes.get(child) else { continue };
 			self.visit_subtree(child, world_tf * *child_tf, visit);
 		}
