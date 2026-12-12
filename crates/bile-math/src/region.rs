@@ -81,6 +81,16 @@ impl Region {
 	pub fn translated(self, offset: IVec3) -> Self {
 		Self { min: self.min + offset, size: self.size }
 	}
+
+	pub fn from_aabb_enclosing(min: Vec3, max: Vec3) -> Self {
+		let lo = min.floor().as_ivec3();
+		let hi = max.ceil().as_ivec3().max(lo + IVec3::ONE);
+		Self::from_min_end(lo, hi).expect("enclosing region has positive size on every axis")
+	}
+
+	pub fn to_aabb(self) -> (Vec3, Vec3) {
+		(self.min.as_vec3(), self.end().as_vec3())
+	}
 }
 
 /// A region whose size is nonzero on every axis.
@@ -146,6 +156,16 @@ impl NonZeroRegion {
 
 	pub fn translated(self, offset: IVec3) -> Self {
 		Self { min: self.min + offset, size: self.size }
+	}
+
+	pub fn from_aabb_enclosing(min: Vec3, max: Vec3) -> Self {
+		let lo = min.floor().as_ivec3();
+		let hi = max.ceil().as_ivec3().max(lo + IVec3::ONE);
+		Self::from_min_end(lo, hi).expect("enclosing region has positive size on every axis")
+	}
+
+	pub fn to_aabb(self) -> (Vec3, Vec3) {
+		(self.min.as_vec3(), self.end().as_vec3())
 	}
 }
 
