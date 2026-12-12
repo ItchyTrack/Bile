@@ -118,7 +118,7 @@ pub fn update_scene_bvhs(
 	mut bvhs: Query<&mut SceneBvh, With<SceneNode>>,
 	mut bounds_set: ParamSet<(
 		Query<(Entity, Option<&ChildOf>), (With<SceneNode>, Or<(Added<SceneNode>, Changed<Transform>, Changed<NodeBounds>, Changed<ChildOf>)>)>,
-		Query<(&Transform, Option<&GlobalTransform>, Option<&ChildOf>, Option<&NodeBounds>), With<SceneNode>>,
+		Query<(&Transform, Option<&NodeBounds>), With<SceneNode>>,
 		Query<(Option<&mut NodeBounds>, Has<DerivedNodeBounds>), With<SceneNode>>,
 	)>,
 ) {
@@ -207,7 +207,7 @@ pub fn update_scene_bvhs(
 			let child_query = bounds_set.p1();
 			for child in children.iter() {
 				if !scene_nodes.contains(child) { continue; }
-				let Ok((child_tf, _, _, existing_bounds)) = child_query.get(child) else { continue };
+				let Ok((child_tf, existing_bounds)) = child_query.get(child) else { continue };
 				let region = computed_bounds
 					.get(&child)
 					.copied()
@@ -266,19 +266,14 @@ pub fn update_scene_bvhs(
 		let root_query = bounds_set.p1();
 		let mut items = Vec::with_capacity(root_bvh.roots.len());
 		for &entity in &root_bvh.roots {
-			let Ok((tf, global_tf, parent, existing_bounds)) = root_query.get(entity) else { continue };
+			let Ok((tf, existing_bounds)) = root_query.get(entity) else { continue };
 			let region = computed_bounds
 				.get(&entity)
 				.copied()
 				.unwrap_or_else(|| existing_bounds.map(NodeBounds::region));
 			let Some(region) = region else { continue };
-			let world_tf = if parent.is_some() {
-				global_tf.map_or(*tf, GlobalTransform::compute_transform)
-			} else {
-				*tf
-			};
 			let (lo, hi) = region.to_aabb();
-			items.push((entity, aabb_of_transformed_aabb(&world_tf, lo, hi)));
+			items.push((entity, aabb_of_transformed_aabb(tf, lo, hi)));
 		}
 		root_bvh.bvh = BVH::new(items);
 	}
