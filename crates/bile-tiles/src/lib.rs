@@ -2,6 +2,7 @@ mod bvh;
 mod key;
 mod index;
 mod components;
+mod query;
 mod tile_management;
 
 use bevy::{app::MainScheduleOrder, ecs::{query::QueryFilter, schedule::ScheduleLabel}, prelude::*};
@@ -11,6 +12,7 @@ pub use bvh::TileBvh;
 pub use components::{DesireForClass, DesiredComponents, TileClassReady};
 pub use index::{TileIndex, TileIndexKey, TileKeyMap, TileKeySet};
 pub use key::TileKey;
+pub use query::{TileRaycastHit, TileSceneQuery};
 pub use tile_management::TileInstances;
 
 #[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
