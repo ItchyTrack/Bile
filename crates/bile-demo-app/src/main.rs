@@ -10,6 +10,7 @@ mod lod_camera;
 mod terraform;
 mod terrain;
 
+#[derive(Component, Default)]
 pub struct MainRendering;
 pub type MainRenderingLoader = RegionLoaderComponent<MainRendering>;
 

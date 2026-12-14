@@ -22,6 +22,8 @@ pub(crate) struct TileLifecycle {
 	desired: FxHashSet<TileClassKey>,
 	desired_index: TileIndex<TileClassKey>,
 	entries: FxHashMap<TileClassKey, TileResolution>,
+	loaded_entity_counts: FxHashMap<Entity, u32>,
+	marker_updates: FxHashMap<Entity, bool>,
 	coverage: Coverage,
 }
 
@@ -30,7 +32,11 @@ impl TileLifecycle {
 	/// finalized only after every added key is registered, so an early addition cannot release a
 	/// key added later in the same batch.
 	pub(crate) fn apply_delta(
-		&mut self, added: &[TileClassKey], removed: &[TileClassKey], acquire: &mut Vec<TileClassKey>, release: &mut Vec<TileClassKey>,
+		&mut self,
+		added: &[TileClassKey],
+		removed: &[TileClassKey],
+		acquire: &mut Vec<TileClassKey>,
+		release: &mut Vec<TileClassKey>,
 	) {
 		acquire.clear();
 		release.clear();
@@ -72,18 +78,31 @@ impl TileLifecycle {
 		self.remove_releasable(release);
 	}
 
-	pub(crate) fn resolve(&mut self, key: TileClassKey, tile_entity: Entity, mut on_release: impl FnMut(TileClassKey)) {
+	pub(crate) fn resolve(
+		&mut self,
+		key: TileClassKey,
+		tile_entity: Entity,
+		mut on_release: impl FnMut(TileClassKey),
+	) {
 		let Some(resolution) = self.entries.get_mut(&key) else { return };
 		if !resolution.is_requested() {
 			return;
 		}
 		*resolution = TileResolution::Loaded(tile_entity);
+		Self::update_loaded_entity(&mut self.loaded_entity_counts, &mut self.marker_updates, tile_entity, true);
 
 		let desired = &self.desired;
 		let entries = &mut self.entries;
+		let loaded_entity_counts = &mut self.loaded_entity_counts;
+		let marker_updates = &mut self.marker_updates;
 		let mut release = |candidate: TileClassKey| {
-			if !desired.contains(&candidate) && entries.remove(&candidate).is_some() {
-				on_release(candidate);
+			if !desired.contains(&candidate) {
+				if let Some(removed) = entries.remove(&candidate) {
+					if let TileResolution::Loaded(entity) = removed {
+						Self::update_loaded_entity(loaded_entity_counts, marker_updates, entity, false);
+					}
+					on_release(candidate);
+				}
 			}
 		};
 		self.coverage.set_resolved(key, &mut release);
@@ -104,6 +123,20 @@ impl TileLifecycle {
 		self.desired_index.for_each_overlapping(region, |key| out.push(key));
 	}
 
+	pub(crate) fn clear(&mut self) {
+		for (entity, _) in self.loaded_entity_counts.drain() {
+			self.marker_updates.insert(entity, false);
+		}
+		self.desired.clear();
+		self.desired_index = default();
+		self.entries.clear();
+		self.coverage = default();
+	}
+
+	pub(crate) fn drain_marker_updates(&mut self) -> impl Iterator<Item = (Entity, bool)> + '_ {
+		self.marker_updates.drain()
+	}
+
 	fn remove_releasable(&mut self, tile_keys: &mut Vec<TileClassKey>) {
 		tile_keys.sort_by_key(|key| {
 			let min = key.tile_key.region.min();
@@ -114,7 +147,36 @@ impl TileLifecycle {
 			if self.desired.contains(key) {
 				return false;
 			}
-			self.entries.remove(key).is_some()
+			let Some(removed) = self.entries.remove(key) else {
+				return false;
+			};
+			if let TileResolution::Loaded(entity) = removed {
+				Self::update_loaded_entity(&mut self.loaded_entity_counts, &mut self.marker_updates, entity, false);
+			}
+			true
 		});
+	}
+
+	fn update_loaded_entity(
+		counts: &mut FxHashMap<Entity, u32>,
+		marker_updates: &mut FxHashMap<Entity, bool>,
+		entity: Entity,
+		loaded: bool,
+	) {
+		if loaded {
+			let count = counts.entry(entity).or_insert(0);
+			*count += 1;
+			if *count == 1 {
+				marker_updates.insert(entity, true);
+			}
+		} else {
+			let Entry::Occupied(mut entry) = counts.entry(entity) else { return };
+			if *entry.get() <= 1 {
+				entry.remove();
+				marker_updates.insert(entity, false);
+			} else {
+				*entry.get_mut() -= 1;
+			}
+		}
 	}
 }
