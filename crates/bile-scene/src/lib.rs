@@ -4,8 +4,10 @@ mod node;
 mod query;
 
 pub use bounds::NodeBounds;
-pub use bvh::{RootSceneBvh, SceneBvh, update_scene_bvhs};
-pub use node::{SceneNode, SceneNodeData, SceneNodeDataType, SceneNodeId, SceneNodePlugin};
+pub use bvh::{DerivedNodeBounds, RootSceneBvh, SceneBvh, update_scene_bvhs};
+pub use node::{
+	NodeBoundsData, NodeBoundsParts, SceneNode, SceneNodeId, SceneNodeIndex, SceneNodePlugin,
+};
 pub use query::{SceneQuery, SceneRaycastHit, effective_max_distance, invert_unit_transform};
 
 // The idea for bile scenes is simple. Add a bile datastreaming node that impls DataType

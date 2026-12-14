@@ -9,10 +9,12 @@ gpu_profiling = []
 
 [dependencies]
 bevy = { workspace = true }
+bevy-trait-query = { workspace = true }
 bile-data = { workspace = true }
 bile-components = { workspace = true }
 bile-math = { workspace = true }
 rustc-hash = { workspace = true }
+serde = { version = "1", features = ["derive"] }
 
 [lints]
 workspace = true
