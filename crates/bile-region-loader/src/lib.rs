@@ -61,7 +61,7 @@ pub enum RegionLoaderSystemSet {
 	Update,
 }
 
-impl<M: 'static> Plugin for RegionLoaderPlugin<M> {
+impl<M: Component + Default> Plugin for RegionLoaderPlugin<M> {
 	fn build(&self, app: &mut App) {
 		app.add_message::<RegionUpdated>()
 			.configure_sets(

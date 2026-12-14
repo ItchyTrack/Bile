@@ -71,9 +71,13 @@ impl RegionLoader {
 		for (key, _) in self.tiles.entries() {
 			tile_instances.remove_class(key.tile_key, key.class);
 		}
-		self.tiles = default();
+		self.tiles.clear();
 		self.bands.clear();
 		self.new_bands = None;
+	}
+
+	pub(crate) fn drain_marker_updates(&mut self) -> impl Iterator<Item = (Entity, bool)> + '_ {
+		self.tiles.drain_marker_updates()
 	}
 
 	pub fn loaded_tiles(&self) -> impl Iterator<Item = (TileClassKey, Entity)> + '_ {
