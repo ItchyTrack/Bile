@@ -27,6 +27,15 @@ pub(crate) fn receive_ready_classes<M: Component + Default>(
 	}
 }
 
+pub(crate) fn publish_bounds_updates(
+	nodes: Query<(Entity, &NodeBounds), Changed<NodeBounds>>,
+	mut updates: MessageWriter<RegionUpdated>,
+) {
+	for (entity, bounds) in &nodes {
+		updates.write(RegionUpdated { entity, region: bounds.region() });
+	}
+}
+
 pub(crate) fn receive_region_updates<M: Component + Default>(
 	mut commands: Commands,
 	mut region_updates: MessageReader<RegionUpdated>,

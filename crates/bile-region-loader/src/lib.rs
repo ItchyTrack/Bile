@@ -61,6 +61,9 @@ pub enum RegionLoaderSystemSet {
 	Update,
 }
 
+#[derive(Resource)]
+struct BoundsUpdatePublisherInitialized;
+
 impl<M: Component + Default> Plugin for RegionLoaderPlugin<M> {
 	fn build(&self, app: &mut App) {
 		app.add_message::<RegionUpdated>()
@@ -78,5 +81,9 @@ impl<M: Component + Default> Plugin for RegionLoaderPlugin<M> {
 				),
 			)
 			.add_observer(systems::release_removed_loader::<M>);
+		if !app.world().contains_resource::<BoundsUpdatePublisherInitialized>() {
+			app.insert_resource(BoundsUpdatePublisherInitialized)
+				.add_systems(BileTilesSchedule, systems::publish_bounds_updates.before(BileTilesSystemSet::UpdateReadyClasses));
+		}
 	}
 }
