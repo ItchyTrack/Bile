@@ -71,8 +71,6 @@ impl RegisterDynParam for App {
 	}
 }
 
-
-
 /// The params of every type registered for `K`, each type gets its own with `get`.
 pub struct DynSystemParams<'w, 's, K: ?Sized + 'static> {
 	states: &'s mut [(TypeId, Box<dyn ErasedParamState>)],
