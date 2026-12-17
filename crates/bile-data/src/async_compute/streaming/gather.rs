@@ -3,8 +3,7 @@ use std::marker::PhantomData;
 use bevy::{ecs::system::SystemParam, prelude::*};
 
 use crate::{
-	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request,
-	dyn_system_params::DynSystemParams,
+	BileDataSchedule, BileDataSystemSet, DataType, dyn_system_params::DynSystemParams,
 	streaming::{api as streaming_api, gather::{self, BileRegisterGather}},
 };
 use super::super::{
