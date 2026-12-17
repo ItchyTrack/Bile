@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 bevy = { workspace = true }
 small-map = { workspace = true }
+smallvec = { workspace = true }
 bile-components = { workspace = true }
 bile-data = { workspace = true }
 bile-scene = { workspace = true }

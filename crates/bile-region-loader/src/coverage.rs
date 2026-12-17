@@ -2,6 +2,7 @@ use std::collections::hash_map::Entry;
 
 use bile_tiles::TileKeySet;
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use crate::TileClassKey;
 
@@ -15,74 +16,101 @@ pub(crate) struct Coverage {
 }
 
 impl Coverage {
-	/// Registers coverage that is now wanted. If the tile was previously being retained, reverse
+	/// Registers coverage that is now wanted. If any tile was previously being retained, reverse
 	/// that handoff so its former replacements can be removed once this tile is available again.
-	pub(crate) fn set_wanted(&mut self, key: TileClassKey) {
-		if self.pending.contains(key) {
+	pub(crate) fn set_wanted(&mut self, keys: &[TileClassKey]) {
+		if keys.is_empty() {
 			return;
 		}
-		self.pending.insert(key);
+		let mut newly_pending = SmallVec::<[TileClassKey; 16]>::new();
+		self.pending.insert_batch_into(keys.iter().copied(), &mut newly_pending);
+		if newly_pending.is_empty() {
+			return;
+		}
 
-		if let Some(replacements) = self.detach_source(key) {
-			for replacement in replacements {
-				add_dependency(&mut self.replacements_by_source, &mut self.sources_by_replacement, replacement, key);
+		for &key in &newly_pending {
+			if let Some(replacements) = self.detach_source(key) {
+				for replacement in replacements {
+					add_dependency(&mut self.replacements_by_source, &mut self.sources_by_replacement, replacement, key);
+				}
 			}
 		}
 		if !self.replacements_by_source.is_empty() {
 			self.satisfied_queue.clear();
-			self.satisfied_queue.extend(
-				self.replacements_by_source
-					.keys()
-					.copied()
-					.filter(|source| source.tile_key.region.intersects(key.tile_key.region)),
-			);
-			while let Some(source) = self.satisfied_queue.pop() {
-				add_dependency(&mut self.replacements_by_source, &mut self.sources_by_replacement, source, key);
+			self.satisfied_queue.extend(self.replacements_by_source.keys().copied());
+			for source in self.satisfied_queue.drain(..) {
+				for &key in &newly_pending {
+					if source.tile_key.region.intersects(key.tile_key.region) {
+						add_dependency(&mut self.replacements_by_source, &mut self.sources_by_replacement, source, key);
+					}
+				}
 			}
 		}
 	}
 
 	/// Marks wanted coverage as resolved (visible or empty) and passes retained tiles that it now safely replaces.
-	pub(crate) fn set_resolved(&mut self, tile_key: TileClassKey, on_removable: impl FnMut(TileClassKey)) {
-		self.pending.remove(tile_key);
-		self.apply_satisfied(tile_key, on_removable);
+	pub(crate) fn set_resolved(&mut self, keys: &[TileClassKey], on_removable: impl FnMut(TileClassKey)) {
+		if keys.is_empty() {
+			return;
+		}
+		self.pending.remove_batch(keys.iter().copied());
+		self.apply_satisfied(keys.iter().copied(), on_removable);
 	}
 
-	/// Removes a tile from the wanted set and passes tiles whose requests or coverage can now be
+	/// Removes tiles from the wanted set and passes tiles whose requests or coverage can now be
 	/// removed without opening a hole.
-	pub(crate) fn set_unwanted(&mut self, tile_key: TileClassKey, mut on_removable: impl FnMut(TileClassKey)) {
-		if self.pending.remove(tile_key) {
-			self.apply_satisfied(tile_key, &mut on_removable);
-			if !self.replacements_by_source.contains_key(&tile_key) {
-				on_removable(tile_key);
-			}
+	pub(crate) fn set_unwanted(&mut self, keys: &[TileClassKey], mut on_removable: impl FnMut(TileClassKey)) {
+		if keys.is_empty() {
 			return;
 		}
-
-		if self.replacements_by_source.contains_key(&tile_key) {
-			return;
+		let mut removed_pending = SmallVec::<[TileClassKey; 16]>::new();
+		let mut non_pending = SmallVec::<[TileClassKey; 16]>::new();
+		for &key in keys {
+			if self.pending.contains(key) {
+				removed_pending.push(key);
+			} else {
+				non_pending.push(key);
+			}
+		}
+		if !removed_pending.is_empty() {
+			self.pending.remove_batch(removed_pending.iter().copied());
+			self.apply_satisfied(removed_pending.iter().copied(), &mut on_removable);
+			for &key in &removed_pending {
+				if !self.replacements_by_source.contains_key(&key) {
+					on_removable(key);
+				}
+			}
 		}
 
-		let mut has_replacement = false;
-		let replacements_by_source = &mut self.replacements_by_source;
-		let sources_by_replacement = &mut self.sources_by_replacement;
-		self.pending.for_each_overlapping(tile_key.tile_key.region, |candidate| {
-			if candidate != tile_key {
-				has_replacement = true;
-				add_dependency(replacements_by_source, sources_by_replacement, tile_key, candidate);
+		for &key in &non_pending {
+			if self.replacements_by_source.contains_key(&key) {
+				continue;
 			}
-		});
-		if !has_replacement {
-			on_removable(tile_key);
+			let mut has_replacement = false;
+			let replacements_by_source = &mut self.replacements_by_source;
+			let sources_by_replacement = &mut self.sources_by_replacement;
+			self.pending.for_each_overlapping(key.tile_key.region, |candidate| {
+				if candidate != key {
+					has_replacement = true;
+					add_dependency(replacements_by_source, sources_by_replacement, key, candidate);
+				}
+			});
+			if !has_replacement {
+				on_removable(key);
+			}
 		}
 	}
 
-	fn apply_satisfied(&mut self, key: TileClassKey, mut on_removable: impl FnMut(TileClassKey)) {
-		if !self.sources_by_replacement.contains_key(&key) {
+	fn apply_satisfied(&mut self, keys: impl IntoIterator<Item = TileClassKey>, mut on_removable: impl FnMut(TileClassKey)) {
+		self.satisfied_queue.clear();
+		for key in keys {
+			if self.sources_by_replacement.contains_key(&key) {
+				self.satisfied_queue.push(key);
+			}
+		}
+		if self.satisfied_queue.is_empty() {
 			return;
 		}
-		self.satisfied_queue.clear();
-		self.satisfied_queue.push(key);
 
 		while let Some(replacement) = self.satisfied_queue.pop() {
 			let Some(sources) = self.sources_by_replacement.remove(&replacement) else { continue };

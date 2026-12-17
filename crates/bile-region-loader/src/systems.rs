@@ -1,6 +1,7 @@
-use bevy::prelude::*;
+use bevy::{ecs::component::ComponentId, prelude::*};
 use bile_scene::NodeBounds;
-use bile_tiles::{TileClassReady, TileInstances};
+use bile_tiles::{TileClassReady, TileInstances, TileKey};
+use smallvec::SmallVec;
 
 use crate::{RegionLoader, RegionLoaderComponent, RegionUpdated};
 
@@ -20,9 +21,20 @@ pub(crate) fn receive_ready_classes<M: Component + Default>(
 	mut ready_classes: MessageReader<TileClassReady>,
 	mut loaders: Query<(&mut RegionLoaderComponent<M>, &mut TileInstances)>,
 ) {
-	for ready in ready_classes.read() {
-		let Ok((mut loader, mut tile_instances)) = loaders.get_mut(ready.entity) else { continue };
-		loader.tile_class_ready(&mut tile_instances, ready.tile_key, ready.class, ready.tile_entity);
+	let mut by_loader: SmallVec<[(Entity, TileKey, ComponentId, Entity); 16]> = ready_classes.read()
+		.map(|ready| (ready.entity, ready.tile_key, ready.class, ready.tile_entity))
+		.collect();
+	if by_loader.is_empty() {
+		return;
+	}
+	by_loader.sort_by_key(|item| item.0);
+	let mut batch = SmallVec::<[(TileKey, ComponentId, Entity); 16]>::new();
+	for group in by_loader.chunk_by(|a, b| a.0 == b.0) {
+		let entity = group[0].0;
+		let Ok((mut loader, mut tile_instances)) = loaders.get_mut(entity) else { continue };
+		batch.clear();
+		batch.extend(group.iter().map(|&(_, tile_key, class, tile_entity)| (tile_key, class, tile_entity)));
+		loader.tile_classes_ready(&mut tile_instances, &batch);
 		apply_marker_updates::<M>(&mut commands, &mut loader);
 	}
 }
