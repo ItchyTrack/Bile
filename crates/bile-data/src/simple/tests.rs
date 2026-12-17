@@ -1,7 +1,8 @@
 use bevy::{ecs::{resource::IsResource, system::RunSystemOnce}, prelude::*};
 use bevy_trait_query::{One, RegisterExt};
+use smallvec::SmallVec;
 
-use super::{diff::{BileRegisterDiff, DiffApplyingNode}, api::{DataDirtier, DataPasser, DynFulfillerParams, DynRequesterParams, DynStorageFulfillerParams, DynStorageRequesterParams, FulfillerAPI, Requester, RequesterAPI, SimpleFulfillerAPI, SimpleRequesterAPI, StorageFulfillerAPI, StorageRequesterAPI}};
+use super::{diff::{BileRegisterDiff, DiffApplyingNode, DiffApplyArgs, DiffCostArgs, DiffPassDataArgs}, api::{CancelArgs, DataDirtier, DataPasser, DirtyDataArgs, DynFulfillerParams, DynRequesterParams, DynStorageFulfillerParams, DynStorageRequesterParams, FulfillerAPI, PassDataArgs, Requester, RequesterAPI, SimpleFulfillerAPI, SimpleRequesterAPI, StorageFulfillerAPI, StoragePassDataArgs, StorageRequesterAPI}};
 use super::storage::BileAddSimpleStorage;
 use crate::{BileDataPlugin, BileDataSchedule, DataType, DirtyState, Request, StateTick, cancel_range::{in_cancel_range, unheld_ranges}};
 
@@ -50,25 +51,47 @@ impl Producer {
 	fn new(cost: f32) -> Self { Self { cost, requests: Vec::new(), cancels: Vec::new() } }
 }
 impl SimpleFulfillerAPI<Sum> for Producer {
-	fn cost(&self, _request: &Request<Sum>) -> Option<f32> { Some(self.cost) }
-	fn request(&mut self, request: Request<Sum>) { self.requests.push((request.params, request.allowed_tick)); }
-	fn cancel(&mut self, params: &u32, latest: DirtyState, oldest: Option<u64>) { self.cancels.push((*params, latest, oldest)); }
+	fn cost(&self, requests: &[Request<Sum>]) -> SmallVec<[Option<f32>; 4]> { smallvec::smallvec![Some(self.cost); requests.len()] }
+	fn request(&mut self, requests: &mut [Option<Request<Sum>>]) {
+		for request in requests {
+			let Some(request) = request.take() else { continue; };
+			self.requests.push((request.params, request.allowed_tick));
+		}
+	}
+	fn cancel(&mut self, cancels: &[CancelArgs<'_, Sum>]) {
+		for cancel in cancels {
+			self.cancels.push((*cancel.params, cancel.latest, cancel.oldest));
+		}
+	}
 }
 
 #[derive(Component, Default)]
 struct Consumer(Vec<String>);
 impl SimpleRequesterAPI<Sum> for Consumer {
-	fn pass_data(&mut self, params: &u32, dirty_state: DirtyState, data: &u32) { self.0.push(format!("pass {params} {dirty_state:?} {data}")); }
-	fn dirty_data(&mut self, params: &u32, last_clean_tick: u64, diff: Option<&u32>) { self.0.push(format!("dirty {params} {last_clean_tick} {diff:?}")); }
+	fn pass_data(&mut self, passed: &[PassDataArgs<'_, Sum>]) {
+		for pass in passed {
+			self.0.push(format!("pass {} {:?} {}", pass.params, pass.dirty_state, pass.data));
+		}
+	}
+	fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<'_, Sum>]) {
+		for dirty in dirtied {
+			self.0.push(format!("dirty {} {} {:?}", dirty.params, dirty.last_clean_tick, dirty.diff));
+		}
+	}
 }
 
 #[derive(Component)]
 struct Adder { cost: f32, applies: bool }
 impl DiffApplyingNode<Sum> for Adder {
-	fn diff_cost(&self, _request: &Request<Sum>, _diffs: &[u32]) -> Option<f32> { Some(self.cost) }
-	fn apply(&mut self, _params: &u32, data: &mut u32, diffs: Vec<u32>) -> bool {
-		if self.applies { *data += diffs.iter().sum::<u32>(); }
-		self.applies
+	fn diff_cost(&self, requests: &[DiffCostArgs<'_, Sum>]) -> SmallVec<[Option<f32>; 4]> { smallvec::smallvec![Some(self.cost); requests.len()] }
+	fn apply(&mut self, requests: &mut [Option<DiffApplyArgs<'_, Sum>>]) -> SmallVec<[bool; 4]> {
+		let mut out = SmallVec::with_capacity(requests.len());
+		for req in requests {
+			let Some(req) = req.take() else { out.push(false); continue; };
+			if self.applies { *req.data += req.diffs.iter().sum::<u32>(); }
+			out.push(self.applies);
+		}
+		out
 	}
 }
 
@@ -82,19 +105,19 @@ fn sum_app() -> App {
 }
 
 fn request(app: &mut App, node: Entity, params: u32, allowed_tick: DirtyState) -> Option<(u32, DirtyState)> {
-	app.world_mut().run_system_once(move |mut requester: Requester<Sum>| requester.request(node, &Request::new(params, allowed_tick))).unwrap()
+	app.world_mut().run_system_once(move |mut requester: Requester<Sum>| requester.request(node, &[Request::new(params, allowed_tick)])[0]).unwrap()
 }
 fn cancel(app: &mut App, node: Entity, params: u32, latest: DirtyState, oldest: Option<u64>) {
-	app.world_mut().run_system_once(move |mut requester: Requester<Sum>| requester.cancel(node, &params, latest, oldest)).unwrap();
+	app.world_mut().run_system_once(move |mut requester: Requester<Sum>| requester.cancel(node, &[CancelArgs { params: &params, latest, oldest }])).unwrap();
 }
 fn pass(app: &mut App, source: Entity, params: u32, dirty_state: DirtyState, data: u32) {
-	app.world_mut().run_system_once(move |mut passer: DataPasser<Sum>| passer.pass_data(source, &params, dirty_state, data)).unwrap();
+	app.world_mut().run_system_once(move |mut passer: DataPasser<Sum>| passer.pass_data(&mut [Some(StoragePassDataArgs { fulfiller: source, params: &params, dirty_state, data })])).unwrap();
 }
 fn pass_diffed(app: &mut App, source: Entity, params: u32, data: u32) {
-	app.world_mut().run_system_once(move |mut passer: super::diff::DataPasser<Sum>| passer.pass_data(source, &params, data)).unwrap();
+	app.world_mut().run_system_once(move |mut passer: super::diff::DataPasser<Sum>| passer.pass_data(&mut [Some(DiffPassDataArgs { source_entity: source, params: &params, data })])).unwrap();
 }
 fn mark_dirty(app: &mut App, params: u32, last_clean_tick: u64, diff: Option<u32>) {
-	app.world_mut().run_system_once(move |mut dirtier: DataDirtier<Sum>| dirtier.mark_dirty(&params, last_clean_tick, diff.as_ref())).unwrap();
+	app.world_mut().run_system_once(move |mut dirtier: DataDirtier<Sum>| dirtier.mark_dirty(&[DirtyDataArgs { params: &params, last_clean_tick, diff: diff.as_ref() }])).unwrap();
 }
 fn events(app: &App, node: Entity) -> Vec<&str> {
 	app.world().get::<Consumer>(node).unwrap().0.iter().map(String::as_str).collect()
@@ -323,8 +346,10 @@ fn a_cancel_keeps_the_node_whose_data_is_used() {
 #[derive(Resource)]
 struct OtherRequester { entity: Entity, passes: Vec<u32> }
 impl RequesterAPI<Sum> for OtherRequester {
-	fn pass_data(&mut self, _requester_params: &mut DynRequesterParams<Sum>, _params: &u32, _dirty_state: DirtyState, data: &u32) { self.passes.push(*data); }
-	fn dirty_data(&mut self, _requester_params: &mut DynRequesterParams<Sum>, _params: &u32, _last_clean_tick: u64, _diff: Option<&u32>) {}
+	fn pass_data(&mut self, _requester_params: &mut DynRequesterParams<Sum>, passed: &[PassDataArgs<'_, Sum>]) {
+		for pass in passed { self.passes.push(*pass.data); }
+	}
+	fn dirty_data(&mut self, _requester_params: &mut DynRequesterParams<Sum>, _dirtied: &[DirtyDataArgs<'_, Sum>]) {}
 }
 
 fn other_request(app: &mut App, cancel: bool, dirty_state: DirtyState) -> Option<(u32, DirtyState)> {
@@ -336,10 +361,10 @@ fn other_request(app: &mut App, cancel: bool, dirty_state: DirtyState) -> Option
 		| {
 			let entity = requester.single_mut().unwrap().entity;
 			if cancel {
-				storage.cancel(&mut storage_params, entity, &3, dirty_state, None);
+				storage.cancel(&mut storage_params, entity, &[CancelArgs { params: &3, latest: dirty_state, oldest: None }]);
 				return None;
 			}
-			storage.request(&mut storage_params, entity, &Request::new(3, dirty_state))
+			storage.request(&mut storage_params, entity, &[Request::new(3, dirty_state)])[0]
 		})
 		.unwrap()
 }
@@ -393,15 +418,17 @@ fn a_pass_reaches_only_the_requesters_that_wait() {
 #[derive(Resource)]
 struct OtherFulfiller { cost: f32, cancels: Vec<(DirtyState, Option<u64>)> }
 impl FulfillerAPI<Sum> for OtherFulfiller {
-	fn cost(&self, _fulfiller_params: &mut DynFulfillerParams<Sum>, _request: &Request<Sum>) -> Option<f32> { Some(self.cost) }
-	fn request(&mut self, _fulfiller_params: &mut DynFulfillerParams<Sum>, _request: Request<Sum>) {}
-	fn cancel(&mut self, _fulfiller_params: &mut DynFulfillerParams<Sum>, _params: &u32, latest: DirtyState, oldest: Option<u64>) { self.cancels.push((latest, oldest)); }
+	fn cost(&self, _fulfiller_params: &mut DynFulfillerParams<Sum>, requests: &[Request<Sum>]) -> SmallVec<[Option<f32>; 4]> { smallvec::smallvec![Some(self.cost); requests.len()] }
+	fn request(&mut self, _fulfiller_params: &mut DynFulfillerParams<Sum>, _requests: &mut [Option<Request<Sum>>]) {}
+	fn cancel(&mut self, _fulfiller_params: &mut DynFulfillerParams<Sum>, cancels: &[CancelArgs<'_, Sum>]) {
+		for cancel in cancels { self.cancels.push((cancel.latest, cancel.oldest)); }
+	}
 }
 
 fn other_pass(app: &mut App, fulfiller: Entity, dirty_state: DirtyState, data: u32) {
 	app.world_mut()
 		.run_system_once(move |mut storage: Single<One<&mut dyn StorageFulfillerAPI<Sum>>, With<IsResource>>, mut storage_params: DynStorageFulfillerParams<Sum>| {
-			storage.pass_data(&mut storage_params, fulfiller, &3, dirty_state, data);
+			storage.pass_data(&mut storage_params, &mut [Some(StoragePassDataArgs { fulfiller, params: &3, dirty_state, data })]);
 		})
 		.unwrap();
 }
@@ -686,13 +713,13 @@ fn a_dirty_after_applied_diffs_keeps_its_diff() {
 #[derive(Component)]
 struct Both(Producer, Adder);
 impl SimpleFulfillerAPI<Sum> for Both {
-	fn cost(&self, request: &Request<Sum>) -> Option<f32> { SimpleFulfillerAPI::cost(&self.0, request) }
-	fn request(&mut self, request: Request<Sum>) { SimpleFulfillerAPI::request(&mut self.0, request); }
-	fn cancel(&mut self, params: &u32, latest: DirtyState, oldest: Option<u64>) { SimpleFulfillerAPI::cancel(&mut self.0, params, latest, oldest); }
+	fn cost(&self, requests: &[Request<Sum>]) -> SmallVec<[Option<f32>; 4]> { SimpleFulfillerAPI::cost(&self.0, requests) }
+	fn request(&mut self, requests: &mut [Option<Request<Sum>>]) { SimpleFulfillerAPI::request(&mut self.0, requests); }
+	fn cancel(&mut self, cancels: &[CancelArgs<'_, Sum>]) { SimpleFulfillerAPI::cancel(&mut self.0, cancels); }
 }
 impl DiffApplyingNode<Sum> for Both {
-	fn diff_cost(&self, request: &Request<Sum>, diffs: &[u32]) -> Option<f32> { self.1.diff_cost(request, diffs) }
-	fn apply(&mut self, params: &u32, data: &mut u32, diffs: Vec<u32>) -> bool { self.1.apply(params, data, diffs) }
+	fn diff_cost(&self, requests: &[DiffCostArgs<'_, Sum>]) -> SmallVec<[Option<f32>; 4]> { self.1.diff_cost(requests) }
+	fn apply(&mut self, requests: &mut [Option<DiffApplyArgs<'_, Sum>>]) -> SmallVec<[bool; 4]> { self.1.apply(requests) }
 }
 
 #[test]

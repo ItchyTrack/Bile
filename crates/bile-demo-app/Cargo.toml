@@ -11,6 +11,7 @@ gpu_profiling = []
 bevy = { workspace = true, features = ["free_camera"] }
 bevy-trait-query = { workspace = true }
 fastnoise-lite = "1.1.1"
+smallvec = { workspace = true }
 bile = { workspace = true }
 bile-data = { workspace = true }
 bile-components = { workspace = true }

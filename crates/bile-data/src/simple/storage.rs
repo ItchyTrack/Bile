@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::marker::PhantomData;
 
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use tracy_client::span;
 
 use bevy::{ecs::system::SystemParam, prelude::*};
@@ -9,8 +10,8 @@ use bevy_trait_query::{One, RegisterExt};
 
 use crate::dyn_system_params::{DynParam, RegisterDynParam};
 use crate::{cancel_range::{for_each_unheld_range, in_cancel_range}, BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request};
-use super::api::{DynFulfillerParams, DynRequesterParams, DynStorageFulfillerParams, DynStorageRequesterParams, FulfillerAPI, RequesterAPI, StorageFulfillerAPI, StorageFulfillerParams, StorageRequesterAPI, StorageRequesterParams};
-use super::diff::{DiffFulfillerAPI, DynDiffFulfillerParams};
+use super::api::{CancelArgs, DirtyDataArgs, DynFulfillerParams, DynRequesterParams, DynStorageFulfillerParams, DynStorageRequesterParams, FulfillerAPI, PassDataArgs, RequesterAPI, StorageFulfillerAPI, StorageFulfillerParams, StoragePassDataArgs, StorageRequesterAPI, StorageRequesterParams};
+use super::diff::{DiffCostArgs, DiffFulfillerAPI, DiffRequestArgs, DynDiffFulfillerParams};
 
 // ============================ Storage Requests ============================
 
@@ -81,7 +82,7 @@ impl<DT: DataType> StorageRequests<DT> {
 	}
 	// The diffs that bring the stored data to a state the request allows. These are the first dirties, whole ticks up to
 	// the first dirty without a diff. None while a diff applier works on the data, one is enough.
-	pub fn diffs(&self, request: &Request<DT>) -> Option<Vec<DT::Diff>> {
+	pub fn diffs(&self, request: &Request<DT>) -> Option<SmallVec<[DT::Diff; 1]>> {
 		let dirties = self.requests.get(&request.params).filter(|requests| requests.diffing.is_none())?.dirties.as_ref()?;
 		let blocked = dirties.iter().find(|(_, diff)| diff.is_none()).map(|&(tick, _)| tick);
 		let (applicable, rest) = dirties.split_at(dirties.partition_point(|&(tick, _)| blocked.is_none_or(|blocked| tick < blocked)));
@@ -264,41 +265,44 @@ pub struct Fulfillers<'w, 's, DT: DataType> {
 impl<DT: DataType> Fulfillers<'_, '_, DT> {
 	// Hands the request to the cheapest fulfiller. That may be a diff fulfiller if there is stale data and diffs that
 	// bring it to a state the request allows. It returns the data with them applied right away, or passes it later.
-	pub fn request(&mut self, request: Request<DT>, stale: Option<(DT::Data, Vec<DT::Diff>)>) -> Fulfilling<DT> {
+	pub fn request(&mut self, request: Request<DT>, stale: Option<(DT::Data, SmallVec<[DT::Diff; 1]>)>) -> Fulfilling<DT> {
 		let fulfiller = {
 			let (fulfillers, mut fulfiller_params) = self.params.p0();
 			fulfillers.iter()
-				.filter_map(|(entity, fulfiller)| Some((fulfiller.cost(&mut fulfiller_params, &request)?, entity)))
+				.filter_map(|(entity, fulfiller)| Some((fulfiller.cost(&mut fulfiller_params, std::slice::from_ref(&request))[0]?, entity)))
 				.min_by(|a, b| a.0.total_cmp(&b.0))
 		};
 		let diff_fulfiller = stale.as_ref().and_then(|(_, diffs)| {
 			let (diff_fulfillers, mut diff_fulfiller_params) = self.params.p1();
 			diff_fulfillers.iter()
-				.filter_map(|(entity, diff_fulfiller)| Some((diff_fulfiller.cost(&mut diff_fulfiller_params, &request, diffs)?, entity)))
+				.filter_map(|(entity, diff_fulfiller)| {
+					Some((diff_fulfiller.cost(&mut diff_fulfiller_params, &[DiffCostArgs { request: &request, diffs }])[0]?, entity))
+				})
 				.min_by(|a, b| a.0.total_cmp(&b.0))
 		});
 		if let (Some((cost, entity)), Some((data, diffs))) = (diff_fulfiller, stale) && fulfiller.is_none_or(|(fulfiller_cost, _)| cost < fulfiller_cost) {
 			let (mut diff_fulfillers, mut diff_fulfiller_params) = self.params.p1();
-			let applied = diff_fulfillers.get_mut(entity).expect("It was just found").1.request(&mut diff_fulfiller_params, request, data, diffs);
+			let applied = diff_fulfillers.get_mut(entity).expect("It was just found").1
+				.request(&mut diff_fulfiller_params, &mut [Some(DiffRequestArgs { request, data, diffs })])[0].take();
 			return applied.map_or(Fulfilling::Applying(entity), Fulfilling::Applied);
 		}
 		// TODO: a failure path, for now a request nothing can fulfill is a bug
 		let Some((_, entity)) = fulfiller else { panic!("No fulfiller of {} can fulfill the request", std::any::type_name::<DT>()); };
 		let (mut fulfillers, mut fulfiller_params) = self.params.p0();
-		fulfillers.get_mut(entity).expect("It was just found").1.request(&mut fulfiller_params, request);
+		fulfillers.get_mut(entity).expect("It was just found").1.request(&mut fulfiller_params, &mut [Some(request)]);
 		Fulfilling::Requested(entity)
 	}
 	pub fn cancel(&mut self, fulfiller: Entity, params: &DT::Params, latest: DirtyState, oldest: Option<u64>) {
 		{
 			let (mut fulfillers, mut fulfiller_params) = self.params.p0();
 			if let Ok((_, mut found)) = fulfillers.get_mut(fulfiller) {
-				found.cancel(&mut fulfiller_params, params, latest, oldest);
+				found.cancel(&mut fulfiller_params, &[CancelArgs { params, latest, oldest }]);
 				return;
 			}
 		}
 		let (mut diff_fulfillers, mut diff_fulfiller_params) = self.params.p1();
 		if let Ok((_, mut found)) = diff_fulfillers.get_mut(fulfiller) {
-			found.cancel(&mut diff_fulfiller_params, params, latest, oldest);
+			found.cancel(&mut diff_fulfiller_params, &[CancelArgs { params, latest, oldest }]);
 		}
 	}
 }
@@ -316,13 +320,13 @@ impl<DT: DataType> Requesters<'_, '_, DT> {
 	pub fn pass_data(&mut self, requesters: impl IntoIterator<Item = Entity>, params: &DT::Params, dirty_state: DirtyState, data: &DT::Data) {
 		for requester in requesters {
 			let Ok(mut requester) = self.requesters.get_mut(requester) else { continue; };
-			requester.pass_data(&mut self.requester_params, params, dirty_state, data);
+			requester.pass_data(&mut self.requester_params, &[PassDataArgs { params, dirty_state, data }]);
 		}
 	}
 	pub fn dirty_data(&mut self, requesters: impl IntoIterator<Item = Entity>, params: &DT::Params, last_clean_tick: u64, diff: Option<&DT::Diff>) {
 		for requester in requesters {
 			let Ok(mut requester) = self.requesters.get_mut(requester) else { continue; };
-			requester.dirty_data(&mut self.requester_params, params, last_clean_tick, diff);
+			requester.dirty_data(&mut self.requester_params, &[DirtyDataArgs { params, last_clean_tick, diff }]);
 		}
 	}
 }
@@ -377,38 +381,44 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		&mut self,
 		storage_params: &mut DynStorageRequesterParams<DT>,
 		requester: Entity,
-		request: &Request<DT>,
-	) -> Option<(DT::Data, DirtyState)>  {
+		requests: &[Request<DT>],
+	) -> SmallVec<[Option<(DT::Data, DirtyState)>; 1]> {
 		let _zone = span!("simple::StorageFulfillerAPI::request");
-		let stored = self.data.get(&request.params).and_then(|(dirty_state, data)| Some((*dirty_state, data.as_ref()?)));
-		if let Some((dirty_state, data)) = stored && dirty_state >= request.allowed_tick {
-			self.requests.request(requester, request, Some(dirty_state));
-			return Some((data.clone(), dirty_state));
+		let mut out = SmallVec::with_capacity(requests.len());
+		for request in requests {
+			let stored = self.data.get(&request.params).and_then(|(dirty_state, data)| Some((*dirty_state, data.as_ref()?)));
+			if let Some((dirty_state, data)) = stored && dirty_state >= request.allowed_tick {
+				self.requests.request(requester, request, Some(dirty_state));
+				out.push(Some((data.clone(), dirty_state)));
+				continue;
+			}
+			if self.requests.is_in_flight(request) {
+				self.requests.request(requester, request, None);
+				out.push(None);
+				continue;
+			}
+			let served = self.fulfill(storage_params, request);
+			self.requests.request(requester, request, served.as_ref().map(|(_, dirty_state)| *dirty_state));
+			out.push(served);
 		}
-		if self.requests.is_in_flight(request) {
-			self.requests.request(requester, request, None);
-			return None;
-		}
-		let served = self.fulfill(storage_params, request);
-		self.requests.request(requester, request, served.as_ref().map(|(_, dirty_state)| *dirty_state));
-		served
+		out
 	}
 
 	fn cancel(
 		&mut self,
 		storage_params: &mut DynStorageRequesterParams<DT>,
 		requester: Entity,
-		params: &DT::Params,
-		latest: DirtyState,
-		oldest: Option<u64>, // None if everything before latest
+		cancels: &[CancelArgs<'_, DT>],
 	) {
 		let _zone = span!("simple::StorageFulfillerAPI::cancel");
-		let cancel = self.requests.cancel(requester, params, latest, oldest);
-		if !self.requests.is_requested(params) { self.data.remove(params); }
-		if cancel.is_empty() { return; }
-		let mut fulfillers = storage_params.get::<StorageRequesterSystemParams<DT>>();
-		for (fulfiller, latest, oldest) in cancel {
-			fulfillers.cancel(fulfiller, params, latest, oldest);
+		for &CancelArgs { params, latest, oldest } in cancels {
+			let cancel = self.requests.cancel(requester, params, latest, oldest);
+			if !self.requests.is_requested(params) { self.data.remove(params); }
+			if cancel.is_empty() { continue; }
+			let mut fulfillers = storage_params.get::<StorageRequesterSystemParams<DT>>();
+			for (fulfiller, latest, oldest) in cancel {
+				fulfillers.cancel(fulfiller, params, latest, oldest);
+			}
 		}
 	}
 }
@@ -417,32 +427,32 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 	fn pass_data(
 		&mut self,
 		storage_params: &mut DynStorageFulfillerParams<DT>,
-		fulfiller: Entity,
-		params: &DT::Params,
-		dirty_state: DirtyState,
-		data: DT::Data,
+		passes: &mut [Option<StoragePassDataArgs<'_, DT>>],
 	) {
 		let _zone = span!("simple::Storage::pass_data");
-		let Some(dirty_state) = self.requests.answered(fulfiller, params, dirty_state) else { return; };
-		if self.data.get(params).is_some_and(|(stored, _)| *stored > dirty_state) { return; }
-		let Some(requesters) = self.requests.pass_data(fulfiller, params, dirty_state) else { return; };
-		storage_params.get::<StorageFulfillerSystemParams<DT>>().pass_data(requesters, params, dirty_state, &data);
-		self.data.insert(params.clone(), (dirty_state, Some(data)));
+		for pass in passes {
+			let Some(StoragePassDataArgs { fulfiller, params, dirty_state, data }) = pass.take() else { continue; };
+			let Some(dirty_state) = self.requests.answered(fulfiller, params, dirty_state) else { continue; };
+			if self.data.get(params).is_some_and(|(stored, _)| *stored > dirty_state) { continue; }
+			let Some(requesters) = self.requests.pass_data(fulfiller, params, dirty_state) else { continue; };
+			storage_params.get::<StorageFulfillerSystemParams<DT>>().pass_data(requesters, params, dirty_state, &data);
+			self.data.insert(params.clone(), (dirty_state, Some(data)));
+		}
 	}
 
 	fn dirty_data(
 		&mut self,
 		storage_params: &mut DynStorageFulfillerParams<DT>,
-		params: &DT::Params,
-		last_clean_tick: u64,
-		diff: Option<&DT::Diff>,
+		dirtied: &[DirtyDataArgs<'_, DT>],
 	) {
 		let _zone = span!("simple::Storage::dirty_data");
-		if !self.requests.has_dirty(params, last_clean_tick) && let Some((dirty_state, _)) = self.data.get_mut(params) {
-			*dirty_state = (*dirty_state).min(DirtyState::Dirty { tick: last_clean_tick });
+		for &DirtyDataArgs { params, last_clean_tick, diff } in dirtied {
+			if !self.requests.has_dirty(params, last_clean_tick) && let Some((dirty_state, _)) = self.data.get_mut(params) {
+				*dirty_state = (*dirty_state).min(DirtyState::Dirty { tick: last_clean_tick });
+			}
+			let Some(requesters) = self.requests.dirty_data(params, last_clean_tick, diff) else { continue; };
+			storage_params.get::<StorageFulfillerSystemParams<DT>>().dirty_data(requesters, params, last_clean_tick, diff);
 		}
-		let Some(requesters) = self.requests.dirty_data(params, last_clean_tick, diff) else { return; };
-		storage_params.get::<StorageFulfillerSystemParams<DT>>().dirty_data(requesters, params, last_clean_tick, diff);
 	}
 }
 

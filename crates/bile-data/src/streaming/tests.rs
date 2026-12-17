@@ -1,10 +1,11 @@
 use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
 use bevy_trait_query::RegisterExt;
+use smallvec::SmallVec;
 
 use crate::{BileDataPlugin, DataType, DirtyState, Request};
 
-use super::{gather::{self, BileRegisterGather}, api::{DataDirtier, DataPasser, DynFulfillerParams, FulfillerAPI, Requester, RequesterAPI, SimpleRequesterAPI, StreamId}};
+use super::{gather::{self, BileRegisterGather, GatherFinishArgs, GatherPushArgs}, api::{CancelArgs, DataDirtier, DataPasser, DirtyDataArgs, DynFulfillerParams, FinishArgs, FulfillerAPI, PushArgs, Requester, RequesterAPI, SimpleRequesterAPI, StoragePushArgs, StreamId, StreamRequestArgs}};
 use super::storage::BileAddStreamingStorage;
 
 const UP_TO_DATE: DirtyState = DirtyState::UpToDate;
@@ -25,21 +26,51 @@ impl Producer {
 	fn new(cost: Option<f32>) -> Self { Self { cost, requests: Vec::new(), cancels: Vec::new() } }
 }
 impl FulfillerAPI<Parts> for Producer {
-	fn cost(&self, _fulfiller_params: &mut DynFulfillerParams<Parts>, _request: &Request<Parts>) -> Option<f32> { self.cost }
-	fn request(&mut self, _fulfiller_params: &mut DynFulfillerParams<Parts>, stream_id: StreamId, request: Request<Parts>) { self.requests.push((stream_id, request.params, request.allowed_tick)); }
-	fn cancel(&mut self, _fulfiller_params: &mut DynFulfillerParams<Parts>, params: &u32, latest: DirtyState, oldest: Option<u64>) { self.cancels.push((*params, latest, oldest)); }
+	fn cost(&self, _fulfiller_params: &mut DynFulfillerParams<Parts>, requests: &[Request<Parts>]) -> SmallVec<[Option<f32>; 4]> { smallvec::smallvec![self.cost; requests.len()] }
+	fn request(&mut self, _fulfiller_params: &mut DynFulfillerParams<Parts>, requests: &mut [Option<StreamRequestArgs<Parts>>]) {
+		for req in requests {
+			let Some(StreamRequestArgs { stream_id, request }) = req.take() else { continue; };
+			self.requests.push((stream_id, request.params, request.allowed_tick));
+		}
+	}
+	fn cancel(&mut self, _fulfiller_params: &mut DynFulfillerParams<Parts>, cancels: &[CancelArgs<'_, Parts>]) {
+		for cancel in cancels {
+			self.cancels.push((*cancel.params, cancel.latest, cancel.oldest));
+		}
+	}
 }
 impl gather::ProducingNodeAPI<Parts> for Producer {
-	fn request(&mut self, stream_id: StreamId, request: Request<Parts>) { self.requests.push((stream_id, request.params, request.allowed_tick)); }
-	fn cancel(&mut self, params: &u32, latest: DirtyState, oldest: Option<u64>) { self.cancels.push((*params, latest, oldest)); }
+	fn request(&mut self, requests: &[StreamRequestArgs<Parts>]) {
+		for req in requests {
+			self.requests.push((req.stream_id, req.request.params, req.request.allowed_tick));
+		}
+	}
+	fn cancel(&mut self, cancels: &[CancelArgs<'_, Parts>]) {
+		for cancel in cancels {
+			self.cancels.push((*cancel.params, cancel.latest, cancel.oldest));
+		}
+	}
 }
 
 #[derive(Component, Default)]
 struct Consumer(Vec<String>);
 impl SimpleRequesterAPI<Parts> for Consumer {
-	fn push(&mut self, _stream_id: StreamId, params: &u32, dirty_state: DirtyState, data: u32) { self.0.push(format!("push {params} {dirty_state:?} {data}")); }
-	fn finish(&mut self, _stream_id: StreamId, params: &u32) { self.0.push(format!("finish {params}")); }
-	fn dirty_data(&mut self, params: &u32, last_clean_tick: u64, diff: Option<&u32>) { self.0.push(format!("dirty {params} {last_clean_tick} {diff:?}")); }
+	fn push(&mut self, pushes: &mut [Option<PushArgs<'_, Parts>>]) {
+		for push in pushes {
+			let Some(push) = push.take() else { continue; };
+			self.0.push(format!("push {} {:?} {}", push.params, push.dirty_state, push.data));
+		}
+	}
+	fn finish(&mut self, finishes: &[FinishArgs<'_, Parts>]) {
+		for finish in finishes {
+			self.0.push(format!("finish {}", finish.params));
+		}
+	}
+	fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<'_, Parts>]) {
+		for dirty in dirtied {
+			self.0.push(format!("dirty {} {} {:?}", dirty.params, dirty.last_clean_tick, dirty.diff));
+		}
+	}
 }
 
 fn streaming_app() -> App {
@@ -60,25 +91,25 @@ fn gather_app() -> App {
 }
 
 fn request(app: &mut App, node: Entity, params: u32, allowed_tick: DirtyState) -> StreamId {
-	app.world_mut().run_system_once(move |mut requester: Requester<Parts>| requester.request(Request::new(params, allowed_tick), node)).unwrap()
+	app.world_mut().run_system_once(move |mut requester: Requester<Parts>| requester.request(node, &[Request::new(params, allowed_tick)])[0]).unwrap()
 }
 fn cancel(app: &mut App, node: Entity, params: u32, latest: DirtyState, oldest: Option<u64>) {
-	app.world_mut().run_system_once(move |mut requester: Requester<Parts>| requester.cancel(&params, latest, oldest, node)).unwrap();
+	app.world_mut().run_system_once(move |mut requester: Requester<Parts>| requester.cancel(node, &[CancelArgs { params: &params, latest, oldest }])).unwrap();
 }
 fn push(app: &mut App, stream_id: StreamId, data: u32) {
-	app.world_mut().run_system_once(move |mut passer: DataPasser<Parts>| passer.push(stream_id, UP_TO_DATE, data)).unwrap();
+	app.world_mut().run_system_once(move |mut passer: DataPasser<Parts>| passer.push(&mut [Some(StoragePushArgs { stream_id, dirty_state: UP_TO_DATE, data })])).unwrap();
 }
 fn finish(app: &mut App, stream_id: StreamId) {
-	app.world_mut().run_system_once(move |mut passer: DataPasser<Parts>| passer.finish(stream_id)).unwrap();
+	app.world_mut().run_system_once(move |mut passer: DataPasser<Parts>| passer.finish(&[stream_id])).unwrap();
 }
 fn gather_push(app: &mut App, source: Entity, stream_id: StreamId, params: u32, data: u32) {
-	app.world_mut().run_system_once(move |mut passer: gather::DataPasser<Parts>| passer.push(source, stream_id, &params, UP_TO_DATE, data)).unwrap();
+	app.world_mut().run_system_once(move |mut passer: gather::DataPasser<Parts>| passer.push(&mut [Some(GatherPushArgs { source_entity: source, stream_id, params: &params, dirty_state: UP_TO_DATE, data })])).unwrap();
 }
 fn gather_finish(app: &mut App, source: Entity, stream_id: StreamId, params: u32) {
-	app.world_mut().run_system_once(move |mut passer: gather::DataPasser<Parts>| passer.finish(source, stream_id, &params)).unwrap();
+	app.world_mut().run_system_once(move |mut passer: gather::DataPasser<Parts>| passer.finish(&[GatherFinishArgs { source_entity: source, stream_id, params: &params }])).unwrap();
 }
 fn mark_dirty(app: &mut App, params: u32, last_clean_tick: u64, diff: Option<u32>) {
-	app.world_mut().run_system_once(move |mut dirtier: DataDirtier<Parts>| dirtier.mark_dirty(&params, last_clean_tick, diff.as_ref())).unwrap();
+	app.world_mut().run_system_once(move |mut dirtier: DataDirtier<Parts>| dirtier.mark_dirty(&[DirtyDataArgs { params: &params, last_clean_tick, diff: diff.as_ref() }])).unwrap();
 }
 fn events(app: &App, node: Entity) -> Vec<&str> {
 	app.world().get::<Consumer>(node).unwrap().0.iter().map(String::as_str).collect()

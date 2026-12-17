@@ -35,12 +35,16 @@ where
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	fn request(&mut self, stream_id: streaming_api::StreamId, request: Request<DT>) {
-		self.core.events.push(StreamEvent::Request(stream_id, request));
+	fn request(&mut self, requests: &[streaming_api::StreamRequestArgs<DT>]) {
+		for req in requests {
+			self.core.events.push(StreamEvent::Request(req.stream_id, req.request.clone()));
+		}
 	}
 
-	fn cancel(&mut self, params: &DT::Params, latest: DirtyState, oldest: Option<u64>) {
-		self.core.events.push(StreamEvent::Cancel(params.clone(), latest, oldest));
+	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs<'_, DT>]) {
+		for cancel in cancels {
+			self.core.events.push(StreamEvent::Cancel(cancel.params.clone(), cancel.latest, cancel.oldest));
+		}
 	}
 }
 
@@ -63,7 +67,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 		&mut scratch,
 		|node| &node.core,
 		|node| &mut node.core,
-		|dirtier, p, tick| dirtier.mark_dirty(p, tick, None),
+		|dirtier, p, tick| dirtier.mark_dirty(&[streaming_api::DirtyDataArgs { params: p, last_clean_tick: tick, diff: None }]),
 	);
 }
 
@@ -139,8 +143,18 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 	let mut passer = params.p1();
 	for (node_entity, out_params, op) in ops.drain(..) {
 		match op {
-			StreamPassOp::Push(stream_id, dirty, data) => passer.push(node_entity, stream_id, &out_params, dirty, data),
-			StreamPassOp::Finish(stream_id) => passer.finish(node_entity, stream_id, &out_params),
+			StreamPassOp::Push(stream_id, dirty_state, data) => passer.push(&mut [Some(gather::GatherPushArgs {
+				source_entity: node_entity,
+				stream_id,
+				params: &out_params,
+				dirty_state,
+				data,
+			})]),
+			StreamPassOp::Finish(stream_id) => passer.finish(&[gather::GatherFinishArgs {
+				source_entity: node_entity,
+				stream_id,
+				params: &out_params,
+			}]),
 		}
 	}
 }

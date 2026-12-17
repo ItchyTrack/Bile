@@ -2,9 +2,10 @@ use std::{collections::{BTreeSet, HashMap}, sync::Arc};
 
 use bevy::{prelude::*, tasks::{block_on, AsyncComputeTaskPool, Task}};
 use bevy_trait_query::RegisterExt;
-use bile_data::{DataType, DirtyState, Request, btree_drain, cancel_range::in_cancel_range, simple::{self, api::{DataDirtier, DataPasser, FulfillerAPI, SimpleFulfillerAPI}, diff::BileRegisterDiff, storage::BileAddSimpleStorage}};
+use bile_data::{DataType, DirtyState, Request, btree_drain, cancel_range::in_cancel_range, simple::{self, api::{CancelArgs, DataDirtier, DataPasser, DirtyDataArgs, FulfillerAPI, SimpleFulfillerAPI, StoragePassDataArgs}, diff::{BileRegisterDiff, DiffApplyArgs, DiffCostArgs}, storage::BileAddSimpleStorage}};
 use bile_tiles::TileKey;
 use fastnoise_lite::{FastNoiseLite, FractalType, NoiseType};
+use smallvec::SmallVec;
 
 pub const HEIGHTMAP_QUADS: usize = 32;
 const SAMPLES: usize = HEIGHTMAP_QUADS + 3;
@@ -126,37 +127,54 @@ impl HeightmapSource {
 }
 
 impl SimpleFulfillerAPI<Heightmap> for HeightmapSource {
-	fn cost(&self, _request: &Request<Heightmap>) -> Option<f32> { Some(1.0) }
+	fn cost(&self, requests: &[Request<Heightmap>]) -> SmallVec<[Option<f32>; 4]> {
+		smallvec::smallvec![Some(1.0); requests.len()]
+	}
 
-	fn request(&mut self, request: Request<Heightmap>) {
-		self.live.entry(request.params).or_default().0.insert(request.allowed_tick);
-		// A running task is not restarted, if it is too old for the request another one starts when it is done
-		if !self.tasks.iter().any(|(task_tile_key, ..)| *task_tile_key == request.params) {
-			self.spawn(request.params);
+	fn request(&mut self, requests: &mut [Option<Request<Heightmap>>]) {
+		for request in requests {
+			let Some(request) = request.take() else { continue; };
+			self.live.entry(request.params).or_default().0.insert(request.allowed_tick);
+			// A running task is not restarted, if it is too old for the request another one starts when it is done
+			if !self.tasks.iter().any(|(task_tile_key, ..)| *task_tile_key == request.params) {
+				self.spawn(request.params);
+			}
 		}
 	}
 
-	fn cancel(&mut self, tile_key: &TileKey, latest: DirtyState, oldest: Option<u64>) {
-		let Some((waiting, used)) = self.live.get_mut(tile_key) else { return; };
-		waiting.retain(|&dirty_state| !in_cancel_range(dirty_state, latest, oldest));
-		if used.is_some_and(|used| in_cancel_range(used, latest, oldest)) { *used = None; }
-		if waiting.is_empty() && used.is_none() {
-			self.live.remove(tile_key);
-			self.tasks.retain(|(task_tile_key, ..)| task_tile_key != tile_key);
+	fn cancel(&mut self, cancels: &[CancelArgs<'_, Heightmap>]) {
+		for &CancelArgs { params: tile_key, latest, oldest } in cancels {
+			let Some((waiting, used)) = self.live.get_mut(tile_key) else { continue; };
+			waiting.retain(|&dirty_state| !in_cancel_range(dirty_state, latest, oldest));
+			if used.is_some_and(|used| in_cancel_range(used, latest, oldest)) { *used = None; }
+			if waiting.is_empty() && used.is_none() {
+				self.live.remove(tile_key);
+				self.tasks.retain(|(task_tile_key, ..)| task_tile_key != tile_key);
+			}
 		}
 	}
 }
 
 impl simple::diff::DiffApplyingNode<Heightmap> for HeightmapSource {
-	fn diff_cost(&self, _request: &Request<Heightmap>, _diffs: &[Raised]) -> Option<f32> { Some(0.5) }
+	fn diff_cost(&self, requests: &[DiffCostArgs<'_, Heightmap>]) -> SmallVec<[Option<f32>; 4]> {
+		smallvec::smallvec![Some(0.5); requests.len()]
+	}
 
-	fn apply(&mut self, _tile_key: &TileKey, heights: &mut Arc<Heights>, diffs: Vec<Raised>) -> bool {
-		let heights = Arc::make_mut(heights);
-		for (index, value) in heights.values.iter_mut().enumerate() {
-			let position = heights.min + Vec2::new((index % SAMPLES) as f32, (index / SAMPLES) as f32) * heights.step;
-			*value += diffs.iter().map(|raised| offset(raised, position)).sum::<f32>();
+	fn apply(&mut self, requests: &mut [Option<DiffApplyArgs<'_, Heightmap>>]) -> SmallVec<[bool; 4]> {
+		let mut out = SmallVec::with_capacity(requests.len());
+		for req in requests {
+			let Some(DiffApplyArgs { data: heights, diffs, .. }) = req.take() else {
+				out.push(false);
+				continue;
+			};
+			let heights = Arc::make_mut(heights);
+			for (index, value) in heights.values.iter_mut().enumerate() {
+				let position = heights.min + Vec2::new((index % SAMPLES) as f32, (index / SAMPLES) as f32) * heights.step;
+				*value += diffs.iter().map(|raised| offset(raised, position)).sum::<f32>();
+			}
+			out.push(true);
 		}
-		true
+		out
 	}
 }
 
@@ -183,7 +201,7 @@ fn apply_height_edits(
 		*dirty_state = (*dirty_state).min(DirtyState::Dirty { tick });
 	}
 	for tile_key in source.live.keys().filter(|tile_key| touched(tile_key)) {
-		dirtier.mark_dirty(tile_key, tick, Some(&raised));
+		dirtier.mark_dirty(&[DirtyDataArgs { params: tile_key, last_clean_tick: tick, diff: Some(&raised) }]);
 	}
 }
 
@@ -191,7 +209,12 @@ fn finish_heightmaps(source: Single<(Entity, &mut HeightmapSource)>, mut passer:
 	let (entity, mut source) = source.into_inner();
 	let finished: Vec<_> = source.tasks.extract_if(.., |(_, task, _)| task.is_finished()).collect();
 	for (tile_key, task, dirty_state) in finished {
-		passer.pass_data(entity, &tile_key, dirty_state, Arc::new(block_on(task)));
+		passer.pass_data(&mut [Some(StoragePassDataArgs {
+			fulfiller: entity,
+			params: &tile_key,
+			dirty_state,
+			data: Arc::new(block_on(task)),
+		})]);
 		let Some((waiting, used)) = source.live.get_mut(&tile_key) else { continue; };
 		if let Some(&wanted) = btree_drain::set_drain_range(waiting, ..=dirty_state).last() { *used = Some(wanted); }
 		if !waiting.is_empty() {

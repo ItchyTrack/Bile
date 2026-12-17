@@ -2,6 +2,7 @@ use std::marker::PhantomData;
 
 use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
 use bevy_trait_query::One;
+use smallvec::SmallVec;
 use tracy_client::span;
 
 use crate::{DataType, DirtyState, Request, StateTick, dyn_system_params::DynSystemParams};
@@ -19,21 +20,25 @@ impl<DT: DataType> Default for StorageRequesterParams<DT> {
 
 pub type DynStorageRequesterParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, StorageRequesterParams<DT>>;
 
+pub struct CancelArgs<'a, DT: DataType> {
+	pub params: &'a DT::Params,
+	pub latest: DirtyState,
+	pub oldest: Option<u64>, // None if everything before latest
+}
+
 #[bevy_trait_query::queryable]
 pub trait StorageRequesterAPI<DT: DataType> {
 	fn request(
 		&mut self,
 		storage_params: &mut DynSystemParams<StorageRequesterParams<DT>>,
 		requester: Entity,
-		request: Request<DT>,
-	) -> StreamId;
+		requests: &[Request<DT>],
+	) -> SmallVec<[StreamId; 4]>;
 	fn cancel(
 		&mut self,
 		storage_params: &mut DynSystemParams<StorageRequesterParams<DT>>,
 		requester: Entity,
-		params: &DT::Params,
-		latest: DirtyState,
-		oldest: Option<u64>, // None if everything before latest
+		cancels: &[CancelArgs<'_, DT>],
 	);
 }
 
@@ -44,13 +49,13 @@ pub struct Requester<'w, 's, DT: DataType> {
 }
 
 impl<DT: DataType> Requester<'_, '_, DT> {
-	pub fn request(&mut self, request: Request<DT>, requester_node: Entity) -> StreamId {
+	pub fn request(&mut self, requester_node: Entity, requests: &[Request<DT>]) -> SmallVec<[StreamId; 4]> {
 		let _zone = span!("streaming::Requester::request");
-		self.storage.request(&mut self.storage_params, requester_node, request)
+		self.storage.request(&mut self.storage_params, requester_node, requests)
 	}
-	pub fn cancel(&mut self, params: &DT::Params, latest: DirtyState, oldest: Option<u64>, requester_node: Entity) {
+	pub fn cancel(&mut self, requester_node: Entity, cancels: &[CancelArgs<'_, DT>]) {
 		let _zone = span!("streaming::Requester::cancel");
-		self.storage.cancel(&mut self.storage_params, requester_node, params, latest, oldest);
+		self.storage.cancel(&mut self.storage_params, requester_node, cancels);
 	}
 }
 
@@ -62,44 +67,56 @@ impl<DT: DataType> Default for RequesterParams<DT> {
 
 pub type DynRequesterParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, RequesterParams<DT>>;
 
+pub struct PushArgs<'a, DT: DataType> {
+	pub stream_id: StreamId,
+	pub params: &'a DT::Params,
+	pub dirty_state: DirtyState,
+	pub data: DT::Data,
+}
+
+pub struct FinishArgs<'a, DT: DataType> {
+	pub stream_id: StreamId,
+	pub params: &'a DT::Params,
+}
+
+pub struct DirtyDataArgs<'a, DT: DataType> {
+	pub params: &'a DT::Params,
+	pub last_clean_tick: u64,
+	pub diff: Option<&'a DT::Diff>,
+}
+
 #[bevy_trait_query::queryable]
 pub trait RequesterAPI<DT: DataType> {
 	fn push(&mut self,
 		requester_params: &mut DynRequesterParams<DT>,
-		stream_id: StreamId,
-		params: &DT::Params,
-		dirty_state: DirtyState,
-		data: DT::Data,
+		pushes: &mut [Option<PushArgs<'_, DT>>],
 	);
 	fn finish(&mut self,
 		requester_params: &mut DynRequesterParams<DT>,
-		stream_id: StreamId,
-		params: &DT::Params,
+		finishes: &[FinishArgs<'_, DT>],
 	);
 	fn dirty_data(&mut self,
 		requester_params: &mut DynRequesterParams<DT>,
-		params: &DT::Params,
-		last_clean_tick: u64,
-		diff: Option<&DT::Diff>,
+		dirtied: &[DirtyDataArgs<'_, DT>],
 	);
 }
 
 /// [`RequesterAPI`] for nodes that do not need [`DynRequesterParams`].
 pub trait SimpleRequesterAPI<DT: DataType>: 'static {
-	fn push(&mut self, stream_id: StreamId, params: &DT::Params, dirty_state: DirtyState, data: DT::Data);
-	fn finish(&mut self, stream_id: StreamId, params: &DT::Params);
-	fn dirty_data(&mut self, params: &DT::Params, last_clean_tick: u64, diff: Option<&DT::Diff>);
+	fn push(&mut self, pushes: &mut [Option<PushArgs<'_, DT>>]);
+	fn finish(&mut self, finishes: &[FinishArgs<'_, DT>]);
+	fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<'_, DT>]);
 }
 
 impl<DT: DataType, T: SimpleRequesterAPI<DT>> RequesterAPI<DT> for T {
-	fn push(&mut self, _requester_params: &mut DynRequesterParams<DT>, stream_id: StreamId, params: &DT::Params, dirty_state: DirtyState, data: DT::Data) {
-		SimpleRequesterAPI::push(self, stream_id, params, dirty_state, data);
+	fn push(&mut self, _requester_params: &mut DynRequesterParams<DT>, pushes: &mut [Option<PushArgs<'_, DT>>]) {
+		SimpleRequesterAPI::push(self, pushes);
 	}
-	fn finish(&mut self, _requester_params: &mut DynRequesterParams<DT>, stream_id: StreamId, params: &DT::Params) {
-		SimpleRequesterAPI::finish(self, stream_id, params);
+	fn finish(&mut self, _requester_params: &mut DynRequesterParams<DT>, finishes: &[FinishArgs<'_, DT>]) {
+		SimpleRequesterAPI::finish(self, finishes);
 	}
-	fn dirty_data(&mut self, _requester_params: &mut DynRequesterParams<DT>, params: &DT::Params, last_clean_tick: u64, diff: Option<&DT::Diff>) {
-		SimpleRequesterAPI::dirty_data(self, params, last_clean_tick, diff);
+	fn dirty_data(&mut self, _requester_params: &mut DynRequesterParams<DT>, dirtied: &[DirtyDataArgs<'_, DT>]) {
+		SimpleRequesterAPI::dirty_data(self, dirtied);
 	}
 }
 
@@ -113,23 +130,25 @@ impl<DT: DataType> Default for StorageFulfillerParams<DT> {
 
 pub type DynStorageFulfillerParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, StorageFulfillerParams<DT>>;
 
+pub struct StoragePushArgs<DT: DataType> {
+	pub stream_id: StreamId,
+	pub dirty_state: DirtyState,
+	pub data: DT::Data,
+}
+
 #[bevy_trait_query::queryable]
 pub trait StorageFulfillerAPI<DT: DataType> {
 	fn push(&mut self,
 		storage_params: &mut DynStorageFulfillerParams<DT>,
-		stream_id: StreamId,
-		dirty_state: DirtyState,
-		data: DT::Data,
+		pushes: &mut [Option<StoragePushArgs<DT>>],
 	);
 	fn finish(&mut self,
 		storage_params: &mut DynStorageFulfillerParams<DT>,
-		stream_id: StreamId,
+		stream_ids: &[StreamId],
 	);
 	fn dirty_data(&mut self,
 		storage_params: &mut DynStorageFulfillerParams<DT>,
-		params: &DT::Params,
-		last_clean_tick: u64,
-		diff: Option<&DT::Diff>,
+		dirtied: &[DirtyDataArgs<'_, DT>],
 	);
 }
 
@@ -140,13 +159,13 @@ pub struct DataPasser<'w, 's, DT: DataType> {
 }
 
 impl<DT: DataType> DataPasser<'_, '_, DT> {
-	pub fn push(&mut self, stream_id: StreamId, dirty_state: DirtyState, data: DT::Data) {
+	pub fn push(&mut self, pushes: &mut [Option<StoragePushArgs<DT>>]) {
 		let _zone = span!("streaming::DataPasser::push");
-		self.storage.push(&mut self.storage_params, stream_id, dirty_state, data);
+		self.storage.push(&mut self.storage_params, pushes);
 	}
-	pub fn finish(&mut self, stream_id: StreamId) {
+	pub fn finish(&mut self, stream_ids: &[StreamId]) {
 		let _zone = span!("streaming::DataPasser::finish");
-		self.storage.finish(&mut self.storage_params, stream_id);
+		self.storage.finish(&mut self.storage_params, stream_ids);
 	}
 }
 
@@ -162,9 +181,9 @@ impl<DT: DataType> DataDirtier<'_, '_, DT> {
 	pub fn current_tick(&self) -> u64 {
 		self.bile_state_tick.current_tick()
 	}
-	pub fn mark_dirty(&mut self, params: &DT::Params, last_clean_tick: u64, diff: Option<&DT::Diff>) {
+	pub fn mark_dirty(&mut self, dirtied: &[DirtyDataArgs<'_, DT>]) {
 		let _zone = span!("streaming::DataDirtier::mark_dirty");
-		self.storage.dirty_data(&mut self.storage_params, params, last_clean_tick, diff);
+		self.storage.dirty_data(&mut self.storage_params, dirtied);
 	}
 }
 
@@ -176,24 +195,26 @@ impl<DT: DataType> Default for FulfillerParams<DT> {
 
 pub type DynFulfillerParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, FulfillerParams<DT>>;
 
+pub struct StreamRequestArgs<DT: DataType> {
+	pub stream_id: StreamId,
+	pub request: Request<DT>,
+}
+
 #[bevy_trait_query::queryable]
 pub trait FulfillerAPI<DT: DataType> {
 	fn cost(
 		&self,
 		fulfiller_params: &mut DynFulfillerParams<DT>,
-		request: &Request<DT>,
-	) -> Option<f32>; // None if the node can not fulfill the request
+		requests: &[Request<DT>],
+	) -> SmallVec<[Option<f32>; 4]>; // None if the node can not fulfill the request
 	fn request(
 		&mut self,
 		fulfiller_params: &mut DynFulfillerParams<DT>,
-		stream_id: StreamId,
-		request: Request<DT>,
+		requests: &mut [Option<StreamRequestArgs<DT>>],
 	);
 	fn cancel(
 		&mut self,
 		fulfiller_params: &mut DynFulfillerParams<DT>,
-		params: &DT::Params,
-		latest: DirtyState,
-		oldest: Option<u64>, // None if everything before latest
+		cancels: &[CancelArgs<'_, DT>],
 	);
 }

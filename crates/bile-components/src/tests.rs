@@ -2,9 +2,10 @@ use bevy::ecs::system::RunSystemOnce;
 use bevy_trait_query::RegisterExt;
 use bile_data::{
 	BileDataPlugin,
-	simple::api::{DataDirtier, DataPasser, FulfillerAPI, Requester, RequesterAPI, SimpleFulfillerAPI, SimpleRequesterAPI},
-	simple::diff::{BileRegisterDiff, DiffApplyingNode},
+	simple::api::{CancelArgs, DataDirtier, DataPasser, DirtyDataArgs, FulfillerAPI, PassDataArgs, Requester, RequesterAPI, SimpleFulfillerAPI, SimpleRequesterAPI, StoragePassDataArgs},
+	simple::diff::{BileRegisterDiff, DiffApplyingNode, DiffApplyArgs, DiffCostArgs, DiffPassDataArgs},
 };
+use smallvec::SmallVec;
 
 use crate::*;
 
@@ -42,9 +43,18 @@ struct Producer {
 }
 
 impl SimpleFulfillerAPI<Num> for Producer {
-	fn cost(&self, _request: &Request<Num>) -> Option<f32> { Some(1.0) }
-	fn request(&mut self, request: Request<Num>) { self.requests.push(request.params); }
-	fn cancel(&mut self, params: &u32, latest: DirtyState, oldest: Option<u64>) { self.cancels.push((*params, latest, oldest)); }
+	fn cost(&self, requests: &[Request<Num>]) -> SmallVec<[Option<f32>; 4]> { smallvec::smallvec![Some(1.0); requests.len()] }
+	fn request(&mut self, requests: &mut [Option<Request<Num>>]) {
+		for request in requests {
+			let Some(request) = request.take() else { continue; };
+			self.requests.push(request.params);
+		}
+	}
+	fn cancel(&mut self, cancels: &[CancelArgs<'_, Num>]) {
+		for cancel in cancels {
+			self.cancels.push((*cancel.params, cancel.latest, cancel.oldest));
+		}
+	}
 }
 
 const DROP: (u32, DirtyState, Option<u64>) = (3, DirtyState::UpToDate, None);
@@ -62,7 +72,7 @@ fn setup() -> (App, Entity, Entity) {
 
 fn pass(app: &mut App, producer: Entity, params: u32, data: Option<Value>) {
 	app.world_mut()
-		.run_system_once(move |mut passer: DataPasser<Num>| passer.pass_data(producer, &params, DirtyState::UpToDate, data.clone()))
+		.run_system_once(move |mut passer: DataPasser<Num>| passer.pass_data(&mut [Some(StoragePassDataArgs { fulfiller: producer, params: &params, dirty_state: DirtyState::UpToDate, data: data.clone() })]))
 		.unwrap();
 }
 
@@ -70,7 +80,7 @@ fn dirty(app: &mut App, diff: Option<u32>) {
 	app.world_mut()
 		.run_system_once(move |mut dirtier: DataDirtier<Num>| {
 			let tick = dirtier.current_tick();
-			dirtier.mark_dirty(&3, tick, diff.as_ref());
+			dirtier.mark_dirty(&[DirtyDataArgs { params: &3, last_clean_tick: tick, diff: diff.as_ref() }]);
 		})
 		.unwrap();
 }
@@ -242,10 +252,15 @@ fn component_can_only_come_from_one_data_type() {
 struct Adder(bool); // if it applies the diffs right away
 
 impl DiffApplyingNode<Num> for Adder {
-	fn diff_cost(&self, _request: &Request<Num>, _diffs: &[u32]) -> Option<f32> { Some(0.5) }
-	fn apply(&mut self, _params: &u32, data: &mut Option<Value>, diffs: Vec<u32>) -> bool {
-		if self.0 { data.as_mut().unwrap().0 += diffs.iter().sum::<u32>(); }
-		self.0
+	fn diff_cost(&self, requests: &[DiffCostArgs<'_, Num>]) -> SmallVec<[Option<f32>; 4]> { smallvec::smallvec![Some(0.5); requests.len()] }
+	fn apply(&mut self, requests: &mut [Option<DiffApplyArgs<'_, Num>>]) -> SmallVec<[bool; 4]> {
+		let mut out = SmallVec::with_capacity(requests.len());
+		for req in requests {
+			let Some(req) = req.take() else { out.push(false); continue; };
+			if self.0 { req.data.as_mut().unwrap().0 += req.diffs.iter().sum::<u32>(); }
+			out.push(self.0);
+		}
+		out
 	}
 }
 
@@ -284,7 +299,7 @@ fn diffs_applied_later_reach_the_component() {
 	dirty(&mut app, Some(5));
 	app.update();
 	assert_eq!(producer(&app, source).requests, vec![3]);
-	app.world_mut().run_system_once(move |mut passer: bile_data::simple::diff::DataPasser<Num>| passer.pass_data(adder, &3, Some(Value(35)))).unwrap();
+	app.world_mut().run_system_once(move |mut passer: bile_data::simple::diff::DataPasser<Num>| passer.pass_data(&mut [Some(DiffPassDataArgs { source_entity: adder, params: &3, data: Some(Value(35)) })])).unwrap();
 	app.update();
 	assert_eq!(app.world().get::<Value>(entity), Some(&Value(35)));
 }
@@ -293,18 +308,20 @@ fn diffs_applied_later_reach_the_component() {
 struct Consumer(Vec<Option<Value>>);
 
 impl SimpleRequesterAPI<Num> for Consumer {
-	fn pass_data(&mut self, _params: &u32, _dirty_state: DirtyState, data: &Option<Value>) { self.0.push(data.clone()); }
-	fn dirty_data(&mut self, _params: &u32, _last_clean_tick: u64, _diff: Option<&u32>) {}
+	fn pass_data(&mut self, passed: &[PassDataArgs<'_, Num>]) {
+		for pass in passed { self.0.push(pass.data.clone()); }
+	}
+	fn dirty_data(&mut self, _dirtied: &[DirtyDataArgs<'_, Num>]) {}
 }
 
 fn request(app: &mut App, consumer: Entity) -> Option<Option<Value>> {
 	app.world_mut()
-		.run_system_once(move |mut requester: Requester<Num>| requester.request(consumer, &Request::new(3, DirtyState::UpToDate)).map(|(data, _)| data))
+		.run_system_once(move |mut requester: Requester<Num>| requester.request(consumer, &[Request::new(3, DirtyState::UpToDate)])[0].take().map(|(data, _)| data))
 		.unwrap()
 }
 
 fn cancel(app: &mut App, consumer: Entity) {
-	app.world_mut().run_system_once(move |mut requester: Requester<Num>| requester.cancel(consumer, &3, DirtyState::UpToDate, None)).unwrap();
+	app.world_mut().run_system_once(move |mut requester: Requester<Num>| requester.cancel(consumer, &[CancelArgs { params: &3, latest: DirtyState::UpToDate, oldest: None }])).unwrap();
 }
 
 #[test]

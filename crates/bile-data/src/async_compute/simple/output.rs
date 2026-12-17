@@ -11,6 +11,7 @@ use bevy::{
 };
 use bevy_trait_query::RegisterExt;
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use crate::{
 	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request,
@@ -315,16 +316,21 @@ where
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	fn cost(&self, request: &Request<DT>) -> Option<f32> {
-		self.cost.eval(request)
+	fn cost(&self, requests: &[Request<DT>]) -> SmallVec<[Option<f32>; 4]> {
+		requests.iter().map(|request| self.cost.eval(request)).collect()
 	}
 
-	fn request(&mut self, request: Request<DT>) {
-		self.events.push(SimpleEvent::Request(request));
+	fn request(&mut self, requests: &mut [Option<Request<DT>>]) {
+		for request in requests {
+			let Some(request) = request.take() else { continue };
+			self.events.push(SimpleEvent::Request(request));
+		}
 	}
 
-	fn cancel(&mut self, params: &DT::Params, latest: DirtyState, oldest: Option<u64>) {
-		self.events.push(SimpleEvent::Cancel(params.clone(), latest, oldest));
+	fn cancel(&mut self, cancels: &[simple_api::CancelArgs<'_, DT>]) {
+		for cancel in cancels {
+			self.events.push(SimpleEvent::Cancel(cancel.params.clone(), cancel.latest, cancel.oldest));
+		}
 	}
 }
 
@@ -426,7 +432,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 	if !to_mark_dirty.is_empty() {
 		let mut dirtier = params.p2();
 		for (out_params, tick) in to_mark_dirty.drain(..) {
-			dirtier.mark_dirty(&out_params, tick, None);
+			dirtier.mark_dirty(&[simple_api::DirtyDataArgs { params: &out_params, last_clean_tick: tick, diff: None }]);
 		}
 	}
 }
@@ -988,7 +994,12 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 
 	let mut passer = params.p1();
 	for (node_entity, out_params, run_dirty, output) in to_pass.drain(..) {
-		passer.pass_data(node_entity, &out_params, run_dirty, output);
+		passer.pass_data(&mut [Some(simple_api::StoragePassDataArgs {
+			fulfiller: node_entity,
+			params: &out_params,
+			dirty_state: run_dirty,
+			data: output,
+		})]);
 	}
 }
 
