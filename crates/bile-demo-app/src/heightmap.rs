@@ -200,21 +200,39 @@ fn apply_height_edits(
 	for (_, _, dirty_state) in source.tasks.iter_mut().filter(|(tile_key, ..)| touched(tile_key)) {
 		*dirty_state = (*dirty_state).min(DirtyState::Dirty { tick });
 	}
-	for tile_key in source.live.keys().filter(|tile_key| touched(tile_key)) {
-		dirtier.mark_dirty(&[DirtyDataArgs { params: tile_key, last_clean_tick: tick, diff: Some(&raised) }]);
+	let dirtied: SmallVec<[DirtyDataArgs<'_, Heightmap>; 8]> = source.live.keys()
+		.filter(|tile_key| touched(tile_key))
+		.map(|tile_key| DirtyDataArgs { params: tile_key, last_clean_tick: tick, diff: Some(&raised) })
+		.collect();
+	if !dirtied.is_empty() {
+		dirtier.mark_dirty(&dirtied);
 	}
 }
 
 fn finish_heightmaps(source: Single<(Entity, &mut HeightmapSource)>, mut passer: DataPasser<Heightmap>) {
 	let (entity, mut source) = source.into_inner();
 	let finished: Vec<_> = source.tasks.extract_if(.., |(_, task, _)| task.is_finished()).collect();
+	if finished.is_empty() { return; }
+	let mut keys: SmallVec<[TileKey; 8]> = SmallVec::with_capacity(finished.len());
+	let mut dirty_states: SmallVec<[DirtyState; 8]> = SmallVec::with_capacity(finished.len());
+	let mut datas: SmallVec<[Option<Arc<Heights>>; 8]> = SmallVec::with_capacity(finished.len());
 	for (tile_key, task, dirty_state) in finished {
-		passer.pass_data(&mut [Some(StoragePassDataArgs {
+		keys.push(tile_key);
+		dirty_states.push(dirty_state);
+		datas.push(Some(Arc::new(block_on(task))));
+	}
+	let mut passes: SmallVec<[Option<StoragePassDataArgs<'_, Heightmap>>; 8]> = keys.iter()
+		.zip(&dirty_states)
+		.zip(datas.iter_mut())
+		.map(|((tile_key, &dirty_state), data)| Some(StoragePassDataArgs {
 			fulfiller: entity,
-			params: &tile_key,
+			params: tile_key,
 			dirty_state,
-			data: Arc::new(block_on(task)),
-		})]);
+			data: data.take().expect("Matched finished heightmap"),
+		}))
+		.collect();
+	passer.pass_data(&mut passes);
+	for (tile_key, dirty_state) in keys.into_iter().zip(dirty_states) {
 		let Some((waiting, used)) = source.live.get_mut(&tile_key) else { continue; };
 		if let Some(&wanted) = btree_drain::set_drain_range(waiting, ..=dirty_state).last() { *used = Some(wanted); }
 		if !waiting.is_empty() {

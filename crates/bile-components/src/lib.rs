@@ -9,9 +9,10 @@ use bile_data::{
 	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request,
 	dyn_system_params::{DynParam, RegisterDynParam},
 	simple::api::{CancelArgs, DirtyDataArgs, DynStorageFulfillerParams, DynStorageRequesterParams, StorageFulfillerAPI, StorageFulfillerParams, StoragePassDataArgs, StorageRequesterAPI, StorageRequesterParams},
-	simple::storage::{Fulfillers, Fulfilling, Requesters, StorageRequests},
+	simple::storage::{Fulfillers, Fulfilling, MissBatch, Requesters, StorageRequests},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use small_map::FxSmallMap;
 use smallvec::SmallVec;
 
 #[cfg(test)]
@@ -190,20 +191,6 @@ impl<DT: ComponentData> ComponentStorage<DT> {
 			self.released.insert(params.clone());
 		}
 	}
-	// Passes the request on to the fulfillers. Returns the data if diffs were applied to the stored data right away.
-	fn fulfill(&mut self, storage_params: &mut DynStorageRequesterParams<DT>, request: &Request<DT>) -> Option<(DT::Data, DirtyState)> {
-		let (mut fulfillers, components) = storage_params.get::<ComponentRequesterSystemParams<DT>>();
-		let stale = self.get(&components, &request.params).and_then(|(_, data)| Some((data, self.requests.diffs(request)?)));
-		let diffs = stale.as_ref().map_or(0, |(_, diffs)| diffs.len());
-		let data = match fulfillers.request(request.clone(), stale) {
-			Fulfilling::Applied(data) => data,
-			Fulfilling::Applying(diff_fulfiller) => { self.requests.diffing(request, diff_fulfiller, diffs); return None; }
-			Fulfilling::Requested(fulfiller) => { self.requests.passed_on(request, fulfiller); return None; }
-		};
-		let dirty_state = self.requests.applied(&request.params, diffs);
-		self.store(&request.params, dirty_state, data.clone());
-		Some((data, dirty_state))
-	}
 	// Drops the entry if nothing wants or requests it anymore
 	fn release_unused(&mut self, params: &DT::Params) {
 		if self.entries.get(params).is_some_and(|entry| entry.wanting.is_empty()) && !self.requests.is_requested(params) {
@@ -232,20 +219,69 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 		requests: &[Request<DT>],
 	) -> SmallVec<[Option<(DT::Data, DirtyState)>; 1]> {
 		let mut out = SmallVec::with_capacity(requests.len());
-		for request in requests {
-			if let Some((dirty_state, data)) = self.get(&storage_params.get::<ComponentRequesterSystemParams<DT>>().1, &request.params) && dirty_state >= request.allowed_tick {
+		out.resize_with(requests.len(), || None);
+		let (mut fulfillers, components) = storage_params.get::<ComponentRequesterSystemParams<DT>>();
+		let mut misses = MissBatch::default();
+
+		for (idx, request) in requests.iter().enumerate() {
+			if let Some((dirty_state, data)) = self.get(&components, &request.params) && dirty_state >= request.allowed_tick {
 				self.requests.request(requester, request, Some(dirty_state));
-				out.push(Some((data, dirty_state)));
+				out[idx] = Some((data, dirty_state));
 				continue;
 			}
+			self.requests.request(requester, request, None);
 			if self.requests.is_in_flight(request) {
-				self.requests.request(requester, request, None);
-				out.push(None);
 				continue;
 			}
-			let served = self.fulfill(storage_params, request);
-			self.requests.request(requester, request, served.as_ref().map(|(_, dirty_state)| *dirty_state));
-			out.push(served);
+			let entries = &self.entries;
+			let storage_requests = &self.requests;
+			misses.push(idx, request, || {
+				let entry = entries.get(&request.params)?;
+				let (_, location) = entry.stored.as_ref()?;
+				let data = match location {
+					Location::Column(data) => data.clone(),
+					Location::Components => components.get(*entry.holders.iter().next()?).ok().cloned(),
+				};
+				Some((data, storage_requests.diffs(request)?))
+			});
+		}
+
+		if !misses.requests.is_empty() {
+			let results = fulfillers.request(&mut misses);
+			for (miss_idx, fulfilling) in results.into_iter().enumerate() {
+				let Some(fulfilling) = fulfilling else { continue; };
+				let targets = &misses.targets[miss_idx];
+				let request = &misses.requests[miss_idx];
+				let diffs_len = misses.diffs_lens[miss_idx];
+				match fulfilling {
+					Fulfilling::Applied(data) => {
+						let dirty_state = self.requests.applied(&request.params, diffs_len);
+						self.store(&request.params, dirty_state, data.clone());
+						let mut remaining = targets.len();
+						let mut data = Some(data);
+						for &req_idx in targets {
+							self.requests.request(requester, &requests[req_idx], Some(dirty_state));
+							remaining -= 1;
+							let item_data = if remaining == 0 {
+								data.take().expect("last target")
+							} else {
+								data.as_ref().expect("still present").clone()
+							};
+							out[req_idx] = Some((item_data, dirty_state));
+						}
+					}
+					Fulfilling::Applying(diff_fulfiller) => self.requests.diffing(request, diff_fulfiller, diffs_len),
+					Fulfilling::Requested(fulfiller) => self.requests.passed_on(request, fulfiller),
+				}
+			}
+		}
+
+		for (idx, request) in requests.iter().enumerate() {
+			if out[idx].is_some() { continue; }
+			if let Some((dirty_state, data)) = self.get(&components, &request.params) && dirty_state >= request.allowed_tick {
+				self.requests.request(requester, request, Some(dirty_state));
+				out[idx] = Some((data, dirty_state));
+			}
 		}
 		out
 	}
@@ -256,14 +292,20 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 		requester: Entity,
 		cancels: &[CancelArgs<'_, DT>],
 	) {
-		for &CancelArgs { params, latest, oldest } in cancels {
-			let cancel = self.requests.cancel(requester, params, latest, oldest);
+		let mut cancel_grouped: SmallVec<[(Entity, usize, DirtyState, Option<u64>); 8]> = SmallVec::new();
+		let mut cancel_raw: SmallVec<[(Entity, DirtyState, Option<u64>); 8]> = SmallVec::new();
+		let mut param_refs: SmallVec<[&DT::Params; 8]> = SmallVec::with_capacity(cancels.len());
+		for (param_idx, &CancelArgs { params, latest, oldest }) in cancels.iter().enumerate() {
+			param_refs.push(params);
+			cancel_raw.clear();
+			self.requests.cancel_into(requester, params, latest, oldest, &mut cancel_raw);
 			self.release_unused(params);
-			if cancel.is_empty() { continue; }
-			let (mut fulfillers, _) = storage_params.get::<ComponentRequesterSystemParams<DT>>();
-			for (fulfiller, latest, oldest) in cancel {
-				fulfillers.cancel(fulfiller, params, latest, oldest);
+			for (fulfiller, latest, oldest) in cancel_raw.drain(..) {
+				cancel_grouped.push((fulfiller, param_idx, latest, oldest));
 			}
+		}
+		if !cancel_grouped.is_empty() {
+			storage_params.get::<ComponentRequesterSystemParams<DT>>().0.cancel(&mut cancel_grouped, &param_refs);
 		}
 	}
 }
@@ -274,14 +316,38 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 		storage_params: &mut DynStorageFulfillerParams<DT>,
 		passes: &mut [Option<StoragePassDataArgs<'_, DT>>],
 	) {
-		for pass in passes {
-			let Some(StoragePassDataArgs { fulfiller, params, dirty_state, data }) = pass.take() else { continue; };
-			let Some(dirty_state) = self.requests.answered(fulfiller, params, dirty_state) else { continue; };
-			if self.entries.get(params).and_then(|entry| entry.stored.as_ref()).is_some_and(|(stored, _)| *stored > dirty_state) { continue; }
+		let mut accepted: SmallVec<[(usize, DirtyState); 8]> = SmallVec::new();
+		let mut deliveries: SmallVec<[(Entity, usize, DirtyState); 8]> = SmallVec::new();
+		let mut batch_ticks: FxSmallMap<8, DT::Params, DirtyState> = FxSmallMap::default();
+		for (idx, pass_slot) in passes.iter_mut().enumerate() {
+			let Some(pass) = pass_slot.as_ref() else { continue; };
+			let Some(dirty_state) = self.requests.answered(pass.fulfiller, pass.params, pass.dirty_state) else {
+				*pass_slot = None;
+				continue;
+			};
+			let existing_tick = batch_ticks.get(pass.params).copied()
+				.or_else(|| self.entries.get(pass.params).and_then(|entry| entry.stored.as_ref()).map(|(stored, _)| *stored));
+			if existing_tick.is_some_and(|stored| stored > dirty_state) {
+				*pass_slot = None;
+				continue;
+			}
 			// The wants are not requesters, they get the data at the end of the bile update
-			let Some(requesters) = self.requests.pass_data(fulfiller, params, dirty_state) else { continue; };
-			storage_params.get::<ComponentFulfillerSystemParams<DT>>().pass_data(requesters, params, dirty_state, &data);
-			self.store(params, dirty_state, data);
+			let Some(requesters) = self.requests.pass_data(pass.fulfiller, pass.params, dirty_state) else {
+				*pass_slot = None;
+				continue;
+			};
+			for requester in requesters {
+				deliveries.push((requester, idx, dirty_state));
+			}
+			batch_ticks.insert(pass.params.clone(), dirty_state);
+			accepted.push((idx, dirty_state));
+		}
+		if !deliveries.is_empty() {
+			storage_params.get::<ComponentFulfillerSystemParams<DT>>().pass_data(&mut deliveries, passes);
+		}
+		for (idx, dirty_state) in accepted {
+			let pass = passes[idx].take().expect("accepted pass must be Some");
+			self.store(pass.params, dirty_state, pass.data);
 		}
 	}
 
@@ -290,49 +356,108 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 		storage_params: &mut DynStorageFulfillerParams<DT>,
 		dirtied: &[DirtyDataArgs<'_, DT>],
 	) {
-		for &DirtyDataArgs { params, last_clean_tick, diff } in dirtied {
+		let mut deliveries: SmallVec<[(Entity, usize); 8]> = SmallVec::new();
+		for (idx, &DirtyDataArgs { params, last_clean_tick, diff }) in dirtied.iter().enumerate() {
 			if !self.requests.has_dirty(params, last_clean_tick) && let Some((dirty_state, _)) = self.entries.get_mut(params).and_then(|entry| entry.stored.as_mut()) {
 				*dirty_state = (*dirty_state).min(DirtyState::Dirty { tick: last_clean_tick });
 				self.unsatisfied.insert(params.clone());
 			}
 			let Some(requesters) = self.requests.dirty_data(params, last_clean_tick, diff) else { continue; };
-			storage_params.get::<ComponentFulfillerSystemParams<DT>>().dirty_data(requesters, params, last_clean_tick, diff);
+			for requester in requesters {
+				deliveries.push((requester, idx));
+			}
+		}
+		if !deliveries.is_empty() {
+			storage_params.get::<ComponentFulfillerSystemParams<DT>>().dirty_data(&mut deliveries, dirtied);
 		}
 	}
 }
 
 fn cancel_unwanted<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut storage_params: DynStorageRequesterParams<DT>) {
 	let storage = &mut *storage;
-	for params in std::mem::take(&mut storage.released) {
+	let to_cancel: Vec<DT::Params> = std::mem::take(&mut storage.released)
+		.into_iter()
 		// wanted again
-		if storage.entries.get(&params).is_some_and(|entry| !entry.wanting.is_empty()) { continue; }
-		storage.cancel(&mut storage_params, storage.entity, &[CancelArgs { params: &params, latest: DirtyState::UpToDate, oldest: None }]);
-	}
+		.filter(|params| !storage.entries.get(params).is_some_and(|entry| !entry.wanting.is_empty()))
+		.collect();
+	if to_cancel.is_empty() { return; }
+	let cancels: SmallVec<[CancelArgs<'_, DT>; 8]> = to_cancel.iter()
+		.map(|params| CancelArgs { params, latest: DirtyState::UpToDate, oldest: None })
+		.collect();
+	storage.cancel(&mut storage_params, storage.entity, &cancels);
 }
 
 fn pass_applied<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut requesters: Requesters<DT>, components: Query<&DT::Component>) {
+	let mut entries: SmallVec<[(DT::Params, DirtyState, DT::Data); 8]> = SmallVec::new();
+	let mut deliveries: SmallVec<[(Entity, usize, DirtyState); 8]> = SmallVec::new();
 	for params in storage.requests.take_applied() {
 		let Some((dirty_state, data)) = storage.get(&components, &params) else { continue; };
 		let Some(satisfied) = storage.requests.satisfied(&params, dirty_state) else { continue; };
-		requesters.pass_data(satisfied, &params, dirty_state, &data);
+		let idx = entries.len();
+		let mut any = false;
+		for requester in satisfied {
+			deliveries.push((requester, idx, dirty_state));
+			any = true;
+		}
+		if any {
+			entries.push((params, dirty_state, data));
+		}
+	}
+	if !deliveries.is_empty() {
+		let stored_refs: SmallVec<[(&DT::Params, &DT::Data); 8]> = entries.iter().map(|(params, _, data)| (params, data)).collect();
+		requesters.pass_stored(&mut deliveries, &stored_refs);
 	}
 }
 
 // What the data of a diff applier was too old for
 fn request_again<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut storage_params: DynStorageRequesterParams<DT>) {
+	let storage = &mut *storage;
+	let (mut fulfillers, components) = storage_params.get::<ComponentRequesterSystemParams<DT>>();
+	let mut misses = MissBatch::default();
 	for request in storage.requests.take_fell_short() {
 		// Not if the stored data is enough by now, the requesters that wait get that in the PassData stage
 		if storage.entries.get(&request.params).and_then(|entry| entry.stored.as_ref()).is_some_and(|(stored, _)| *stored >= request.allowed_tick) { continue; }
-		if storage.requests.is_waited(&request) && !storage.requests.is_in_flight(&request) { storage.fulfill(&mut storage_params, &request); }
+		if !storage.requests.is_waited(&request) || storage.requests.is_in_flight(&request) { continue; }
+		let idx = misses.requests.len();
+		let entries = &storage.entries;
+		let storage_requests = &storage.requests;
+		misses.push(idx, &request, || {
+			let entry = entries.get(&request.params)?;
+			let (_, location) = entry.stored.as_ref()?;
+			let data = match location {
+				Location::Column(data) => data.clone(),
+				Location::Components => components.get(*entry.holders.iter().next()?).ok().cloned(),
+			};
+			Some((data, storage_requests.diffs(&request)?))
+		});
+	}
+	if misses.requests.is_empty() { return; }
+	let results = fulfillers.request(&mut misses);
+	for (miss_idx, fulfilling) in results.into_iter().enumerate() {
+		let Some(fulfilling) = fulfilling else { continue; };
+		let request = &misses.requests[miss_idx];
+		let diffs_len = misses.diffs_lens[miss_idx];
+		match fulfilling {
+			Fulfilling::Applied(data) => {
+				let dirty_state = storage.requests.applied(&request.params, diffs_len);
+				storage.store(&request.params, dirty_state, data);
+			}
+			Fulfilling::Applying(diff_fulfiller) => storage.requests.diffing(request, diff_fulfiller, diffs_len),
+			Fulfilling::Requested(fulfiller) => storage.requests.passed_on(request, fulfiller),
+		}
 	}
 }
 
 // The wants keep their component up to date
 fn request_wanted<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut storage_params: DynStorageRequesterParams<DT>) {
 	let storage = &mut *storage;
-	for params in std::mem::take(&mut storage.unsatisfied) {
-		if storage.entries.get(&params).is_none_or(|entry| entry.wanting.is_empty()) { continue; }
-		storage.request(&mut storage_params, storage.entity, &[Request::new(params, DirtyState::UpToDate)]);
+	let requests: SmallVec<[Request<DT>; 8]> = std::mem::take(&mut storage.unsatisfied)
+		.into_iter()
+		.filter(|params| storage.entries.get(params).is_some_and(|entry| !entry.wanting.is_empty()))
+		.map(|params| Request::new(params, DirtyState::UpToDate))
+		.collect();
+	if !requests.is_empty() {
+		storage.request(&mut storage_params, storage.entity, &requests);
 	}
 }
 

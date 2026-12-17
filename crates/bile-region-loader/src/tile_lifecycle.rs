@@ -45,11 +45,13 @@ impl TileLifecycle {
 			if !self.desired.insert(key) {
 				panic!("Dont add already desired tiles.");
 			}
-			self.desired_index.insert(key);
 			if let Entry::Vacant(entry) = self.entries.entry(key) {
 				entry.insert(TileResolution::Requested);
 				acquire.push(key);
 			}
+		}
+		if !added.is_empty() {
+			self.desired_index.insert_batch(added.iter().copied());
 		}
 
 		// Establish all pending coverage before resolved reactivations satisfy dependencies. This
@@ -63,16 +65,20 @@ impl TileLifecycle {
 			}
 		}
 
+		let mut removed_desired = Vec::new();
 		for &key in removed {
 			if !self.desired.remove(&key) {
 				continue;
 			}
-			self.desired_index.remove(key);
+			removed_desired.push(key);
 			if !self.entries.contains_key(&key) {
 				continue;
 			}
 
 			self.coverage.set_unwanted(key, |released| release.push(released));
+		}
+		if !removed_desired.is_empty() {
+			self.desired_index.remove_batch(removed_desired);
 		}
 
 		self.remove_releasable(release);

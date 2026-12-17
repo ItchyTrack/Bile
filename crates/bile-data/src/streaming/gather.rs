@@ -2,7 +2,8 @@ use std::marker::PhantomData;
 
 use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
 use bevy_trait_query::{One, RegisterExt};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
+use small_map::FxSmallSet;
 use smallvec::SmallVec;
 use tracy_client::span;
 
@@ -31,7 +32,6 @@ impl<DT: DataType> DynParam<FulfillerParams<DT>> for GatherSystemParams<DT> {
 pub struct GatherFulfiller<DT: DataType> {
 	streams: FxHashMap<DT::Params, FxHashMap<StreamId, (DirtyState, FxHashMap<Entity, bool>)>>, // Params -> Stream -> The allowed tick it was requested with, and its nodes with if they still stream
 	free_node_maps: Vec<FxHashMap<Entity, bool>>,
-	cancel_nodes_scratch: FxHashSet<Entity>,
 }
 
 impl<DT: DataType> Default for GatherFulfiller<DT> {
@@ -39,7 +39,6 @@ impl<DT: DataType> Default for GatherFulfiller<DT> {
 		Self {
 			streams: FxHashMap::default(),
 			free_node_maps: Vec::new(),
-			cancel_nodes_scratch: FxHashSet::default(),
 		}
 	}
 }
@@ -73,15 +72,22 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 		requests: &mut [Option<StreamRequestArgs<DT>>],
 	) {
 		let _zone = span!("streaming::GatherFulfiller::request");
-		let mut producing_nodes = fulfiller_params.get::<GatherSystemParams<DT>>();
+		let mut batch: SmallVec<[StreamRequestArgs<DT>; 8]> = SmallVec::new();
 		for req in requests {
-			let Some(StreamRequestArgs { stream_id, request }) = req.take() else { continue; };
+			let Some(req) = req.take() else { continue; };
+			batch.push(req);
+		}
+		if batch.is_empty() { return; }
+		let mut producing_nodes = fulfiller_params.get::<GatherSystemParams<DT>>();
+		let mut entities: SmallVec<[Entity; 8]> = SmallVec::new();
+		for (entity, mut node) in &mut producing_nodes {
+			node.request(&batch);
+			entities.push(entity);
+		}
+		for StreamRequestArgs { stream_id, request } in batch {
 			let mut nodes = self.free_node_maps.pop().unwrap_or_default();
 			nodes.clear();
-			for (entity, mut node) in &mut producing_nodes {
-				node.request(&[StreamRequestArgs { stream_id, request: request.clone() }]);
-				nodes.insert(entity, true);
-			}
+			nodes.extend(entities.iter().map(|&entity| (entity, true)));
 			self.streams.entry(request.params).or_default().insert(stream_id, (request.allowed_tick, nodes));
 		}
 	}
@@ -91,27 +97,36 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 		cancels: &[CancelArgs<'_, DT>],
 	) {
 		let _zone = span!("streaming::GatherFulfiller::cancel");
-		let Self { streams: all_streams, free_node_maps, cancel_nodes_scratch } = self;
-		let mut producing_nodes = fulfiller_params.get::<GatherSystemParams<DT>>();
-		for &CancelArgs { params, latest, oldest } in cancels {
+		let Self { streams: all_streams, free_node_maps } = self;
+		let mut deliveries: SmallVec<[(Entity, usize); 8]> = SmallVec::new();
+		let mut cancel_nodes: FxSmallSet<8, Entity> = FxSmallSet::default();
+		for (cancel_idx, &CancelArgs { params, latest, oldest }) in cancels.iter().enumerate() {
 			let Some(streams) = all_streams.get_mut(params) else { continue; };
-			cancel_nodes_scratch.clear();
-			let mut nodes = std::mem::take(cancel_nodes_scratch);
+			cancel_nodes.clear();
 			streams.retain(|_, (allowed_tick, stream_nodes)| {
 				if !in_cancel_range(*allowed_tick, latest, oldest) { return true; }
-				nodes.extend(stream_nodes.keys().copied());
+				for &entity in stream_nodes.keys() {
+					if cancel_nodes.insert(entity) {
+						deliveries.push((entity, cancel_idx));
+					}
+				}
 				let mut recycled = std::mem::take(stream_nodes);
 				recycled.clear();
 				free_node_maps.push(recycled);
 				false
 			});
 			if streams.is_empty() { all_streams.remove(params); }
-			for entity in nodes.drain() {
-				if let Ok((_, mut node)) = producing_nodes.get_mut(entity) {
-					node.cancel(&[CancelArgs { params, latest, oldest }]);
-				}
-			}
-			*cancel_nodes_scratch = nodes;
+		}
+		if deliveries.is_empty() { return; }
+		deliveries.sort_unstable_by_key(|&(entity, idx)| (entity, idx));
+		let mut producing_nodes = fulfiller_params.get::<GatherSystemParams<DT>>();
+		let mut node_cancels: SmallVec<[CancelArgs<'_, DT>; 8]> = SmallVec::new();
+		for group in deliveries.chunk_by(|a, b| a.0 == b.0) {
+			let entity = group[0].0;
+			let Ok((_, mut node)) = producing_nodes.get_mut(entity) else { continue; };
+			node_cancels.clear();
+			node_cancels.extend(group.iter().map(|&(_, idx)| cancels[idx]));
+			node.cancel(&node_cancels);
 		}
 	}
 }
@@ -143,25 +158,31 @@ impl<DT: DataType> DataPasser<'_, '_, DT> {
 	// Only from a node that was asked for a part of the stream, until it finished its part
 	pub fn push(&mut self, pushes: &mut [Option<GatherPushArgs<'_, DT>>]) {
 		let _zone = span!("streaming::GatherDataPasser::push");
+		let mut batch: SmallVec<[Option<StoragePushArgs<DT>>; 8]> = SmallVec::with_capacity(pushes.len());
 		for push in pushes {
 			let Some(push) = push.take() else { continue; };
 			if !self.gather.is_streaming(push.source_entity, push.stream_id, push.params) { continue; }
-			self.storage.push(
-				&mut self.storage_params,
-				&mut [Some(StoragePushArgs {
-					stream_id: push.stream_id,
-					dirty_state: push.dirty_state,
-					data: push.data,
-				})],
-			);
+			batch.push(Some(StoragePushArgs {
+				stream_id: push.stream_id,
+				dirty_state: push.dirty_state,
+				data: push.data,
+			}));
+		}
+		if !batch.is_empty() {
+			self.storage.push(&mut self.storage_params, &mut batch);
 		}
 	}
 	// The stream is finished when every node finished its part
 	pub fn finish(&mut self, finishes: &[GatherFinishArgs<'_, DT>]) {
 		let _zone = span!("streaming::GatherDataPasser::finish");
+		let mut stream_ids: SmallVec<[StreamId; 8]> = SmallVec::with_capacity(finishes.len());
 		for finish in finishes {
-			if self.gather.finish(finish.source_entity, finish.stream_id, finish.params) != Some(true) { continue; }
-			self.storage.finish(&mut self.storage_params, &[finish.stream_id]);
+			if self.gather.finish(finish.source_entity, finish.stream_id, finish.params) == Some(true) {
+				stream_ids.push(finish.stream_id);
+			}
+		}
+		if !stream_ids.is_empty() {
+			self.storage.finish(&mut self.storage_params, &stream_ids);
 		}
 	}
 }
