@@ -15,6 +15,7 @@ downcast-rs = { workspace = true }
 tracy-client = { workspace = true }
 rustc-hash = { workspace = true }
 serde = { version = "1", features = ["derive"] }
+smallvec = { workspace = true }
 bile-math = { workspace = true }
 
 [lints]

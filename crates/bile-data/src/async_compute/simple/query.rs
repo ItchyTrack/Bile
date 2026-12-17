@@ -32,12 +32,16 @@ impl<DT: DataType> Default for SimpleQuerySlot<DT> {
 }
 
 impl<DT: DataType> simple_api::SimpleRequesterAPI<DT> for SimpleQuerySlot<DT> {
-	fn pass_data(&mut self, params: &DT::Params, dirty_state: DirtyState, data: &DT::Data) {
-		self.passed.push_ref(params, dirty_state, data.clone());
+	fn pass_data(&mut self, passed: &[simple_api::PassDataArgs<'_, DT>]) {
+		for pass in passed {
+			self.passed.push_ref(pass.params, pass.dirty_state, pass.data.clone());
+		}
 	}
 
-	fn dirty_data(&mut self, params: &DT::Params, last_clean_tick: u64, _diff: Option<&DT::Diff>) {
-		record_dirtied(&mut self.dirtied, params, last_clean_tick);
+	fn dirty_data(&mut self, dirtied: &[simple_api::DirtyDataArgs<'_, DT>]) {
+		for dirty in dirtied {
+			record_dirtied(&mut self.dirtied, dirty.params, dirty.last_clean_tick);
+		}
 	}
 }
 
@@ -71,7 +75,7 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 		let (mut slots, mut requester) = dyn_params.get::<SimpleSlotDynParam<DT>>();
 		let mut slot_data = slots.get_mut(slot).expect("SimpleQuerySlot entity missing");
 		*slot_data.active.entry(params.clone()).or_default().entry(allowed_tick).or_default() += 1;
-		requester.request(slot, &Request::new(params.clone(), allowed_tick))
+		requester.request(slot, &[Request::new(params.clone(), allowed_tick)])[0].take()
 	}
 
 	fn release<K: ?Sized + 'static>(
@@ -83,7 +87,7 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 		let (mut slots, mut requester) = dyn_params.get::<SimpleSlotDynParam<DT>>();
 		let mut slot_data = slots.get_mut(slot).expect("SimpleQuerySlot entity missing");
 		release_hold(&mut slot_data.active, params, allowed_tick, |latest, oldest| {
-			requester.cancel(slot, params, latest, oldest);
+			requester.cancel(slot, &[simple_api::CancelArgs { params, latest, oldest }]);
 		});
 	}
 

@@ -11,6 +11,7 @@ use bevy::{
 };
 use bevy_trait_query::RegisterExt;
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use crate::{
 	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request,
@@ -1091,16 +1092,21 @@ where
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	fn cost(&self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, request: &Request<DT>) -> Option<f32> {
-		self.core.cost.eval(request)
+	fn cost(&self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, requests: &[Request<DT>]) -> SmallVec<[Option<f32>; 4]> {
+		requests.iter().map(|request| self.core.cost.eval(request)).collect()
 	}
 
-	fn request(&mut self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, stream_id: streaming_api::StreamId, request: Request<DT>) {
-		self.core.events.push(StreamEvent::Request(stream_id, request));
+	fn request(&mut self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, requests: &mut [Option<streaming_api::StreamRequestArgs<DT>>]) {
+		for req in requests {
+			let Some(streaming_api::StreamRequestArgs { stream_id, request }) = req.take() else { continue };
+			self.core.events.push(StreamEvent::Request(stream_id, request));
+		}
 	}
 
-	fn cancel(&mut self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, params: &DT::Params, latest: DirtyState, oldest: Option<u64>) {
-		self.core.events.push(StreamEvent::Cancel(params.clone(), latest, oldest));
+	fn cancel(&mut self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, cancels: &[streaming_api::CancelArgs<'_, DT>]) {
+		for cancel in cancels {
+			self.core.events.push(StreamEvent::Cancel(cancel.params.clone(), cancel.latest, cancel.oldest));
+		}
 	}
 }
 
@@ -1123,7 +1129,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 		&mut scratch,
 		|node| &node.core,
 		|node| &mut node.core,
-		|dirtier, p, tick| dirtier.mark_dirty(p, tick, None),
+		|dirtier, p, tick| dirtier.mark_dirty(&[streaming_api::DirtyDataArgs { params: p, last_clean_tick: tick, diff: None }]),
 	);
 }
 
@@ -1197,8 +1203,8 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 	let mut passer = params.p1();
 	for op in ops.drain(..) {
 		match op {
-			StreamPassOp::Push(stream_id, dirty, data) => passer.push(stream_id, dirty, data),
-			StreamPassOp::Finish(stream_id) => passer.finish(stream_id),
+			StreamPassOp::Push(stream_id, dirty_state, data) => passer.push(&mut [Some(streaming_api::StoragePushArgs { stream_id, dirty_state, data })]),
+			StreamPassOp::Finish(stream_id) => passer.finish(&[stream_id]),
 		}
 	}
 }

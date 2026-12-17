@@ -51,29 +51,36 @@ impl<DT: DataType> Default for StreamQuerySlot<DT> {
 }
 
 impl<DT: DataType> streaming_api::SimpleRequesterAPI<DT> for StreamQuerySlot<DT> {
-	fn push(&mut self, stream_id: streaming_api::StreamId, _params: &DT::Params, dirty_state: DirtyState, data: DT::Data) {
-		let Some(gathering) = self.in_flight.get_mut(&stream_id).filter(|g| !g.finished) else { return };
-		gathering.min_dirty = gathering.min_dirty.min(dirty_state);
-		gathering.parts.push(data);
+	fn push(&mut self, pushes: &mut [Option<streaming_api::PushArgs<'_, DT>>]) {
+		for push in pushes {
+			let Some(push) = push.take() else { continue };
+			let Some(gathering) = self.in_flight.get_mut(&push.stream_id).filter(|g| !g.finished) else { continue };
+			gathering.min_dirty = gathering.min_dirty.min(push.dirty_state);
+			gathering.parts.push(push.data);
+		}
 	}
 
-	fn finish(&mut self, stream_id: streaming_api::StreamId, _params: &DT::Params) {
-		let Some(gathering) = self.in_flight.get_mut(&stream_id).filter(|g| !g.finished) else { return };
-		gathering.finished = true;
-		self.finished.push(stream_id);
+	fn finish(&mut self, finishes: &[streaming_api::FinishArgs<'_, DT>]) {
+		for finish in finishes {
+			let Some(gathering) = self.in_flight.get_mut(&finish.stream_id).filter(|g| !g.finished) else { continue };
+			gathering.finished = true;
+			self.finished.push(finish.stream_id);
+		}
 	}
 
-	fn dirty_data(&mut self, params: &DT::Params, last_clean_tick: u64, _diff: Option<&DT::Diff>) {
-		if let Some(param_holds) = self.holds.get(params) {
-			for hold in param_holds.values() {
-				if let Some(stream_id) = hold.stream_id
-					&& let Some(gathering) = self.in_flight.get_mut(&stream_id)
-				{
-					gathering.min_dirty = gathering.min_dirty.min(DirtyState::Dirty { tick: last_clean_tick });
+	fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<'_, DT>]) {
+		for dirty in dirtied {
+			if let Some(param_holds) = self.holds.get(dirty.params) {
+				for hold in param_holds.values() {
+					if let Some(stream_id) = hold.stream_id
+						&& let Some(gathering) = self.in_flight.get_mut(&stream_id)
+					{
+						gathering.min_dirty = gathering.min_dirty.min(DirtyState::Dirty { tick: dirty.last_clean_tick });
+					}
 				}
 			}
+			record_dirtied(&mut self.dirtied, dirty.params, dirty.last_clean_tick);
 		}
-		record_dirtied(&mut self.dirtied, params, last_clean_tick);
 	}
 }
 
@@ -110,7 +117,7 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 		let hold = slot_data.holds.entry(params.clone()).or_default().entry(allowed_tick).or_default();
 		hold.refcount += 1;
 		if hold.stream_id.is_none() {
-			let stream_id = requester.request(Request::new(params.clone(), allowed_tick), slot);
+			let stream_id = requester.request(slot, &[Request::new(params.clone(), allowed_tick)])[0];
 			hold.stream_id = Some(stream_id);
 			slot_data.in_flight.insert(stream_id, StreamGathering {
 				params: params.clone(),
@@ -142,11 +149,11 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 		}
 		if param_holds.is_empty() {
 			slot_data.holds.remove(params);
-			requester.cancel(params, DirtyState::UpToDate, None, slot);
+			requester.cancel(slot, &[streaming_api::CancelArgs { params, latest: DirtyState::UpToDate, oldest: None }]);
 		} else {
 			for_each_unheld_range(param_holds.keys().copied(), DirtyState::UpToDate, None, |latest, oldest| {
 				if in_cancel_range(allowed_tick, latest, oldest) {
-					requester.cancel(params, latest, oldest, slot);
+					requester.cancel(slot, &[streaming_api::CancelArgs { params, latest, oldest }]);
 				}
 			});
 		}
@@ -186,7 +193,7 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 				}
 				out.push(gathering.params, gathering.min_dirty, gathering.parts);
 			} else if let Some(hold) = slot_data.holds.get_mut(&gathering.params).and_then(|m| m.get_mut(&gathering.allowed_tick)) {
-				let new_id = requester.request(Request::new(gathering.params.clone(), gathering.allowed_tick), slot);
+				let new_id = requester.request(slot, &[Request::new(gathering.params.clone(), gathering.allowed_tick)])[0];
 				hold.stream_id = Some(new_id);
 				slot_data.in_flight.insert(new_id, StreamGathering {
 					params: gathering.params,

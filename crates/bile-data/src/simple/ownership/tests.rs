@@ -1,10 +1,11 @@
 use bevy::{ecs::system::RunSystemOnce, prelude::*};
 use bevy_trait_query::RegisterExt;
 use rustc_hash::FxHashSet;
+use smallvec::SmallVec;
 
 use crate::{BileDataPlugin, DataType, DirtyState, Request};
-use super::super::api::{DataDirtier, DataPasser, Requester, RequesterAPI, SimpleFulfillerAPI, SimpleRequesterAPI};
-use super::api::{DataTransferer, SimpleOwnershipFulfillerAPI};
+use super::super::api::{CancelArgs, DataDirtier, DataPasser, DirtyDataArgs, PassDataArgs, Requester, RequesterAPI, SimpleFulfillerAPI, SimpleRequesterAPI, StoragePassDataArgs};
+use super::api::{DataTransferer, GainOwnershipArgs, SimpleOwnershipFulfillerAPI, TransferArgs};
 use super::storage::{BileAddOwnershipStorage, BileRegisterOwnershipFulfiller};
 
 const UP_TO_DATE: DirtyState = DirtyState::UpToDate;
@@ -69,39 +70,53 @@ impl Owner {
 }
 
 impl SimpleFulfillerAPI<Chunk> for Owner {
-	fn cost(&self, request: &Request<Chunk>) -> Option<f32> {
-		self.owns(request.params).then_some(1.0)
+	fn cost(&self, requests: &[Request<Chunk>]) -> SmallVec<[Option<f32>; 4]> {
+		requests.iter().map(|request| self.owns(request.params).then_some(1.0)).collect()
 	}
-	fn request(&mut self, request: Request<Chunk>) {
-		self.requests.push((request.params, request.allowed_tick));
+	fn request(&mut self, requests: &mut [Option<Request<Chunk>>]) {
+		for request in requests {
+			let Some(request) = request.take() else { continue; };
+			self.requests.push((request.params, request.allowed_tick));
+		}
 	}
-	fn cancel(&mut self, params: &u32, latest: DirtyState, oldest: Option<u64>) {
-		self.cancels.push((*params, latest, oldest));
+	fn cancel(&mut self, cancels: &[CancelArgs<'_, Chunk>]) {
+		for cancel in cancels {
+			self.cancels.push((*cancel.params, cancel.latest, cancel.oldest));
+		}
 	}
 }
 
 impl SimpleOwnershipFulfillerAPI<Chunk> for Owner {
-	fn lose_ownership(&mut self, params: &u32) {
-		self.owned.remove(params);
-		self.disowned.insert(*params);
-		self.events.push(format!("lose {params}"));
+	fn lose_ownership(&mut self, params: &[&u32]) {
+		for &params in params {
+			self.owned.remove(params);
+			self.disowned.insert(*params);
+			self.events.push(format!("lose {params}"));
+		}
 	}
-	fn gain_ownership(&mut self, params: &u32, dirty_state: DirtyState, data: Option<u32>) {
-		self.disowned.remove(params);
-		self.owned.insert(*params);
-		self.events.push(format!("gain {params} {dirty_state:?} {data:?}"));
-		let _ = self.gain_immediately;
+	fn gain_ownership(&mut self, gains: &mut [Option<GainOwnershipArgs<Chunk>>]) {
+		for gain in gains {
+			let Some(GainOwnershipArgs { params, dirty_state, data }) = gain.take() else { continue; };
+			self.disowned.remove(&params);
+			self.owned.insert(params);
+			self.events.push(format!("gain {params} {dirty_state:?} {data:?}"));
+			let _ = self.gain_immediately;
+		}
 	}
 }
 
 #[derive(Component, Default)]
 struct Consumer(Vec<String>);
 impl SimpleRequesterAPI<Chunk> for Consumer {
-	fn pass_data(&mut self, params: &u32, dirty_state: DirtyState, data: &u32) {
-		self.0.push(format!("pass {params} {dirty_state:?} {data}"));
+	fn pass_data(&mut self, passed: &[PassDataArgs<'_, Chunk>]) {
+		for pass in passed {
+			self.0.push(format!("pass {} {:?} {}", pass.params, pass.dirty_state, pass.data));
+		}
 	}
-	fn dirty_data(&mut self, params: &u32, last_clean_tick: u64, diff: Option<&u32>) {
-		self.0.push(format!("dirty {params} {last_clean_tick} {diff:?}"));
+	fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<'_, Chunk>]) {
+		for dirty in dirtied {
+			self.0.push(format!("dirty {} {} {:?}", dirty.params, dirty.last_clean_tick, dirty.diff));
+		}
 	}
 }
 
@@ -115,20 +130,20 @@ fn chunk_app() -> App {
 }
 
 fn request(app: &mut App, node: Entity, params: u32, allowed_tick: DirtyState) -> Option<(u32, DirtyState)> {
-	app.world_mut().run_system_once(move |mut requester: Requester<Chunk>| requester.request(node, &Request::new(params, allowed_tick))).unwrap()
+	app.world_mut().run_system_once(move |mut requester: Requester<Chunk>| requester.request(node, &[Request::new(params, allowed_tick)])[0]).unwrap()
 }
 fn cancel(app: &mut App, node: Entity, params: u32, latest: DirtyState, oldest: Option<u64>) {
-	app.world_mut().run_system_once(move |mut requester: Requester<Chunk>| requester.cancel(node, &params, latest, oldest)).unwrap()
+	app.world_mut().run_system_once(move |mut requester: Requester<Chunk>| requester.cancel(node, &[CancelArgs { params: &params, latest, oldest }])).unwrap()
 }
 fn pass(app: &mut App, source: Entity, params: u32, dirty_state: DirtyState, data: u32) {
-	app.world_mut().run_system_once(move |mut passer: DataPasser<Chunk>| passer.pass_data(source, &params, dirty_state, data)).unwrap();
+	app.world_mut().run_system_once(move |mut passer: DataPasser<Chunk>| passer.pass_data(&mut [Some(StoragePassDataArgs { fulfiller: source, params: &params, dirty_state, data })])).unwrap();
 	app.world_mut().run_system_once(super::storage::finish_transfers::<Chunk>).unwrap();
 }
 fn transfer(app: &mut App, to: Entity, params: u32) {
-	app.world_mut().run_system_once(move |mut transferer: DataTransferer<Chunk>| transferer.transfer(to, params)).unwrap()
+	app.world_mut().run_system_once(move |mut transferer: DataTransferer<Chunk>| transferer.transfer(&mut [Some(TransferArgs { to, params })])).unwrap()
 }
 fn mark_dirty(app: &mut App, params: u32, last_clean_tick: u64, diff: Option<u32>) {
-	app.world_mut().run_system_once(move |mut dirtier: DataDirtier<Chunk>| dirtier.mark_dirty(&params, last_clean_tick, diff.as_ref())).unwrap()
+	app.world_mut().run_system_once(move |mut dirtier: DataDirtier<Chunk>| dirtier.mark_dirty(&[DirtyDataArgs { params: &params, last_clean_tick, diff: diff.as_ref() }])).unwrap()
 }
 fn owner(app: &App, node: Entity) -> &Owner {
 	app.world().get::<Owner>(node).unwrap()

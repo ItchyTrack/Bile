@@ -9,18 +9,19 @@ use bile_data::{
 	dyn_system_params::{DynParam, RegisterDynParam},
 	simple::{
 		self,
-		api::{DynFulfillerParams, FulfillerAPI, FulfillerParams},
-		diff::{BileRegisterDiff, DiffApplyingNode},
+		api::{CancelArgs as SimpleCancelArgs, DynFulfillerParams, FulfillerAPI, FulfillerParams, StoragePassDataArgs},
+		diff::{BileRegisterDiff, DiffApplyingNode, DiffApplyArgs, DiffCostArgs},
 	},
 	streaming::{
-		api::{DynRequesterParams, Requester, RequesterAPI, RequesterParams, StreamId},
-		gather::{self, BileRegisterGather, ProducingNodeAPI},
+		api::{CancelArgs as StreamingCancelArgs, DirtyDataArgs as StreamingDirtyDataArgs, DynRequesterParams, FinishArgs, PushArgs, Requester, RequesterAPI, RequesterParams, StreamId, StreamRequestArgs},
+		gather::{self, BileRegisterGather, GatherFinishArgs, ProducingNodeAPI},
 		storage::BileAddStreamingStorage,
 	},
 };
 use bile_math::NonZeroRegion;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 
 use crate::{DerivedNodeBounds, NodeBounds, RootSceneBvh, update_scene_bvhs};
 
@@ -127,12 +128,16 @@ struct EmptyNodeBoundsProducer {
 }
 
 impl ProducingNodeAPI<NodeBoundsParts> for EmptyNodeBoundsProducer {
-	fn request(&mut self, stream_id: StreamId, request: Request<NodeBoundsParts>) {
-		self.pending.push((stream_id, request.params, request.allowed_tick));
+	fn request(&mut self, requests: &[StreamRequestArgs<NodeBoundsParts>]) {
+		for req in requests {
+			self.pending.push((req.stream_id, req.request.params, req.request.allowed_tick));
+		}
 	}
 
-	fn cancel(&mut self, id: &SceneNodeId, latest: DirtyState, oldest: Option<u64>) {
-		self.pending.retain(|&(_, pending_id, allowed)| pending_id != *id || !in_cancel_range(allowed, latest, oldest));
+	fn cancel(&mut self, cancels: &[StreamingCancelArgs<'_, NodeBoundsParts>]) {
+		for cancel in cancels {
+			self.pending.retain(|&(_, pending_id, allowed)| pending_id != *cancel.params || !in_cancel_range(allowed, cancel.latest, cancel.oldest));
+		}
 	}
 }
 
@@ -142,7 +147,7 @@ fn pass_empty_node_bounds_parts(
 ) {
 	let (entity, mut producer) = producer.into_inner();
 	for (stream_id, id, _) in std::mem::take(&mut producer.pending) {
-		passer.finish(entity, stream_id, &id);
+		passer.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &id }]);
 	}
 }
 
@@ -193,55 +198,68 @@ impl DynParam<RequesterParams<NodeBoundsParts>> for MergerRequesterParams {
 }
 
 impl FulfillerAPI<NodeBoundsData> for LeafNodeBoundsMerger {
-	fn cost(&self, _fulfiller_params: &mut DynFulfillerParams<NodeBoundsData>, _request: &Request<NodeBoundsData>) -> Option<f32> {
-		Some(1.0)
+	fn cost(&self, _fulfiller_params: &mut DynFulfillerParams<NodeBoundsData>, requests: &[Request<NodeBoundsData>]) -> SmallVec<[Option<f32>; 4]> {
+		smallvec::smallvec![Some(1.0); requests.len()]
 	}
 
-	fn request(&mut self, fulfiller_params: &mut DynFulfillerParams<NodeBoundsData>, request: Request<NodeBoundsData>) {
-		let id = request.params;
+	fn request(&mut self, fulfiller_params: &mut DynFulfillerParams<NodeBoundsData>, requests: &mut [Option<Request<NodeBoundsData>>]) {
 		let mut requester = fulfiller_params.get::<MergerFulfillerParams>();
-		if self.gathering.remove(&id).is_some() {
-			requester.cancel(&id, DirtyState::UpToDate, None, self.self_entity);
+		for request in requests {
+			let Some(request) = request.take() else { continue };
+			let id = request.params;
+			if self.gathering.remove(&id).is_some() {
+				requester.cancel(self.self_entity, &[StreamingCancelArgs { params: &id, latest: DirtyState::UpToDate, oldest: None }]);
+			}
+			self.wanted.insert(id, request.allowed_tick);
+			let stream = requester.request(self.self_entity, &[Request::new(id, DirtyState::UpToDate)])[0];
+			self.gathering.insert(id, PartGathering {
+				stream,
+				merged: None,
+				stale: false,
+				finished: false,
+				delivered: false,
+			});
 		}
-		self.wanted.insert(id, request.allowed_tick);
-		let stream = requester.request(Request::new(id, DirtyState::UpToDate), self.self_entity);
-		self.gathering.insert(id, PartGathering {
-			stream,
-			merged: None,
-			stale: false,
-			finished: false,
-			delivered: false,
-		});
 	}
 
-	fn cancel(&mut self, fulfiller_params: &mut DynFulfillerParams<NodeBoundsData>, id: &SceneNodeId, latest: DirtyState, oldest: Option<u64>) {
-		if self.wanted.get(id).is_some_and(|&allowed| in_cancel_range(allowed, latest, oldest)) {
-			self.wanted.remove(id);
-		}
-		if !self.wanted.contains_key(id) && in_cancel_range(DirtyState::UpToDate, latest, oldest) {
-			if self.gathering.remove(id).is_some() {
-				fulfiller_params
-					.get::<MergerFulfillerParams>()
-					.cancel(id, DirtyState::UpToDate, None, self.self_entity);
+	fn cancel(&mut self, fulfiller_params: &mut DynFulfillerParams<NodeBoundsData>, cancels: &[SimpleCancelArgs<'_, NodeBoundsData>]) {
+		for &SimpleCancelArgs { params: id, latest, oldest } in cancels {
+			if self.wanted.get(id).is_some_and(|&allowed| in_cancel_range(allowed, latest, oldest)) {
+				self.wanted.remove(id);
 			}
-			self.needs_restart.retain(|pending| pending != id);
+			if !self.wanted.contains_key(id) && in_cancel_range(DirtyState::UpToDate, latest, oldest) {
+				if self.gathering.remove(id).is_some() {
+					fulfiller_params
+						.get::<MergerFulfillerParams>()
+						.cancel(self.self_entity, &[StreamingCancelArgs { params: id, latest: DirtyState::UpToDate, oldest: None }]);
+				}
+				self.needs_restart.retain(|pending| pending != id);
+			}
 		}
 	}
 }
 
 impl DiffApplyingNode<NodeBoundsData> for LeafNodeBoundsMerger {
-	fn diff_cost(&self, _request: &Request<NodeBoundsData>, _diffs: &[NonZeroRegion]) -> Option<f32> {
-		Some(0.5)
+	fn diff_cost(&self, requests: &[DiffCostArgs<'_, NodeBoundsData>]) -> SmallVec<[Option<f32>; 4]> {
+		smallvec::smallvec![Some(0.5); requests.len()]
 	}
 
-	fn apply(&mut self, _id: &SceneNodeId, data: &mut Option<NodeBounds>, diffs: Vec<NonZeroRegion>) -> bool {
-		for region in diffs {
-			match data {
-				Some(bounds) => { bounds.expand(region); }
-				None => *data = Some(NodeBounds::new(region)),
+	fn apply(&mut self, requests: &mut [Option<DiffApplyArgs<'_, NodeBoundsData>>]) -> SmallVec<[bool; 4]> {
+		let mut out = SmallVec::with_capacity(requests.len());
+		for req in requests {
+			let Some(DiffApplyArgs { data, diffs, .. }) = req.take() else {
+				out.push(false);
+				continue;
+			};
+			for region in diffs {
+				match data {
+					Some(bounds) => { bounds.expand(region); }
+					None => *data = Some(NodeBounds::new(region)),
+				}
 			}
+			out.push(true);
 		}
-		true
+		out
 	}
 }
 
@@ -249,54 +267,61 @@ impl RequesterAPI<NodeBoundsParts> for LeafNodeBoundsMerger {
 	fn push(
 		&mut self,
 		_requester_params: &mut DynRequesterParams<NodeBoundsParts>,
-		stream_id: StreamId,
-		id: &SceneNodeId,
-		dirty_state: DirtyState,
-		region: NonZeroRegion,
+		pushes: &mut [Option<PushArgs<'_, NodeBoundsParts>>],
 	) {
-		let Some(gathering) = self.gathering.get_mut(id).filter(|g| g.stream == stream_id && !g.finished) else { return };
-		gathering.stale |= dirty_state != DirtyState::UpToDate;
-		gathering.merged = Some(match gathering.merged {
-			Some(merged) => NodeBounds::union_region(merged, region),
-			None => region,
-		});
+		for push in pushes {
+			let Some(PushArgs { stream_id, params: id, dirty_state, data: region }) = push.take() else { continue };
+			let Some(gathering) = self.gathering.get_mut(id).filter(|g| g.stream == stream_id && !g.finished) else { continue };
+			gathering.stale |= dirty_state != DirtyState::UpToDate;
+			gathering.merged = Some(match gathering.merged {
+				Some(merged) => NodeBounds::union_region(merged, region),
+				None => region,
+			});
+		}
 	}
 
-	fn finish(&mut self, requester_params: &mut DynRequesterParams<NodeBoundsParts>, stream_id: StreamId, id: &SceneNodeId) {
-		let Some(gathering) = self.gathering.get_mut(id).filter(|g| g.stream == stream_id && !g.finished) else { return };
-		gathering.finished = true;
-		if gathering.stale {
-			self.needs_restart.push(*id);
-			return;
-		}
-		gathering.delivered = true;
-		let merged = gathering.merged.map(NodeBounds::new);
-		if self.wanted.remove(id).is_some() {
-			requester_params
-				.get::<MergerRequesterParams>()
-				.p0()
-				.pass_data(self.self_entity, id, DirtyState::UpToDate, merged);
+	fn finish(&mut self, requester_params: &mut DynRequesterParams<NodeBoundsParts>, finishes: &[FinishArgs<'_, NodeBoundsParts>]) {
+		for &FinishArgs { stream_id, params: id } in finishes {
+			let Some(gathering) = self.gathering.get_mut(id).filter(|g| g.stream == stream_id && !g.finished) else { continue };
+			gathering.finished = true;
+			if gathering.stale {
+				self.needs_restart.push(*id);
+				continue;
+			}
+			gathering.delivered = true;
+			let merged = gathering.merged.map(NodeBounds::new);
+			if self.wanted.remove(id).is_some() {
+				requester_params
+					.get::<MergerRequesterParams>()
+					.p0()
+					.pass_data(&mut [Some(StoragePassDataArgs {
+						fulfiller: self.self_entity,
+						params: id,
+						dirty_state: DirtyState::UpToDate,
+						data: merged,
+					})]);
+			}
 		}
 	}
 
 	fn dirty_data(
 		&mut self,
 		requester_params: &mut DynRequesterParams<NodeBoundsParts>,
-		id: &SceneNodeId,
-		last_clean_tick: u64,
-		diff: Option<&NonZeroRegion>,
+		dirtied: &[StreamingDirtyDataArgs<'_, NodeBoundsParts>],
 	) {
-		let Some(gathering) = self.gathering.get_mut(id) else { return };
-		if gathering.delivered {
-			if diff.is_none() {
+		for &StreamingDirtyDataArgs { params: id, last_clean_tick, diff } in dirtied {
+			let Some(gathering) = self.gathering.get_mut(id) else { continue };
+			if gathering.delivered {
+				if diff.is_none() {
+					gathering.stale = true;
+				}
+				requester_params
+					.get::<MergerRequesterParams>()
+					.p1()
+					.mark_dirty(&[simple::api::DirtyDataArgs { params: id, last_clean_tick, diff }]);
+			} else {
 				gathering.stale = true;
 			}
-			requester_params
-				.get::<MergerRequesterParams>()
-				.p1()
-				.mark_dirty(id, last_clean_tick, diff);
-		} else {
-			gathering.stale = true;
 		}
 	}
 }
@@ -309,9 +334,9 @@ fn restart_stale_leaf_bounds(
 	for id in std::mem::take(&mut merger.needs_restart) {
 		if !merger.wanted.contains_key(&id) { continue; }
 		if merger.gathering.remove(&id).is_some() {
-			requester.cancel(&id, DirtyState::UpToDate, None, merger.self_entity);
+			requester.cancel(merger.self_entity, &[StreamingCancelArgs { params: &id, latest: DirtyState::UpToDate, oldest: None }]);
 		}
-		let stream = requester.request(Request::new(id, DirtyState::UpToDate), merger.self_entity);
+		let stream = requester.request(merger.self_entity, &[Request::new(id, DirtyState::UpToDate)])[0];
 		merger.gathering.insert(id, PartGathering {
 			stream,
 			merged: None,

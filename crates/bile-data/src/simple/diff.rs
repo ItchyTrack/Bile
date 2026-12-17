@@ -1,12 +1,13 @@
-use std::{marker::PhantomData};
+use std::marker::PhantomData;
 
 use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
 use bevy_trait_query::{One, RegisterExt};
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use tracy_client::span;
 
 use crate::{DirtyState, cancel_range::in_cancel_range, dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam}, setup::{DataType, Request}};
-use super::api::{DynStorageFulfillerParams, StorageFulfillerAPI};
+use super::api::{CancelArgs, DynStorageFulfillerParams, StorageFulfillerAPI, StoragePassDataArgs};
 
 // ============================ Diff Fulfiller API ============================
 
@@ -18,6 +19,17 @@ impl<DT: DataType> Default for DiffFulfillerParams<DT> {
 
 pub type DynDiffFulfillerParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, DiffFulfillerParams<DT>>;
 
+pub struct DiffCostArgs<'a, DT: DataType> {
+	pub request: &'a Request<DT>,
+	pub diffs: &'a [DT::Diff],
+}
+
+pub struct DiffRequestArgs<DT: DataType> {
+	pub request: Request<DT>,
+	pub data: DT::Data,
+	pub diffs: SmallVec<[DT::Diff; 1]>,
+}
+
 // The diffs are the first dirties the stored data lacks, whole ticks up to the first dirty without a diff.
 // A storage that keeps them asks these next to the fulfillers, with the out of date data.
 #[bevy_trait_query::queryable]
@@ -25,33 +37,34 @@ pub trait DiffFulfillerAPI<DT: DataType> {
 	fn cost(
 		&self,
 		fulfiller_params: &mut DynDiffFulfillerParams<DT>,
-		request: &Request<DT>,
-		diffs: &[DT::Diff],
-	) -> Option<f32>; // None if the diffs can not be applied
+		requests: &[DiffCostArgs<'_, DT>],
+	) -> SmallVec<[Option<f32>; 4]>; // None if the diffs can not be applied
 	// Returns the data with the diffs applied, or None and it is passed later
 	fn request(
 		&mut self,
 		fulfiller_params: &mut DynDiffFulfillerParams<DT>,
-		request: Request<DT>,
-		data: DT::Data,
-		diffs: Vec<DT::Diff>,
-	) -> Option<DT::Data>;
+		requests: &mut [Option<DiffRequestArgs<DT>>],
+	) -> SmallVec<[Option<DT::Data>; 1]>;
 	fn cancel(
 		&mut self,
 		fulfiller_params: &mut DynDiffFulfillerParams<DT>,
-		params: &DT::Params,
-		latest: DirtyState,
-		oldest: Option<u64>, // None if everything before latest
+		cancels: &[CancelArgs<'_, DT>],
 	);
 }
 
 // ============================ Diff Applying API ============================
 
+pub struct DiffApplyArgs<'a, DT: DataType> {
+	pub params: &'a DT::Params,
+	pub data: &'a mut DT::Data,
+	pub diffs: SmallVec<[DT::Diff; 1]>,
+}
+
 #[bevy_trait_query::queryable]
 pub trait DiffApplyingNode<DT: DataType> {
-	fn diff_cost(&self, request: &Request<DT>, diffs: &[DT::Diff]) -> Option<f32>; // None if the node can not apply the diffs
+	fn diff_cost(&self, requests: &[DiffCostArgs<'_, DT>]) -> SmallVec<[Option<f32>; 4]>; // None if the node can not apply the diffs
 	// Edit the data and return true, or return false and pass the new data later.
-	fn apply(&mut self, params: &DT::Params, data: &mut DT::Data, diffs: Vec<DT::Diff>) -> bool;
+	fn apply(&mut self, requests: &mut [Option<DiffApplyArgs<'_, DT>>]) -> SmallVec<[bool; 4]>;
 }
 
 pub type DiffApplyingNodes<'w, 's, DT> = Query<'w, 's, (One<&'static mut dyn DiffApplyingNode<DT>>, Entity)>;
@@ -78,7 +91,7 @@ impl<DT: DataType> DiffFulfiller<DT> {
 		diff_applying_nodes.iter().filter(|(_, entity)| applying.is_none_or(|applying| !applying.contains_key(entity)))
 			.filter_map(|(node, entity)| {
 				let _zone = span!("node_cost");
-				Some((node.diff_cost(request, diffs)?, entity))
+				Some((node.diff_cost(&[DiffCostArgs { request, diffs }])[0]?, entity))
 			}).min_by(|a, b| a.0.total_cmp(&b.0))
 	}
 	// If the node was asked for the data and that was not cancelled
@@ -94,41 +107,61 @@ impl<DT: DataType> DiffFulfillerAPI<DT> for DiffFulfiller<DT> {
 	fn cost(
 		&self,
 		fulfiller_params: &mut DynDiffFulfillerParams<DT>,
-		request: &Request<DT>,
-		diffs: &[DT::Diff],
-	) -> Option<f32> {
-		self.best_node(&fulfiller_params.get::<DiffFulfillerSystemParams<DT>>(), request, diffs).map(|(cost, _)| cost)
+		requests: &[DiffCostArgs<'_, DT>],
+	) -> SmallVec<[Option<f32>; 4]> {
+		let nodes = fulfiller_params.get::<DiffFulfillerSystemParams<DT>>();
+		requests.iter().map(|req| self.best_node(&nodes, req.request, req.diffs).map(|(cost, _)| cost)).collect()
 	}
 
 	fn request(
 		&mut self,
 		fulfiller_params: &mut DynDiffFulfillerParams<DT>,
-		request: Request<DT>,
-		mut data: DT::Data,
-		diffs: Vec<DT::Diff>,
-	) -> Option<DT::Data> {
+		requests: &mut [Option<DiffRequestArgs<DT>>],
+	) -> SmallVec<[Option<DT::Data>; 1]> {
 		let mut diff_applying_nodes = fulfiller_params.get::<DiffFulfillerSystemParams<DT>>();
-		let (_, entity) = self.best_node(&diff_applying_nodes, &request, &diffs)?;
-		if diff_applying_nodes.get_mut(entity).expect("It was just found").0.apply(&request.params, &mut data, diffs) { return Some(data); }
-		self.applying.entry(request.params).or_default().insert(entity, Some(request.allowed_tick));
-		None
+		let mut out = SmallVec::with_capacity(requests.len());
+		for req in requests {
+			let Some(DiffRequestArgs { request, mut data, diffs }) = req.take() else {
+				out.push(None);
+				continue;
+			};
+			let Some((_, entity)) = self.best_node(&diff_applying_nodes, &request, &diffs) else {
+				out.push(None);
+				continue;
+			};
+			let applied = diff_applying_nodes.get_mut(entity).expect("It was just found").0
+				.apply(&mut [Some(DiffApplyArgs { params: &request.params, data: &mut data, diffs })])[0];
+			if applied {
+				out.push(Some(data));
+			} else {
+				self.applying.entry(request.params).or_default().insert(entity, Some(request.allowed_tick));
+				out.push(None);
+			}
+		}
+		out
 	}
 
 	fn cancel(
 		&mut self,
 		_fulfiller_params: &mut DynDiffFulfillerParams<DT>,
-		params: &DT::Params,
-		latest: DirtyState,
-		oldest: Option<u64>, // None if everything before latest
+		cancels: &[CancelArgs<'_, DT>],
 	) {
-		// A node can not be told to stop. So it is not asked again until it passes its data, which is dropped then.
-		for wanted in self.applying.get_mut(params).into_iter().flat_map(FxHashMap::values_mut) {
-			if wanted.is_some_and(|wanted| in_cancel_range(wanted, latest, oldest)) { *wanted = None; }
+		for cancel in cancels {
+			// A node can not be told to stop. So it is not asked again until it passes its data, which is dropped then.
+			for wanted in self.applying.get_mut(cancel.params).into_iter().flat_map(FxHashMap::values_mut) {
+				if wanted.is_some_and(|wanted| in_cancel_range(wanted, cancel.latest, cancel.oldest)) { *wanted = None; }
+			}
 		}
 	}
 }
 
 // ============================ Data Passer ============================
+
+pub struct DiffPassDataArgs<'a, DT: DataType> {
+	pub source_entity: Entity,
+	pub params: &'a DT::Params,
+	pub data: DT::Data,
+}
 
 #[derive(SystemParam)]
 pub struct DataPasser<'w, 's, DT: DataType> {
@@ -139,10 +172,21 @@ pub struct DataPasser<'w, 's, DT: DataType> {
 
 impl<DT: DataType> DataPasser<'_, '_, DT> {
 	// A diff applying node passes the data it did not apply the diffs to right away
-	pub fn pass_data(&mut self, source_entity: Entity, params: &DT::Params, data: DT::Data) {
-		if !self.diff_fulfiller.applied(source_entity, params) { return; }
-		// The storage knows the state from the dirties it gave, this one means nothing
-		self.storage.pass_data(&mut self.storage_params, self.diff_fulfiller.this_entity, params, DirtyState::Dirty { tick: 0 }, data);
+	pub fn pass_data(&mut self, passes: &mut [Option<DiffPassDataArgs<'_, DT>>]) {
+		for pass in passes {
+			let Some(pass) = pass.take() else { continue; };
+			if !self.diff_fulfiller.applied(pass.source_entity, pass.params) { continue; }
+			// The storage knows the state from the dirties it gave, this one means nothing
+			self.storage.pass_data(
+				&mut self.storage_params,
+				&mut [Some(StoragePassDataArgs {
+					fulfiller: self.diff_fulfiller.this_entity,
+					params: pass.params,
+					dirty_state: DirtyState::Dirty { tick: 0 },
+					data: pass.data,
+				})],
+			);
+		}
 	}
 }
 
