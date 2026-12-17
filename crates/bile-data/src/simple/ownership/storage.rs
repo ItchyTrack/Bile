@@ -445,7 +445,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 	) -> SmallVec<[Option<(DT::Data, DirtyState)>; 1]> {
 		let _zone = span!("simple::ownership::Storage::request");
 		let mut fulfillers = storage_params.get::<StorageRequesterSystemParams<DT>>();
-		let mut out = SmallVec::with_capacity(requests.len());
+		let mut out: SmallVec<[Option<(DT::Data, DirtyState)>; 1]> = SmallVec::with_capacity(requests.len());
 		out.resize_with(requests.len(), || None);
 
 		let mut transfer_probe_indices: SmallVec<[usize; 4]> = SmallVec::new();

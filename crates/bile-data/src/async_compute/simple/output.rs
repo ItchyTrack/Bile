@@ -435,6 +435,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 			.map(|(out_params, tick)| simple_api::DirtyDataArgs { params: out_params, last_clean_tick: *tick, diff: None })
 			.collect();
 		dirtier.mark_dirty(&dirtied);
+		drop(dirtied);
 		to_mark_dirty.clear();
 	}
 }
@@ -1009,6 +1010,7 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 		.collect();
 	let mut passer = params.p1();
 	passer.pass_data(&mut batch);
+	drop(batch);
 	to_pass_meta.clear();
 	to_pass_data.clear();
 }

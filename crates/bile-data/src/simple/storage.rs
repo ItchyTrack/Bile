@@ -601,7 +601,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		requests: &[Request<DT>],
 	) -> SmallVec<[Option<(DT::Data, DirtyState)>; 1]> {
 		let _zone = span!("simple::StorageRequesterAPI::request");
-		let mut out = SmallVec::with_capacity(requests.len());
+		let mut out: SmallVec<[Option<(DT::Data, DirtyState)>; 1]> = SmallVec::with_capacity(requests.len());
 		out.resize_with(requests.len(), || None);
 		let mut misses = MissBatch::default();
 

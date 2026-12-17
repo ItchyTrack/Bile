@@ -264,7 +264,10 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 			let requester = group[0].0;
 			let Ok(mut requester_api) = requester_apis.get_mut(requester) else { continue; };
 			send_batch.clear();
-			send_batch.extend(group.iter().map(|&(_, idx)| dirtied[idx]));
+			send_batch.extend(group.iter().map(|&(_, idx)| {
+				let d = &dirtied[idx];
+				DirtyDataArgs { params: d.params, last_clean_tick: d.last_clean_tick, diff: d.diff }
+			}));
 			requester_api.dirty_data(&mut requester_params, &send_batch);
 		}
 	}

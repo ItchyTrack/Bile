@@ -125,7 +125,10 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 			let entity = group[0].0;
 			let Ok((_, mut node)) = producing_nodes.get_mut(entity) else { continue; };
 			node_cancels.clear();
-			node_cancels.extend(group.iter().map(|&(_, idx)| cancels[idx]));
+			node_cancels.extend(group.iter().map(|&(_, idx)| {
+				let c = &cancels[idx];
+				CancelArgs { params: c.params, latest: c.latest, oldest: c.oldest }
+			}));
 			node.cancel(&node_cancels);
 		}
 	}

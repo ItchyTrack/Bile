@@ -218,7 +218,7 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 		requester: Entity,
 		requests: &[Request<DT>],
 	) -> SmallVec<[Option<(DT::Data, DirtyState)>; 1]> {
-		let mut out = SmallVec::with_capacity(requests.len());
+		let mut out: SmallVec<[Option<(DT::Data, DirtyState)>; 1]> = SmallVec::with_capacity(requests.len());
 		out.resize_with(requests.len(), || None);
 		let (mut fulfillers, components) = storage_params.get::<ComponentRequesterSystemParams<DT>>();
 		let mut misses = MissBatch::default();
