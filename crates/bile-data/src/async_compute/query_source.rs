@@ -2,6 +2,7 @@ use std::{any::TypeId, hash::Hash, marker::PhantomData};
 
 use bevy::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use crate::{
 	DirtyState,
@@ -41,21 +42,19 @@ pub trait QuerySource: Send + Sync + 'static {
 
 	fn register_and_spawn_slot<K: ?Sized + 'static>(app: &mut App) -> Entity;
 
-	/// Acquires a hold on `(params, allowed_tick)` for this slot and issues any upstream request.
-	/// Returns `Some((output, dirty_state))` immediately if available synchronously.
+	/// Acquires holds on `(params, allowed_tick)` for this slot and issues any upstream requests in bulk.
+	/// Returns `Some((output, dirty_state))` per entry where available synchronously.
 	fn acquire<K: ?Sized + 'static>(
 		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
-		params: &Self::Params,
-		allowed_tick: DirtyState,
-	) -> Option<(Self::Output, DirtyState)>;
+		requests: &[(&Self::Params, DirtyState)],
+	) -> SmallVec<[Option<(Self::Output, DirtyState)>; 1]>;
 
-	/// Releases one hold on `(params, allowed_tick)` for this slot, cancelling upstream when unheld.
+	/// Releases holds on `(params, allowed_tick)` for this slot, cancelling upstream in bulk when unheld.
 	fn release<K: ?Sized + 'static>(
 		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
-		params: &Self::Params,
-		allowed_tick: DirtyState,
+		releases: &[(&Self::Params, DirtyState)],
 	);
 
 	/// Drains newly reported dirty notifications for this slot (minimum clean tick per dependency param).

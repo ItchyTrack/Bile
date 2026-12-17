@@ -3,6 +3,7 @@ use std::marker::PhantomData;
 use bevy::prelude::*;
 use bevy_trait_query::RegisterExt;
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 use crate::{
 	DataType, DirtyState, Request,
@@ -69,26 +70,36 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 	fn acquire<K: ?Sized + 'static>(
 		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
-		params: &Self::Params,
-		allowed_tick: DirtyState,
-	) -> Option<(Self::Output, DirtyState)> {
+		requests: &[(&Self::Params, DirtyState)],
+	) -> SmallVec<[Option<(Self::Output, DirtyState)>; 1]> {
+		if requests.is_empty() { return SmallVec::new(); }
 		let (mut slots, mut requester) = dyn_params.get::<SimpleSlotDynParam<DT>>();
 		let mut slot_data = slots.get_mut(slot).expect("SimpleQuerySlot entity missing");
-		*slot_data.active.entry(params.clone()).or_default().entry(allowed_tick).or_default() += 1;
-		requester.request(slot, &[Request::new(params.clone(), allowed_tick)])[0].take()
+		let mut reqs: SmallVec<[Request<DT>; 8]> = SmallVec::with_capacity(requests.len());
+		for &(params, allowed_tick) in requests {
+			*slot_data.active.entry(params.clone()).or_default().entry(allowed_tick).or_default() += 1;
+			reqs.push(Request::new(params.clone(), allowed_tick));
+		}
+		requester.request(slot, &reqs)
 	}
 
 	fn release<K: ?Sized + 'static>(
 		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
-		params: &Self::Params,
-		allowed_tick: DirtyState,
+		releases: &[(&Self::Params, DirtyState)],
 	) {
+		if releases.is_empty() { return; }
 		let (mut slots, mut requester) = dyn_params.get::<SimpleSlotDynParam<DT>>();
 		let mut slot_data = slots.get_mut(slot).expect("SimpleQuerySlot entity missing");
-		release_hold(&mut slot_data.active, params, allowed_tick, |latest, oldest| {
-			requester.cancel(slot, &[simple_api::CancelArgs { params, latest, oldest }]);
-		});
+		let mut cancels: SmallVec<[simple_api::CancelArgs<'_, DT>; 8]> = SmallVec::new();
+		for &(params, allowed_tick) in releases {
+			release_hold(&mut slot_data.active, params, allowed_tick, |latest, oldest| {
+				cancels.push(simple_api::CancelArgs { params, latest, oldest });
+			});
+		}
+		if !cancels.is_empty() {
+			requester.cancel(slot, &cancels);
+		}
 	}
 
 	fn drain_dirtied<K: ?Sized + 'static>(

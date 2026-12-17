@@ -72,12 +72,16 @@ pub fn modify_tile_classes(
 	mut ready_messages: MessageWriter<TileClassReady>,
 	mut added_classes: Local<Vec<ComponentId>>,
 	mut removed_classes: Local<Vec<ComponentId>>,
+	mut key_removals: Local<Vec<TileKey>>,
+	mut key_insertions: Local<Vec<(TileKey, Entity)>>,
 ) {
 	for (instances_entity, mut tile_instance) in &mut tile_instances {
 		if tile_instance.tile_class_additions.is_empty() && tile_instance.added_classes.is_empty() {
 			continue;
 		}
 		let tile_instance = &mut *tile_instance;
+		key_removals.clear();
+		key_insertions.clear();
 		for (tile_key, class_additions) in std::mem::take(&mut tile_instance.tile_class_additions) {
 			if let Some(entity) = tile_instance.get(tile_key) {
 				let Ok(mut desired_component) = desired_components.get_mut(entity) else {
@@ -101,7 +105,7 @@ pub fn modify_tile_classes(
 				let mut entity_commands = commands.entity(entity);
 				if desired_component.get_classes().is_empty() {
 					entity_commands.despawn();
-					tile_instance.key_to_entity.remove(tile_key);
+					key_removals.push(tile_key);
 					continue;
 				}
 				for class in added_classes.iter().copied() {
@@ -125,8 +129,14 @@ pub fn modify_tile_classes(
 					unsafe { entity_commands.insert_by_id(*component_id, ()); }
 				}
 				entity_commands.insert(desired_component);
-				tile_instance.key_to_entity.insert(tile_key, entity_commands.id());
+				key_insertions.push((tile_key, entity_commands.id()));
 			}
+		}
+		if !key_removals.is_empty() {
+			tile_instance.key_to_entity.remove_batch(key_removals.drain(..));
+		}
+		if !key_insertions.is_empty() {
+			tile_instance.key_to_entity.insert_batch(key_insertions.drain(..));
 		}
 
 		for (tile_key, class) in std::mem::take(&mut tile_instance.added_classes) {

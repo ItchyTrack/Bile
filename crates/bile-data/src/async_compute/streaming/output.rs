@@ -422,7 +422,7 @@ pub(crate) fn stream_propagate_dirty<C, DT, Q, Map, Func, Dirtier>(
 	scratch: &mut StreamPropagateScratch<DT, Q>,
 	core_ref: impl Fn(&C) -> &StreamCore<DT, Q, Map, Func>,
 	mut core_mut: impl FnMut(&mut C) -> &mut StreamCore<DT, Q, Map, Func>,
-	mut mark_dirty: impl FnMut(&mut bevy::ecs::system::SystemParamItem<'_, '_, Dirtier>, &DT::Params, u64),
+	mut mark_dirty: impl FnMut(&mut bevy::ecs::system::SystemParamItem<'_, '_, Dirtier>, &[(DT::Params, u64)]),
 ) where
 	C: Component<Mutability = Mutable>,
 	DT: DataType,
@@ -494,9 +494,8 @@ pub(crate) fn stream_propagate_dirty<C, DT, Q, Map, Func, Dirtier>(
 
 	if !to_mark_dirty.is_empty() {
 		let mut dirtier = params.p2();
-		for (out_params, tick) in to_mark_dirty.drain(..) {
-			mark_dirty(&mut dirtier, &out_params, tick);
-		}
+		mark_dirty(&mut dirtier, to_mark_dirty);
+		to_mark_dirty.clear();
 	}
 }
 
@@ -612,8 +611,8 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 	{
 		let mut dyn_params = params.p1();
 		for (slots, releases) in slot_batches.iter().zip(initial_to_release.iter_mut()) {
-			for deps in releases.drain(..) {
-				Q::release_deps(deps, slots, &mut 0, &mut dyn_params);
+			if !releases.is_empty() {
+				Q::release_deps(std::mem::take(releases), slots, &mut 0, &mut dyn_params);
 			}
 		}
 		for (slots, completed) in slot_batches.iter().zip(completed_per_node.iter_mut()) {
@@ -783,8 +782,8 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 	{
 		let mut dyn_params = params.p1();
 		for ((batch, completed), begun) in batches.iter_mut().zip(completed_per_node.iter()).zip(begun_per_node.iter_mut()) {
-			for deps in batch.to_release.drain(..) {
-				Q::release_deps(deps, &batch.slots, &mut 0, &mut dyn_params);
+			if !batch.to_release.is_empty() {
+				Q::release_deps(std::mem::take(&mut batch.to_release), &batch.slots, &mut 0, &mut dyn_params);
 			}
 			for (out_params, run) in &mut batch.running {
 				if let StreamRunPhase::Running { query, .. } = &mut run.phase {
@@ -802,18 +801,18 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 				}
 			}
 			begun.clear();
-			let wake_inbox = batch.wake_inbox.as_ref().expect("wake_inbox set in step 1");
-			for (out_params, target_tick, query_params, run_id) in batch.to_begin.drain(..) {
-				let (query, deps) = Q::begin_run(
-					query_params,
-					target_tick,
-					run_id,
-					wake_inbox,
-					&batch.slots,
-					&mut 0,
-					&mut dyn_params,
-				);
-				begun.push(StreamBegunRun { out_params, run_id, target_tick, query, deps });
+			if !batch.to_begin.is_empty() {
+				let wake_inbox = batch.wake_inbox.as_ref().expect("wake_inbox set in step 1");
+				let mut meta = Vec::with_capacity(batch.to_begin.len());
+				let mut begin_reqs = Vec::with_capacity(batch.to_begin.len());
+				for (out_params, target_tick, query_params, run_id) in batch.to_begin.drain(..) {
+					meta.push((out_params, run_id, target_tick));
+					begin_reqs.push((query_params, target_tick, run_id));
+				}
+				let started = Q::begin_runs(begin_reqs, wake_inbox, &batch.slots, &mut 0, &mut dyn_params);
+				for ((out_params, run_id, target_tick), (query, deps)) in meta.into_iter().zip(started) {
+					begun.push(StreamBegunRun { out_params, run_id, target_tick, query, deps });
+				}
 			}
 		}
 	}
@@ -1129,7 +1128,12 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 		&mut scratch,
 		|node| &node.core,
 		|node| &mut node.core,
-		|dirtier, p, tick| dirtier.mark_dirty(&[streaming_api::DirtyDataArgs { params: p, last_clean_tick: tick, diff: None }]),
+		|dirtier, entries| {
+			let dirtied: SmallVec<[streaming_api::DirtyDataArgs<'_, DT>; 8]> = entries.iter()
+				.map(|(p, tick)| streaming_api::DirtyDataArgs { params: p, last_clean_tick: *tick, diff: None })
+				.collect();
+			dirtier.mark_dirty(&dirtied);
+		},
 	);
 }
 
@@ -1200,12 +1204,20 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 	}
 	if ops.is_empty() { return; }
 
-	let mut passer = params.p1();
+	let mut pushes: SmallVec<[Option<streaming_api::StoragePushArgs<DT>>; 8]> = SmallVec::new();
+	let mut finishes: SmallVec<[streaming_api::StreamId; 8]> = SmallVec::new();
 	for op in ops.drain(..) {
 		match op {
-			StreamPassOp::Push(stream_id, dirty_state, data) => passer.push(&mut [Some(streaming_api::StoragePushArgs { stream_id, dirty_state, data })]),
-			StreamPassOp::Finish(stream_id) => passer.finish(&[stream_id]),
+			StreamPassOp::Push(stream_id, dirty_state, data) => pushes.push(Some(streaming_api::StoragePushArgs { stream_id, dirty_state, data })),
+			StreamPassOp::Finish(stream_id) => finishes.push(stream_id),
 		}
+	}
+	let mut passer = params.p1();
+	if !pushes.is_empty() {
+		passer.push(&mut pushes);
+	}
+	if !finishes.is_empty() {
+		passer.finish(&finishes);
 	}
 }
 

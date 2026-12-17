@@ -76,6 +76,52 @@ impl<K: TileIndexKey> TileIndex<K> {
 		}
 	}
 
+	pub fn insert_batch(&mut self, keys: impl IntoIterator<Item = K>) {
+		let mut created: [Vec<IVec3>; LOD_COUNT] = std::array::from_fn(|_| Vec::new());
+		for key in keys {
+			let lod = bin_lod(key.region().size());
+			let mut inserted = false;
+			for_each_bin_intersecting_key(key, lod, |bin| {
+				match self.levels[lod as usize].entry(bin) {
+					Entry::Occupied(mut entry) => {
+						let node = entry.get_mut();
+						if !node.keys.contains(&key) {
+							node.keys.insert(key);
+							inserted = true;
+						}
+					}
+					Entry::Vacant(entry) => {
+						entry.insert(Node { keys: FxSmallSet::<8, K>::from_iter([key]), children: 0 });
+						inserted = true;
+						created[lod as usize].push(bin);
+					}
+				}
+			});
+			if inserted {
+				self.keys_per_lod[lod as usize] += 1;
+			}
+		}
+		for lod in 0..MAX_LOD as usize {
+			let bins = std::mem::take(&mut created[lod]);
+			if bins.is_empty() { continue; }
+			let parents = &mut self.levels[lod + 1];
+			let next_created = &mut created[lod + 1];
+			for bin in bins {
+				let parent = align_to_lod_bin(bin, lod as u8 + 1);
+				let bit = child_bit(bin, parent, lod as u8);
+				match parents.entry(parent) {
+					Entry::Occupied(mut entry) => {
+						entry.get_mut().children |= bit;
+					}
+					Entry::Vacant(entry) => {
+						entry.insert(Node { keys: FxSmallSet::default(), children: bit });
+						next_created.push(parent);
+					}
+				}
+			}
+		}
+	}
+
 	pub fn remove(&mut self, key: K) {
 		let lod = bin_lod(key.region().size());
 		let mut removed = false;
@@ -91,6 +137,43 @@ impl<K: TileIndexKey> TileIndex<K> {
 		});
 		if removed {
 			self.keys_per_lod[lod as usize] -= 1;
+		}
+	}
+
+	pub fn remove_batch(&mut self, keys: impl IntoIterator<Item = K>) {
+		let mut removed_bins: [Vec<IVec3>; LOD_COUNT] = std::array::from_fn(|_| Vec::new());
+		for key in keys {
+			let lod = bin_lod(key.region().size());
+			let mut removed = false;
+			for_each_bin_intersecting_key(key, lod, |bin| {
+				let Some(node) = self.levels[lod as usize].get_mut(&bin) else { return };
+				let len = node.keys.len();
+				node.keys.retain(|candidate| *candidate != key);
+				removed |= node.keys.len() != len;
+				if node.is_unused() {
+					self.levels[lod as usize].remove(&bin);
+					removed_bins[lod as usize].push(bin);
+				}
+			});
+			if removed {
+				self.keys_per_lod[lod as usize] -= 1;
+			}
+		}
+		for lod in 0..MAX_LOD as usize {
+			let bins = std::mem::take(&mut removed_bins[lod]);
+			if bins.is_empty() { continue; }
+			let parents = &mut self.levels[lod + 1];
+			let next_removed = &mut removed_bins[lod + 1];
+			for bin in bins {
+				let parent = align_to_lod_bin(bin, lod as u8 + 1);
+				let bit = child_bit(bin, parent, lod as u8);
+				let Some(node) = parents.get_mut(&parent) else { continue };
+				node.children &= !bit;
+				if node.is_unused() {
+					parents.remove(&parent);
+					next_removed.push(parent);
+				}
+			}
 		}
 	}
 
@@ -113,6 +196,23 @@ impl<K: TileIndexKey> TileIndex<K> {
 					report_overlapping(node, region, lod, bin, &mut f);
 				}
 			});
+		}
+	}
+
+	pub fn for_each_overlapping_any(&self, regions: &[NonZeroRegion], mut f: impl FnMut(K)) {
+		match regions {
+			[] => {}
+			[region] => self.for_each_overlapping(*region, f),
+			_ => {
+				let mut seen = FxSmallSet::<8, K>::default();
+				for &region in regions {
+					self.for_each_overlapping(region, |key| {
+						if seen.insert(key) {
+							f(key);
+						}
+					});
+				}
+			}
 		}
 	}
 
@@ -270,12 +370,34 @@ impl<V, K: TileIndexKey> TileKeyMap<V, K> {
 		}
 		out
 	}
+	pub fn insert_batch(&mut self, entries: impl IntoIterator<Item = (K, V)>) {
+		let mut added = Vec::new();
+		for (tile_key, value) in entries {
+			if self.map.insert(tile_key, value).is_none() {
+				added.push(tile_key);
+			}
+		}
+		if !added.is_empty() {
+			self.index.insert_batch(added);
+		}
+	}
 	pub fn remove(&mut self, tile_key: K) -> Option<V> {
 		let out = self.map.remove(&tile_key);
 		if out.is_some() {
 			self.index.remove(tile_key);
 		}
 		out
+	}
+	pub fn remove_batch(&mut self, tile_keys: impl IntoIterator<Item = K>) {
+		let mut removed = Vec::new();
+		for tile_key in tile_keys {
+			if self.map.remove(&tile_key).is_some() {
+				removed.push(tile_key);
+			}
+		}
+		if !removed.is_empty() {
+			self.index.remove_batch(removed);
+		}
 	}
 	pub fn get(&self, tile_key: K) -> Option<&V> {
 		self.map.get(&tile_key)
@@ -294,6 +416,9 @@ impl<V, K: TileIndexKey> TileKeyMap<V, K> {
 	}
 	pub fn for_each_overlapping(&self, region: NonZeroRegion, f: impl FnMut(K)) {
 		self.index.for_each_overlapping(region, f);
+	}
+	pub fn for_each_overlapping_any(&self, regions: &[NonZeroRegion], f: impl FnMut(K)) {
+		self.index.for_each_overlapping_any(regions, f);
 	}
 	pub fn keys_covering_point(&self, point: IVec3) -> Vec<K> {
 		self.index.keys_covering_point(point)
@@ -323,12 +448,34 @@ impl<K: TileIndexKey> TileKeySet<K> {
 		}
 		out
 	}
+	pub fn insert_batch(&mut self, tile_keys: impl IntoIterator<Item = K>) {
+		let mut added = Vec::new();
+		for tile_key in tile_keys {
+			if self.map.insert(tile_key) {
+				added.push(tile_key);
+			}
+		}
+		if !added.is_empty() {
+			self.index.insert_batch(added);
+		}
+	}
 	pub fn remove(&mut self, tile_key: K) -> bool {
 		let out = self.map.remove(&tile_key);
 		if out {
 			self.index.remove(tile_key);
 		}
 		out
+	}
+	pub fn remove_batch(&mut self, tile_keys: impl IntoIterator<Item = K>) {
+		let mut removed = Vec::new();
+		for tile_key in tile_keys {
+			if self.map.remove(&tile_key) {
+				removed.push(tile_key);
+			}
+		}
+		if !removed.is_empty() {
+			self.index.remove_batch(removed);
+		}
 	}
 	pub fn contains(&self, tile_key: K) -> bool {
 		self.map.contains(&tile_key)
@@ -344,6 +491,9 @@ impl<K: TileIndexKey> TileKeySet<K> {
 	}
 	pub fn for_each_overlapping(&self, region: NonZeroRegion, f: impl FnMut(K)) {
 		self.index.for_each_overlapping(region, f);
+	}
+	pub fn for_each_overlapping_any(&self, regions: &[NonZeroRegion], f: impl FnMut(K)) {
+		self.index.for_each_overlapping_any(regions, f);
 	}
 	pub fn keys_covering_point(&self, point: IVec3) -> Vec<K> {
 		self.index.keys_covering_point(point)
@@ -486,5 +636,40 @@ mod tests {
 			index.remove(key);
 		}
 		assert!(index.is_empty());
+	}
+
+	#[test]
+	fn batch_insert_remove_and_multi_region_queries_match_brute_force() {
+		let mut rng = Rng(0x517C_C1B7_2722_0A95);
+		let mut index = TileIndex::default();
+		let mut keys = Vec::new();
+		for id in 0..600 {
+			let (min, size) = rng.region(2000);
+			keys.push(TestKey::new(id, min, size));
+		}
+		index.insert_batch(keys.iter().copied());
+		assert_matches_brute_force(&index, &keys, &mut rng);
+
+		let regions: Vec<_> = (0..12).map(|_| {
+			let (min, size) = rng.region(400);
+			NonZeroRegion::new(min, size).unwrap()
+		}).collect();
+		let mut got = Vec::new();
+		index.for_each_overlapping_any(&regions, |key| got.push(key));
+		got.sort_by_key(|key| key.id);
+		let mut expected: Vec<_> = keys.iter()
+			.copied()
+			.filter(|key| regions.iter().any(|region| region.intersects(key.region())))
+			.collect();
+		expected.sort_by_key(|key| key.id);
+		assert_eq!(got, expected);
+
+		let removed = keys.split_off(200);
+		index.remove_batch(removed);
+		assert_matches_brute_force(&index, &keys, &mut rng);
+
+		index.remove_batch(keys.drain(..));
+		assert!(index.is_empty());
+		assert_eq!(index.keys_per_lod, [0; LOD_COUNT]);
 	}
 }

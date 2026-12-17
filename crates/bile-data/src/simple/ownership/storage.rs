@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
 
-use bevy::{ecs::system::SystemParam, prelude::*};
+use bevy::prelude::*;
 use bevy_trait_query::{One, RegisterExt};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -14,11 +14,11 @@ use crate::{
 };
 use super::super::{
 	api::{
-		CancelArgs, DirtyDataArgs, DynFulfillerParams, DynRequesterParams, DynStorageFulfillerParams,
-		DynStorageRequesterParams, FulfillerAPI, PassDataArgs, RequesterAPI, StorageFulfillerAPI,
+		CancelArgs, DirtyDataArgs, DynFulfillerParams, DynStorageFulfillerParams,
+		DynStorageRequesterParams, FulfillerAPI, StorageFulfillerAPI,
 		StorageFulfillerParams, StoragePassDataArgs, StorageRequesterAPI, StorageRequesterParams,
 	},
-	diff::{DiffCostArgs, DiffFulfillerAPI, DiffRequestArgs, DynDiffFulfillerParams},
+	storage::{Fulfillers, Fulfilling, MissBatch, Requesters},
 };
 use super::api::{
 	DynOwnershipFulfillerParams, DynStorageOwnershipParams, GainOwnershipArgs, OwnershipFulfillerAPI,
@@ -31,8 +31,6 @@ struct StorageRequests<DT: DataType> {
 	requests: FxHashMap<DT::Params, Requests<DT>>,
 	applied: Vec<DT::Params>,
 	fell_short: Vec<Request<DT>>,
-	cancelled_scratch: Vec<DirtyState>,
-	cancel_ranges_scratch: Vec<(DirtyState, Option<u64>)>,
 }
 
 struct Requests<DT: DataType> {
@@ -51,8 +49,6 @@ impl<DT: DataType> Default for StorageRequests<DT> {
 			requests: FxHashMap::default(),
 			applied: Vec::new(),
 			fell_short: Vec::new(),
-			cancelled_scratch: Vec::new(),
-			cancel_ranges_scratch: Vec::new(),
 		}
 	}
 }
@@ -205,46 +201,58 @@ impl<DT: DataType> StorageRequests<DT> {
 		self.requests.get(params).is_some_and(|requests| last_clean_tick < requests.has_below)
 	}
 
-	fn cancel(&mut self, requester: Entity, params: &DT::Params, latest: DirtyState, oldest: Option<u64>) -> Vec<(Entity, DirtyState, Option<u64>)> {
-		let Self { requests: all_requests, cancelled_scratch, cancel_ranges_scratch, .. } = self;
-		let Some(requests) = all_requests.get_mut(params) else { return Vec::new(); };
-		let Some((waiting, usage)) = requests.requesters.get_mut(&requester) else { return Vec::new(); };
+	fn cancel_into(
+		&mut self,
+		requester: Entity,
+		param_idx: usize,
+		params: &DT::Params,
+		latest: DirtyState,
+		oldest: Option<u64>,
+		out: &mut SmallVec<[(Entity, usize, DirtyState, Option<u64>); 8]>,
+	) {
+		let Some(requests) = self.requests.get_mut(params) else { return; };
+		let Some((waiting, usage)) = requests.requesters.get_mut(&requester) else { return; };
 		let prev_len = waiting.len();
 		waiting.retain(|w| !in_cancel_range(*w, latest, oldest));
 		let waited = waiting.len() != prev_len;
 		let used = usage.is_some_and(|usage| in_cancel_range(usage, latest, oldest));
 		if used { *usage = None; }
-		if !waited && !used { return Vec::new(); }
+		if !waited && !used { return; }
 		if waiting.is_empty() && usage.is_none() { requests.requesters.remove(&requester); }
 		if requests.requesters.is_empty() {
-			let Requests { fulfillers, diffing, .. } = all_requests.remove(params).expect("It was just found");
-			return fulfillers.into_keys().chain(diffing.map(|(diff_fulfiller, ..)| diff_fulfiller)).map(|fulfiller| (fulfiller, DirtyState::UpToDate, None)).collect();
+			let Requests { fulfillers, diffing, .. } = self.requests.remove(params).expect("It was just found");
+			out.extend(
+				fulfillers.into_keys()
+					.chain(diffing.map(|(diff_fulfiller, ..)| diff_fulfiller))
+					.map(|fulfiller| (fulfiller, param_idx, DirtyState::UpToDate, None)),
+			);
+			return;
 		}
 		let Requests { requesters, fulfillers, diffing, dirties, source, .. } = requests;
 		let unwaited = |dirty_state: &DirtyState| in_cancel_range(*dirty_state, latest, oldest) && !requesters.values().any(|(waiting, _)| waiting.contains(dirty_state));
-		let mut cancels = Vec::new();
 		if fulfillers.values().any(|(passed_on, used)| used.is_some() || !passed_on.iter().all(unwaited)) {
+			let mut cancelled: SmallVec<[DirtyState; 8]> = SmallVec::new();
+			let mut cancel_ranges: SmallVec<[(DirtyState, Option<u64>); 8]> = SmallVec::new();
 			fulfillers.retain(|&fulfiller, (passed_on, used)| {
-				cancelled_scratch.clear();
-				cancelled_scratch.extend(passed_on.iter().copied().filter(unwaited));
-				if *source == Some(fulfiller) && used.is_none() && cancelled_scratch.len() == passed_on.len() { cancelled_scratch.clear(); }
-				let held = passed_on.iter().copied().filter(|dirty_state| !cancelled_scratch.contains(dirty_state)).chain(*used);
-				cancel_ranges_scratch.clear();
+				cancelled.clear();
+				cancelled.extend(passed_on.iter().copied().filter(unwaited));
+				if *source == Some(fulfiller) && used.is_none() && cancelled.len() == passed_on.len() { cancelled.clear(); }
+				let held = passed_on.iter().copied().filter(|dirty_state| !cancelled.contains(dirty_state)).chain(*used);
+				cancel_ranges.clear();
 				for_each_unheld_range(held, latest, oldest, |l, o| {
-					if cancelled_scratch.iter().any(|&dirty_state| in_cancel_range(dirty_state, l, o)) {
-						cancel_ranges_scratch.push((l, o));
+					if cancelled.iter().any(|&dirty_state| in_cancel_range(dirty_state, l, o)) {
+						cancel_ranges.push((l, o));
 					}
 				});
-				passed_on.retain(|&dirty_state| !cancel_ranges_scratch.iter().any(|&(l, o)| in_cancel_range(dirty_state, l, o)));
-				cancels.extend(cancel_ranges_scratch.drain(..).map(|(l, o)| (fulfiller, l, o)));
+				passed_on.retain(|&dirty_state| !cancel_ranges.iter().any(|&(l, o)| in_cancel_range(dirty_state, l, o)));
+				out.extend(cancel_ranges.drain(..).map(|(l, o)| (fulfiller, param_idx, l, o)));
 				!passed_on.is_empty() || used.is_some()
 			});
 		}
 		if let Some((diff_fulfiller, Some(wanted), _)) = *diffing && unwaited(&wanted) {
-			cancels.push((diff_fulfiller, latest, oldest));
+			out.push((diff_fulfiller, param_idx, latest, oldest));
 			put_back(dirties.as_mut().expect("The diffs came from here"), diffing.take().expect("It was just found").2);
 		}
-		cancels
 	}
 
 	fn retract_fulfiller(&mut self, from: Entity, params: &DT::Params) -> (bool, bool, Vec<Request<DT>>) {
@@ -279,92 +287,6 @@ fn put_back<D>(dirties: &mut Vec<(u64, D)>, mut handed: Vec<(u64, D)>) {
 	handed.append(dirties);
 	handed.sort_by_key(|&(tick, _)| tick);
 	*dirties = handed;
-}
-
-// ============================ Fulfillers & Requesters ============================
-
-enum Fulfilling<DT: DataType> {
-	Applied(DT::Data),
-	Applying(Entity),
-	Requested(Entity),
-}
-
-#[derive(SystemParam)]
-pub struct Fulfillers<'w, 's, DT: DataType> {
-	params: ParamSet<'w, 's, (
-		(Query<'static, 'static, (Entity, One<&'static mut dyn FulfillerAPI<DT>>)>, DynFulfillerParams<'static, 'static, DT>),
-		(Query<'static, 'static, (Entity, One<&'static mut dyn DiffFulfillerAPI<DT>>)>, DynDiffFulfillerParams<'static, 'static, DT>),
-	)>,
-}
-
-impl<DT: DataType> Fulfillers<'_, '_, DT> {
-	fn has_fulfiller(&mut self, request: &Request<DT>) -> bool {
-		let (fulfillers, mut fulfiller_params) = self.params.p0();
-		fulfillers.iter().any(|(_, fulfiller)| fulfiller.cost(&mut fulfiller_params, std::slice::from_ref(request))[0].is_some())
-	}
-
-	fn request(&mut self, request: Request<DT>, stale: Option<(DT::Data, SmallVec<[DT::Diff; 1]>)>) -> Fulfilling<DT> {
-		let fulfiller = {
-			let (fulfillers, mut fulfiller_params) = self.params.p0();
-			fulfillers.iter()
-				.filter_map(|(entity, fulfiller)| Some((fulfiller.cost(&mut fulfiller_params, std::slice::from_ref(&request))[0]?, entity)))
-				.min_by(|a, b| a.0.total_cmp(&b.0))
-		};
-		let diff_fulfiller = stale.as_ref().and_then(|(_, diffs)| {
-			let (diff_fulfillers, mut diff_fulfiller_params) = self.params.p1();
-			diff_fulfillers.iter()
-				.filter_map(|(entity, diff_fulfiller)| {
-					Some((diff_fulfiller.cost(&mut diff_fulfiller_params, &[DiffCostArgs { request: &request, diffs }])[0]?, entity))
-				})
-				.min_by(|a, b| a.0.total_cmp(&b.0))
-		});
-		if let (Some((cost, entity)), Some((data, diffs))) = (diff_fulfiller, stale) && fulfiller.is_none_or(|(fulfiller_cost, _)| cost < fulfiller_cost) {
-			let (mut diff_fulfillers, mut diff_fulfiller_params) = self.params.p1();
-			let applied = diff_fulfillers.get_mut(entity).expect("It was just found").1
-				.request(&mut diff_fulfiller_params, &mut [Some(DiffRequestArgs { request, data, diffs })])[0].take();
-			return applied.map_or(Fulfilling::Applying(entity), Fulfilling::Applied);
-		}
-		let Some((_, entity)) = fulfiller else { panic!("No fulfiller of {} can fulfill the request", std::any::type_name::<DT>()); };
-		let (mut fulfillers, mut fulfiller_params) = self.params.p0();
-		fulfillers.get_mut(entity).expect("It was just found").1.request(&mut fulfiller_params, &mut [Some(request)]);
-		Fulfilling::Requested(entity)
-	}
-
-	fn cancel(&mut self, fulfiller: Entity, params: &DT::Params, latest: DirtyState, oldest: Option<u64>) {
-		{
-			let (mut fulfillers, mut fulfiller_params) = self.params.p0();
-			if let Ok((_, mut found)) = fulfillers.get_mut(fulfiller) {
-				found.cancel(&mut fulfiller_params, &[CancelArgs { params, latest, oldest }]);
-				return;
-			}
-		}
-		let (mut diff_fulfillers, mut diff_fulfiller_params) = self.params.p1();
-		if let Ok((_, mut found)) = diff_fulfillers.get_mut(fulfiller) {
-			found.cancel(&mut diff_fulfiller_params, &[CancelArgs { params, latest, oldest }]);
-		}
-	}
-}
-
-#[derive(SystemParam)]
-pub struct Requesters<'w, 's, DT: DataType> {
-	requesters: Query<'w, 's, One<&'static mut dyn RequesterAPI<DT>>>,
-	requester_params: DynRequesterParams<'w, 's, DT>,
-}
-
-impl<DT: DataType> Requesters<'_, '_, DT> {
-	fn pass_data(&mut self, requesters: impl IntoIterator<Item = Entity>, params: &DT::Params, dirty_state: DirtyState, data: &DT::Data) {
-		for requester in requesters {
-			let Ok(mut requester) = self.requesters.get_mut(requester) else { continue; };
-			requester.pass_data(&mut self.requester_params, &[PassDataArgs { params, dirty_state, data }]);
-		}
-	}
-
-	fn dirty_data(&mut self, requesters: impl IntoIterator<Item = Entity>, params: &DT::Params, last_clean_tick: u64, diff: Option<&DT::Diff>) {
-		for requester in requesters {
-			let Ok(mut requester) = self.requesters.get_mut(requester) else { continue; };
-			requester.dirty_data(&mut self.requester_params, &[DirtyDataArgs { params, last_clean_tick, diff }]);
-		}
-	}
 }
 
 // ============================ Ownership Storage ============================
@@ -428,41 +350,6 @@ impl<DT: DataType> Storage<DT> {
 		let (dirty_state, data) = self.data.get(params)?;
 		Some((*dirty_state, data.clone()?))
 	}
-
-	fn fulfill(&mut self, fulfillers: &mut Fulfillers<DT>, request: &Request<DT>) -> Option<(DT::Data, DirtyState)> {
-		let stored = self.data.get(&request.params).and_then(|(_, data)| data.as_ref());
-		let stale = stored.and_then(|data| Some((data.clone(), self.requests.diffs(request)?)));
-		let diffs = stale.as_ref().map_or(0, |(_, diffs)| diffs.len());
-		let data = match fulfillers.request(request.clone(), stale) {
-			Fulfilling::Applied(data) => data,
-			Fulfilling::Applying(diff_fulfiller) => { self.requests.diffing(request, diff_fulfiller, diffs); return None; }
-			Fulfilling::Requested(fulfiller) => { self.requests.passed_on(request, fulfiller); return None; }
-		};
-		let dirty_state = self.requests.applied(&request.params, diffs);
-		self.data.insert(request.params.clone(), (dirty_state, Some(data.clone())));
-		Some((data, dirty_state))
-	}
-}
-
-fn dispatch_waiting_to_owner<DT: DataType>(
-	requests: &mut StorageRequests<DT>,
-	to: Entity,
-	fulfillers: &mut Query<(Entity, One<&'static mut dyn OwnershipFulfillerAPI<DT>>)>,
-	fulfiller_params: &mut DynFulfillerParams<DT>,
-	waiting: Vec<Request<DT>>,
-) -> Vec<Request<DT>> {
-	if waiting.is_empty() { return waiting; }
-	let Ok((_, mut to_node)) = fulfillers.get_mut(to) else { return Vec::new(); };
-	let mut still_waiting = Vec::new();
-	for request in waiting {
-		if to_node.cost(fulfiller_params, std::slice::from_ref(&request))[0].is_some() {
-			requests.passed_on(&request, to);
-			to_node.request(fulfiller_params, &mut [Some(request)]);
-		} else {
-			still_waiting.push(request);
-		}
-	}
-	still_waiting
 }
 
 fn push_unique_request<DT: DataType>(waiting: &mut Vec<Request<DT>>, request: &Request<DT>) {
@@ -471,28 +358,81 @@ fn push_unique_request<DT: DataType>(waiting: &mut Vec<Request<DT>>, request: &R
 	}
 }
 
-fn complete_transfer<DT: DataType>(
+fn flush_gain_ownership<DT: DataType>(
+	gains: &mut Vec<(Entity, Option<GainOwnershipArgs<DT>>)>,
+	fulfillers: &mut Query<(Entity, One<&'static mut dyn OwnershipFulfillerAPI<DT>>)>,
+	ownership_params: &mut DynOwnershipFulfillerParams<DT>,
+) {
+	if gains.is_empty() { return; }
+	gains.sort_by_key(|(to, _)| *to);
+	let mut batch: SmallVec<[Option<GainOwnershipArgs<DT>>; 8]> = SmallVec::new();
+	for chunk in gains.chunk_by_mut(|a, b| a.0 == b.0) {
+		let to = chunk[0].0;
+		let Ok((_, mut to_node)) = fulfillers.get_mut(to) else { continue; };
+		batch.clear();
+		batch.extend(chunk.iter_mut().map(|(_, arg)| arg.take()));
+		to_node.gain_ownership(ownership_params, &mut batch);
+	}
+	gains.clear();
+}
+
+fn flush_waiting_to_owners<DT: DataType>(
 	requests: &mut StorageRequests<DT>,
-	params: DT::Params,
-	completed: CompletedTransfer<DT>,
+	waiting: &mut Vec<(Entity, Option<Request<DT>>)>,
+	fulfillers: &mut Query<(Entity, One<&'static mut dyn OwnershipFulfillerAPI<DT>>)>,
+	fulfiller_params: &mut DynFulfillerParams<DT>,
+	still_waiting_out: &mut Vec<(Entity, Request<DT>)>,
+) {
+	if waiting.is_empty() { return; }
+	waiting.sort_by_key(|(to, _)| *to);
+	let mut cost_reqs: Vec<Request<DT>> = Vec::new();
+	let mut send_reqs: Vec<Option<Request<DT>>> = Vec::new();
+	for chunk in waiting.chunk_by_mut(|a, b| a.0 == b.0) {
+		let to = chunk[0].0;
+		let Ok((_, mut to_node)) = fulfillers.get_mut(to) else { continue; };
+		cost_reqs.clear();
+		for (_, req) in chunk.iter() {
+			cost_reqs.push(req.as_ref().expect("Waiting entry populated").clone());
+		}
+		let costs = to_node.cost(fulfiller_params, &cost_reqs);
+		send_reqs.clear();
+		for ((_, req_opt), cost) in chunk.iter_mut().zip(costs) {
+			let req = req_opt.take().expect("Waiting entry populated");
+			if cost.is_some() {
+				requests.passed_on(&req, to);
+				send_reqs.push(Some(req));
+			} else {
+				still_waiting_out.push((to, req));
+			}
+		}
+		if !send_reqs.is_empty() {
+			to_node.request(fulfiller_params, &mut send_reqs);
+		}
+	}
+	waiting.clear();
+}
+
+fn complete_transfers_batch<DT: DataType>(
+	requests: &mut StorageRequests<DT>,
+	completed: Vec<(DT::Params, CompletedTransfer<DT>)>,
 	fulfillers: &mut Query<(Entity, One<&'static mut dyn OwnershipFulfillerAPI<DT>>)>,
 	fulfiller_params: &mut DynFulfillerParams<DT>,
 	ownership_params: &mut DynOwnershipFulfillerParams<DT>,
 ) {
-	if let Ok((_, mut to_node)) = fulfillers.get_mut(completed.to) {
-		to_node.gain_ownership(ownership_params, &mut [Some(GainOwnershipArgs {
+	if completed.is_empty() { return; }
+	let mut gains: Vec<(Entity, Option<GainOwnershipArgs<DT>>)> = Vec::with_capacity(completed.len());
+	let mut waiting: Vec<(Entity, Option<Request<DT>>)> = Vec::new();
+	for (params, item) in completed {
+		gains.push((item.to, Some(GainOwnershipArgs {
 			params,
-			dirty_state: completed.dirty_state,
-			data: Some(completed.data),
-		})]);
+			dirty_state: item.dirty_state,
+			data: Some(item.data),
+		})));
+		waiting.extend(item.waiting.into_iter().map(|req| (item.to, Some(req))));
 	}
-	let still_waiting = dispatch_waiting_to_owner(
-		requests,
-		completed.to,
-		fulfillers,
-		fulfiller_params,
-		completed.waiting,
-	);
+	flush_gain_ownership(&mut gains, fulfillers, ownership_params);
+	let mut still_waiting = Vec::new();
+	flush_waiting_to_owners(requests, &mut waiting, fulfillers, fulfiller_params, &mut still_waiting);
 	debug_assert!(still_waiting.is_empty(), "new owner must accept requests after gain_ownership");
 }
 
@@ -506,33 +446,94 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		let _zone = span!("simple::ownership::Storage::request");
 		let mut fulfillers = storage_params.get::<StorageRequesterSystemParams<DT>>();
 		let mut out = SmallVec::with_capacity(requests.len());
-		for request in requests {
-			if let Some(transfer) = self.transfers.get_mut(&request.params) && !fulfillers.has_fulfiller(request) {
-				push_unique_request(&mut transfer.waiting, request);
-				self.requests.request(requester, request, None);
-				out.push(None);
-				continue;
+		out.resize_with(requests.len(), || None);
+
+		let mut transfer_probe_indices: SmallVec<[usize; 4]> = SmallVec::new();
+		let mut transfer_probe_reqs: SmallVec<[Request<DT>; 4]> = SmallVec::new();
+		for (idx, request) in requests.iter().enumerate() {
+			if self.transfers.contains_key(&request.params) || self.completed_transfers.contains_key(&request.params) {
+				transfer_probe_indices.push(idx);
+				transfer_probe_reqs.push(request.clone());
 			}
-			if let Some(completed) = self.completed_transfers.get_mut(&request.params) && !fulfillers.has_fulfiller(request) {
-				push_unique_request(&mut completed.waiting, request);
+		}
+		let mut blocked_during_transfer = SmallVec::<[bool; 8]>::new();
+		blocked_during_transfer.resize(requests.len(), false);
+		if !transfer_probe_reqs.is_empty() {
+			let has_fulfillers = fulfillers.has_fulfillers(&transfer_probe_reqs);
+			for (idx, has_fulfiller) in transfer_probe_indices.into_iter().zip(has_fulfillers) {
+				if !has_fulfiller {
+					blocked_during_transfer[idx] = true;
+				}
+			}
+		}
+
+		let mut misses = MissBatch::default();
+
+		for (idx, request) in requests.iter().enumerate() {
+			if blocked_during_transfer[idx] {
+				if let Some(transfer) = self.transfers.get_mut(&request.params) {
+					push_unique_request(&mut transfer.waiting, request);
+				} else if let Some(completed) = self.completed_transfers.get_mut(&request.params) {
+					push_unique_request(&mut completed.waiting, request);
+				}
 				self.requests.request(requester, request, None);
-				out.push(None);
 				continue;
 			}
 			let stored = self.data.get(&request.params).and_then(|(dirty_state, data)| Some((*dirty_state, data.as_ref()?)));
 			if let Some((dirty_state, data)) = stored && dirty_state >= request.allowed_tick {
 				self.requests.request(requester, request, Some(dirty_state));
-				out.push(Some((data.clone(), dirty_state)));
+				out[idx] = Some((data.clone(), dirty_state));
 				continue;
 			}
+			self.requests.request(requester, request, None);
 			if self.requests.is_in_flight(request) {
-				self.requests.request(requester, request, None);
-				out.push(None);
 				continue;
 			}
-			let served = self.fulfill(&mut fulfillers, request);
-			self.requests.request(requester, request, served.as_ref().map(|(_, dirty_state)| *dirty_state));
-			out.push(served);
+			let data = &self.data;
+			let storage_requests = &self.requests;
+			misses.push(idx, request, || {
+				let stored = data.get(&request.params).and_then(|(_, data)| data.as_ref())?;
+				Some((stored.clone(), storage_requests.diffs(request)?))
+			});
+		}
+
+		if !misses.requests.is_empty() {
+			let results = fulfillers.request(&mut misses);
+			for (miss_idx, fulfilling) in results.into_iter().enumerate() {
+				let Some(fulfilling) = fulfilling else { continue; };
+				let targets = &misses.targets[miss_idx];
+				let request = &misses.requests[miss_idx];
+				let diffs_len = misses.diffs_lens[miss_idx];
+				match fulfilling {
+					Fulfilling::Applied(data) => {
+						let dirty_state = self.requests.applied(&request.params, diffs_len);
+						self.data.insert(request.params.clone(), (dirty_state, Some(data.clone())));
+						let mut remaining = targets.len();
+						let mut data = Some(data);
+						for &req_idx in targets {
+							self.requests.request(requester, &requests[req_idx], Some(dirty_state));
+							remaining -= 1;
+							let item_data = if remaining == 0 {
+								data.take().expect("last target")
+							} else {
+								data.as_ref().expect("still present").clone()
+							};
+							out[req_idx] = Some((item_data, dirty_state));
+						}
+					}
+					Fulfilling::Applying(diff_fulfiller) => self.requests.diffing(request, diff_fulfiller, diffs_len),
+					Fulfilling::Requested(fulfiller) => self.requests.passed_on(request, fulfiller),
+				}
+			}
+		}
+
+		for (idx, request) in requests.iter().enumerate() {
+			if out[idx].is_some() || blocked_during_transfer[idx] { continue; }
+			let stored = self.data.get(&request.params).and_then(|(dirty_state, data)| Some((*dirty_state, data.as_ref()?)));
+			if let Some((dirty_state, data)) = stored && dirty_state >= request.allowed_tick {
+				self.requests.request(requester, request, Some(dirty_state));
+				out[idx] = Some((data.clone(), dirty_state));
+			}
 		}
 		out
 	}
@@ -544,8 +545,11 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		cancels: &[CancelArgs<'_, DT>],
 	) {
 		let _zone = span!("simple::ownership::Storage::cancel");
-		for &CancelArgs { params, latest, oldest } in cancels {
-			let cancel = self.requests.cancel(requester, params, latest, oldest);
+		let mut cancel_grouped: SmallVec<[(Entity, usize, DirtyState, Option<u64>); 8]> = SmallVec::new();
+		let mut param_refs: SmallVec<[&DT::Params; 8]> = SmallVec::with_capacity(cancels.len());
+		for (param_idx, &CancelArgs { params, latest, oldest }) in cancels.iter().enumerate() {
+			param_refs.push(params);
+			self.requests.cancel_into(requester, param_idx, params, latest, oldest, &mut cancel_grouped);
 			if !self.requests.is_requested(params) { self.data.remove(params); }
 			if let Some(transfer) = self.transfers.get_mut(params) {
 				transfer.waiting.retain(|request| self.requests.is_waited(request));
@@ -553,11 +557,9 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 			if let Some(completed) = self.completed_transfers.get_mut(params) {
 				completed.waiting.retain(|request| self.requests.is_waited(request));
 			}
-			if cancel.is_empty() { continue; }
-			let mut fulfillers = storage_params.get::<StorageRequesterSystemParams<DT>>();
-			for (fulfiller, latest, oldest) in cancel {
-				fulfillers.cancel(fulfiller, params, latest, oldest);
-			}
+		}
+		if !cancel_grouped.is_empty() {
+			storage_params.get::<StorageRequesterSystemParams<DT>>().cancel(&mut cancel_grouped, &param_refs);
 		}
 	}
 }
@@ -569,9 +571,12 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		passes: &mut [Option<StoragePassDataArgs<'_, DT>>],
 	) {
 		let _zone = span!("simple::ownership::Storage::pass_data");
-		for pass in passes {
-			let Some(StoragePassDataArgs { fulfiller, params, dirty_state, data }) = pass.take() else { continue; };
-			if let Some(transfer) = self.transfers.get(params) && transfer.from == fulfiller {
+		let mut accepted: SmallVec<[(usize, DirtyState); 8]> = SmallVec::new();
+		let mut deliveries: SmallVec<[(Entity, usize, DirtyState); 8]> = SmallVec::new();
+		for (idx, pass_slot) in passes.iter_mut().enumerate() {
+			let Some(pass) = pass_slot.as_ref() else { continue; };
+			if let Some(transfer) = self.transfers.get(pass.params) && transfer.from == pass.fulfiller {
+				let StoragePassDataArgs { params, dirty_state, data, .. } = pass_slot.take().expect("just checked Some");
 				let transfer = self.transfers.remove(params).expect("It was just found");
 				self.completed_transfers.insert(params.clone(), CompletedTransfer {
 					to: transfer.to,
@@ -581,11 +586,30 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 				});
 				continue;
 			}
-			let Some(dirty_state) = self.requests.answered(fulfiller, params, dirty_state) else { continue; };
-			if self.data.get(params).is_some_and(|(stored, _)| *stored > dirty_state) { continue; }
-			let Some(requesters) = self.requests.pass_data(fulfiller, params, dirty_state) else { continue; };
-			storage_params.get::<StorageFulfillerSystemParams<DT>>().pass_data(requesters, params, dirty_state, &data);
-			self.data.insert(params.clone(), (dirty_state, Some(data)));
+			let Some(dirty_state) = self.requests.answered(pass.fulfiller, pass.params, pass.dirty_state) else {
+				*pass_slot = None;
+				continue;
+			};
+			if self.data.get(pass.params).is_some_and(|(stored, _)| *stored > dirty_state) {
+				*pass_slot = None;
+				continue;
+			}
+			let Some(requesters) = self.requests.pass_data(pass.fulfiller, pass.params, dirty_state) else {
+				*pass_slot = None;
+				continue;
+			};
+			for requester in requesters {
+				deliveries.push((requester, idx, dirty_state));
+			}
+			self.data.insert(pass.params.clone(), (dirty_state, None));
+			accepted.push((idx, dirty_state));
+		}
+		if !deliveries.is_empty() {
+			storage_params.get::<StorageFulfillerSystemParams<DT>>().pass_data(&mut deliveries, passes);
+		}
+		for (idx, dirty_state) in accepted {
+			let pass = passes[idx].take().expect("accepted pass must be Some");
+			self.data.insert(pass.params.clone(), (dirty_state, Some(pass.data)));
 		}
 	}
 
@@ -595,12 +619,18 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		dirtied: &[DirtyDataArgs<'_, DT>],
 	) {
 		let _zone = span!("simple::ownership::Storage::dirty_data");
-		for &DirtyDataArgs { params, last_clean_tick, diff } in dirtied {
+		let mut deliveries: SmallVec<[(Entity, usize); 8]> = SmallVec::new();
+		for (idx, &DirtyDataArgs { params, last_clean_tick, diff }) in dirtied.iter().enumerate() {
 			if !self.requests.has_dirty(params, last_clean_tick) && let Some((dirty_state, _)) = self.data.get_mut(params) {
 				*dirty_state = (*dirty_state).min(DirtyState::Dirty { tick: last_clean_tick });
 			}
 			let Some(requesters) = self.requests.dirty_data(params, last_clean_tick, diff) else { continue; };
-			storage_params.get::<StorageFulfillerSystemParams<DT>>().dirty_data(requesters, params, last_clean_tick, diff);
+			for requester in requesters {
+				deliveries.push((requester, idx));
+			}
+		}
+		if !deliveries.is_empty() {
+			storage_params.get::<StorageFulfillerSystemParams<DT>>().dirty_data(&mut deliveries, dirtied);
 		}
 	}
 }
@@ -613,66 +643,136 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 	) {
 		let _zone = span!("simple::ownership::Storage::transfer");
 		let (mut fulfillers, mut fulfiller_params, mut ownership_params) = storage_params.get::<StorageOwnershipSystemParams<DT>>();
-		for transfer in transfers {
-			let Some(TransferArgs { to, params }) = transfer.take() else { continue; };
 
+		let mut taken: Vec<TransferArgs<DT>> = Vec::with_capacity(transfers.len());
+		let mut completed_now: Vec<(DT::Params, CompletedTransfer<DT>)> = Vec::new();
+		for transfer in transfers.iter_mut() {
+			let Some(TransferArgs { to, params }) = transfer.take() else { continue; };
 			if let Some(completed) = self.completed_transfers.remove(&params) {
 				let same_target = completed.to == to;
-				complete_transfer(&mut self.requests, params.clone(), completed, &mut fulfillers, &mut fulfiller_params, &mut ownership_params);
+				completed_now.push((params.clone(), completed));
 				if same_target { continue; }
 			}
+			taken.push(TransferArgs { to, params });
+		}
+		complete_transfers_batch(&mut self.requests, completed_now, &mut fulfillers, &mut fulfiller_params, &mut ownership_params);
+		if taken.is_empty() { return; }
 
+		let mut lose_batches: Vec<(Entity, DT::Params)> = Vec::new();
+		let mut cancel_batches: Vec<(Entity, DT::Params)> = Vec::new();
+		let mut from_req_batches: Vec<(Entity, Request<DT>)> = Vec::new();
+		let mut gain_batches: Vec<(Entity, Option<GainOwnershipArgs<DT>>)> = Vec::new();
+		let mut to_waiting_after_gain: Vec<(Entity, Option<Request<DT>>)> = Vec::new();
+		let mut to_waiting_pending: Vec<(Entity, Option<Request<DT>>)> = Vec::new();
+		let mut probe_items: Vec<(Entity, DT::Params, Request<DT>)> = Vec::new();
+
+		for TransferArgs { to, params } in taken {
 			if let Some(transfer) = self.transfers.get_mut(&params) {
 				if transfer.to == to { continue; }
 				let previous_to = transfer.to;
 				transfer.to = to;
-				if let Ok((_, mut prev_node)) = fulfillers.get_mut(previous_to) {
-					prev_node.lose_ownership(&mut ownership_params, &[&params]);
-				}
+				lose_batches.push((previous_to, params.clone()));
 				let (_, _, to_rerequest) = self.requests.retract_fulfiller(previous_to, &params);
 				let mut waiting = std::mem::take(&mut transfer.waiting);
 				for request in to_rerequest {
 					push_unique_request(&mut waiting, &request);
 				}
-				transfer.waiting = dispatch_waiting_to_owner(&mut self.requests, to, &mut fulfillers, &mut fulfiller_params, waiting);
+				to_waiting_pending.extend(waiting.into_iter().map(|req| (to, Some(req))));
 				continue;
 			}
-
 			let probe = Request::new(params.clone(), DirtyState::UpToDate);
-			let from = fulfillers.iter()
-				.filter(|(entity, _)| *entity != to)
-				.filter_map(|(entity, fulfiller)| Some((fulfiller.cost(&mut fulfiller_params, std::slice::from_ref(&probe))[0]?, entity)))
-				.min_by(|a, b| a.0.total_cmp(&b.0))
-				.map(|(_, entity)| entity);
+			probe_items.push((to, params, probe));
+		}
 
-			self.data.remove(&params);
+		if !probe_items.is_empty() {
+			let probe_reqs: Vec<Request<DT>> = probe_items.iter().map(|(_, _, probe)| probe.clone()).collect();
+			let mut best_from: Vec<Option<(f32, Entity)>> = vec![None; probe_items.len()];
+			for (entity, fulfiller) in fulfillers.iter() {
+				let costs = fulfiller.cost(&mut fulfiller_params, &probe_reqs);
+				for (i, ((to, _, _), cost)) in probe_items.iter().zip(costs).enumerate() {
+					let Some(cost) = cost else { continue; };
+					if entity == *to { continue; }
+					if best_from[i].is_none_or(|(best_cost, _)| cost < best_cost) {
+						best_from[i] = Some((cost, entity));
+					}
+				}
+			}
 
-			let Some(from) = from else {
-				let waiting = self.requests.retract_fulfiller(Entity::PLACEHOLDER, &params).2;
-				if let Ok((_, mut to_node)) = fulfillers.get_mut(to) {
-					to_node.gain_ownership(&mut ownership_params, &mut [Some(GainOwnershipArgs {
+			for ((to, params, probe), best) in probe_items.into_iter().zip(best_from) {
+				self.data.remove(&params);
+				let Some((_, from)) = best else {
+					let waiting = self.requests.retract_fulfiller(Entity::PLACEHOLDER, &params).2;
+					gain_batches.push((to, Some(GainOwnershipArgs {
 						params,
 						dirty_state: DirtyState::UpToDate,
 						data: None,
-					})]);
-				}
-				dispatch_waiting_to_owner(&mut self.requests, to, &mut fulfillers, &mut fulfiller_params, waiting);
-				continue;
-			};
-
-			let (had_up_to_date, had_older, to_rerequest) = self.requests.retract_fulfiller(from, &params);
-			{
-				let mut from_node = fulfillers.get_mut(from).expect("It was just found").1;
+					})));
+					to_waiting_after_gain.extend(waiting.into_iter().map(|req| (to, Some(req))));
+					continue;
+				};
+				let (had_up_to_date, had_older, to_rerequest) = self.requests.retract_fulfiller(from, &params);
 				if !had_up_to_date {
 					if had_older {
-						from_node.cancel(&mut fulfiller_params, &[CancelArgs { params: &params, latest: DirtyState::Dirty { tick: u64::MAX }, oldest: None }]);
+						cancel_batches.push((from, params.clone()));
 					}
-					from_node.request(&mut fulfiller_params, &mut [Some(probe)]);
+					from_req_batches.push((from, probe));
 				}
-				from_node.lose_ownership(&mut ownership_params, &[&params]);
+				lose_batches.push((from, params.clone()));
+				self.transfers.insert(params, PendingTransfer { from, to, waiting: Vec::new() });
+				to_waiting_pending.extend(to_rerequest.into_iter().map(|req| (to, Some(req))));
 			}
-			let still_waiting = dispatch_waiting_to_owner(&mut self.requests, to, &mut fulfillers, &mut fulfiller_params, to_rerequest);
-			self.transfers.insert(params, PendingTransfer { from, to, waiting: still_waiting });
+		}
+
+		if !cancel_batches.is_empty() {
+			cancel_batches.sort_by_key(|(entity, _)| *entity);
+			let mut cancel_args: SmallVec<[CancelArgs<'_, DT>; 8]> = SmallVec::new();
+			for chunk in cancel_batches.chunk_by(|a, b| a.0 == b.0) {
+				let from = chunk[0].0;
+				let Ok((_, mut from_node)) = fulfillers.get_mut(from) else { continue; };
+				cancel_args.clear();
+				cancel_args.extend(chunk.iter().map(|(_, params)| CancelArgs {
+					params,
+					latest: DirtyState::Dirty { tick: u64::MAX },
+					oldest: None,
+				}));
+				from_node.cancel(&mut fulfiller_params, &cancel_args);
+			}
+		}
+
+		if !from_req_batches.is_empty() {
+			from_req_batches.sort_by_key(|(entity, _)| *entity);
+			let mut opt_reqs: Vec<Option<Request<DT>>> = Vec::new();
+			for chunk in from_req_batches.chunk_by_mut(|a, b| a.0 == b.0) {
+				let from = chunk[0].0;
+				let Ok((_, mut from_node)) = fulfillers.get_mut(from) else { continue; };
+				opt_reqs.clear();
+				// Moving out via replace isn't needed if from_req_batches holds Option, so clone or use drain:
+				opt_reqs.extend(chunk.iter().map(|(_, req)| Some(req.clone())));
+				from_node.request(&mut fulfiller_params, &mut opt_reqs);
+			}
+		}
+
+		if !lose_batches.is_empty() {
+			lose_batches.sort_by_key(|(entity, _)| *entity);
+			let mut params_refs: SmallVec<[&DT::Params; 8]> = SmallVec::new();
+			for chunk in lose_batches.chunk_by(|a, b| a.0 == b.0) {
+				let entity = chunk[0].0;
+				let Ok((_, mut node)) = fulfillers.get_mut(entity) else { continue; };
+				params_refs.clear();
+				params_refs.extend(chunk.iter().map(|(_, params)| params));
+				node.lose_ownership(&mut ownership_params, &params_refs);
+			}
+		}
+
+		flush_gain_ownership(&mut gain_batches, &mut fulfillers, &mut ownership_params);
+		let mut unused = Vec::new();
+		flush_waiting_to_owners(&mut self.requests, &mut to_waiting_after_gain, &mut fulfillers, &mut fulfiller_params, &mut unused);
+		let mut still_waiting = Vec::new();
+		flush_waiting_to_owners(&mut self.requests, &mut to_waiting_pending, &mut fulfillers, &mut fulfiller_params, &mut still_waiting);
+		for (_, req) in still_waiting {
+			if let Some(transfer) = self.transfers.get_mut(&req.params) {
+				push_unique_request(&mut transfer.waiting, &req);
+			}
 		}
 	}
 }
@@ -681,20 +781,57 @@ fn pass_applied<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut requesters: 
 	let _zone = span!("simple::ownership::Storage::pass_applied");
 	let storage = &mut *storage;
 	storage.requests.swap_applied(&mut applied);
-	for params in applied.drain(..) {
-		let Some((dirty_state, Some(data))) = storage.data.get(&params) else { continue; };
-		let Some(satisfied_requesters) = storage.requests.satisfied(&params, *dirty_state) else { continue; };
-		requesters.pass_data(satisfied_requesters, &params, *dirty_state, data);
+	let mut stored_entries: Vec<(&DT::Params, &DT::Data)> = Vec::with_capacity(applied.len());
+	let mut deliveries: Vec<(Entity, usize, DirtyState)> = Vec::new();
+	for params in applied.iter() {
+		let Some((dirty_state, Some(data))) = storage.data.get(params) else { continue; };
+		let Some(satisfied_requesters) = storage.requests.satisfied(params, *dirty_state) else { continue; };
+		let entry_idx = stored_entries.len();
+		let mut any = false;
+		for requester in satisfied_requesters {
+			deliveries.push((requester, entry_idx, *dirty_state));
+			any = true;
+		}
+		if any {
+			stored_entries.push((params, data));
+		}
 	}
+	if !deliveries.is_empty() {
+		requesters.pass_stored(&mut deliveries, &stored_entries);
+	}
+	applied.clear();
 }
 
 fn request_again<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut storage_params: DynStorageRequesterParams<DT>, mut fell_short: Local<Vec<Request<DT>>>) {
 	let _zone = span!("simple::ownership::Storage::request_again");
+	let storage = &mut *storage;
 	storage.requests.swap_fell_short(&mut fell_short);
-	let mut fulfillers = storage_params.get::<StorageRequesterSystemParams<DT>>();
+	let mut misses = MissBatch::default();
 	for request in fell_short.drain(..) {
 		if storage.data.get(&request.params).is_some_and(|(stored, _)| *stored >= request.allowed_tick) { continue; }
-		if storage.requests.is_waited(&request) && !storage.requests.is_in_flight(&request) { storage.fulfill(&mut fulfillers, &request); }
+		if !storage.requests.is_waited(&request) || storage.requests.is_in_flight(&request) { continue; }
+		let idx = misses.requests.len();
+		let data = &storage.data;
+		let storage_requests = &storage.requests;
+		misses.push(idx, &request, || {
+			let stored = data.get(&request.params).and_then(|(_, data)| data.as_ref())?;
+			Some((stored.clone(), storage_requests.diffs(&request)?))
+		});
+	}
+	if misses.requests.is_empty() { return; }
+	let results = storage_params.get::<StorageRequesterSystemParams<DT>>().request(&mut misses);
+	for (miss_idx, fulfilling) in results.into_iter().enumerate() {
+		let Some(fulfilling) = fulfilling else { continue; };
+		let request = &misses.requests[miss_idx];
+		let diffs_len = misses.diffs_lens[miss_idx];
+		match fulfilling {
+			Fulfilling::Applied(data) => {
+				let dirty_state = storage.requests.applied(&request.params, diffs_len);
+				storage.data.insert(request.params.clone(), (dirty_state, Some(data)));
+			}
+			Fulfilling::Applying(diff_fulfiller) => storage.requests.diffing(request, diff_fulfiller, diffs_len),
+			Fulfilling::Requested(fulfiller) => storage.requests.passed_on(request, fulfiller),
+		}
 	}
 }
 
@@ -706,16 +843,8 @@ pub(super) fn finish_transfers<DT: DataType>(
 ) {
 	let _zone = span!("simple::ownership::Storage::finish_transfers");
 	let storage = &mut *storage;
-	for (params, completed) in storage.completed_transfers.drain() {
-		complete_transfer(
-			&mut storage.requests,
-			params,
-			completed,
-			&mut fulfillers,
-			&mut fulfiller_params,
-			&mut ownership_params,
-		);
-	}
+	let completed: Vec<_> = storage.completed_transfers.drain().collect();
+	complete_transfers_batch(&mut storage.requests, completed, &mut fulfillers, &mut fulfiller_params, &mut ownership_params);
 }
 
 pub trait BileAddOwnershipStorage {

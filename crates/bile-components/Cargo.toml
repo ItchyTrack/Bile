@@ -8,6 +8,7 @@ bevy = { workspace = true }
 bevy-trait-query = { workspace = true }
 rustc-hash = { workspace = true }
 smallvec = { workspace = true }
+small-map = { workspace = true }
 bile-data = { workspace = true }
 
 [lints]
