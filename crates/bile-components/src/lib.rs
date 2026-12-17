@@ -231,10 +231,9 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 		requester: Entity,
 		requests: &[Request<DT>],
 	) -> SmallVec<[Option<(DT::Data, DirtyState)>; 1]> {
-		let (_, components) = storage_params.get::<ComponentRequesterSystemParams<DT>>();
 		let mut out = SmallVec::with_capacity(requests.len());
 		for request in requests {
-			if let Some((dirty_state, data)) = self.get(&components, &request.params) && dirty_state >= request.allowed_tick {
+			if let Some((dirty_state, data)) = self.get(&storage_params.get::<ComponentRequesterSystemParams<DT>>().1, &request.params) && dirty_state >= request.allowed_tick {
 				self.requests.request(requester, request, Some(dirty_state));
 				out.push(Some((data, dirty_state)));
 				continue;
