@@ -167,6 +167,7 @@ impl<S: QuerySource> QueryBatch for S {
 		if requests.is_empty() { return Vec::new(); }
 		let reqs: SmallVec<[(&S::Params, DirtyState); 8]> = requests.iter().map(|(params, allowed_tick)| (params, *allowed_tick)).collect();
 		let immediates = S::acquire(dyn_params, slot, &reqs);
+		drop(reqs);
 		requests.into_iter().zip(immediates).map(|((params, allowed_tick), immediate)| {
 			let result = immediate.filter(|(_, dirty_state)| dirty_state.satisfies(allowed_tick));
 			let held = (params.clone(), allowed_tick);
@@ -1233,6 +1234,7 @@ impl<S: QuerySource> NodeQuery for During<S> {
 				.map(|call| (&call.params, call.allowed_tick))
 				.collect();
 			let immediates = S::acquire(dyn_params, slot, &reqs);
+			drop(reqs);
 			for (call, immediate) in outgoing_buf.drain(..).zip(immediates) {
 				deps.push((call.params.clone(), call.allowed_tick));
 				tracker.track_held(&call.params, out_params, false);

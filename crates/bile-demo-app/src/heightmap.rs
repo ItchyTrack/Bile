@@ -232,11 +232,11 @@ fn finish_heightmaps(source: Single<(Entity, &mut HeightmapSource)>, mut passer:
 		}))
 		.collect();
 	passer.pass_data(&mut passes);
-	for (tile_key, dirty_state) in keys.into_iter().zip(dirty_states) {
+	for (tile_key, dirty_state) in keys.iter().zip(dirty_states) {
 		let Some((waiting, used)) = source.live.get_mut(&tile_key) else { continue; };
 		if let Some(&wanted) = btree_drain::set_drain_range(waiting, ..=dirty_state).last() { *used = Some(wanted); }
 		if !waiting.is_empty() {
-			source.spawn(tile_key);
+			source.spawn(*tile_key);
 		}
 	}
 }
