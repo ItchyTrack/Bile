@@ -2,6 +2,7 @@ use bevy::{ecs::component::ComponentId, prelude::*};
 use bile_math::NonZeroRegion;
 use bile_scene::NodeBounds;
 use bile_tiles::{TileInstances, TileKey};
+use smallvec::SmallVec;
 
 use crate::lod_bands::{for_each_tile_in_bands, has_duplicate_bands, run_over_diff, LodBand};
 use crate::tile_lifecycle::{TileLifecycle, TileResolution};
@@ -50,7 +51,17 @@ impl RegionLoader {
 	}
 
 	pub fn tile_class_ready(&mut self, tile_instances: &mut TileInstances, tile_key: TileKey, class: ComponentId, tile_entity: Entity) {
-		self.tiles.resolve(TileClassKey { tile_key, class }, tile_entity, |key| {
+		self.tile_classes_ready(tile_instances, &[(tile_key, class, tile_entity)]);
+	}
+
+	pub fn tile_classes_ready(&mut self, tile_instances: &mut TileInstances, ready: &[(TileKey, ComponentId, Entity)]) {
+		if ready.is_empty() {
+			return;
+		}
+		let resolved: SmallVec<[(TileClassKey, Entity); 16]> = ready.iter()
+			.map(|&(tile_key, class, tile_entity)| (TileClassKey { tile_key, class }, tile_entity))
+			.collect();
+		self.tiles.resolve(&resolved, |key| {
 			tile_instances.remove_class(key.tile_key, key.class);
 		});
 	}

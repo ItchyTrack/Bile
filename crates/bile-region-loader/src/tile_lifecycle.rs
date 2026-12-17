@@ -4,6 +4,7 @@ use bevy::prelude::*;
 use bile_math::NonZeroRegion;
 use bile_tiles::TileIndex;
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use crate::{coverage::Coverage, TileClassKey};
 
@@ -56,29 +57,35 @@ impl TileLifecycle {
 
 		// Establish all pending coverage before resolved reactivations satisfy dependencies. This
 		// makes the entire added slice visible to coverage before it can emit a release candidate.
-		for &key in added {
-			self.coverage.set_wanted(key);
-		}
-		for &key in added {
-			if !self.entries[&key].is_requested() {
-				self.coverage.set_resolved(key, |released| release.push(released));
+		if !added.is_empty() {
+			self.coverage.set_wanted(added);
+			let mut reactivated = SmallVec::<[TileClassKey; 16]>::new();
+			for &key in added {
+				if !self.entries[&key].is_requested() {
+					reactivated.push(key);
+				}
+			}
+			if !reactivated.is_empty() {
+				self.coverage.set_resolved(&reactivated, |released| release.push(released));
 			}
 		}
 
-		let mut removed_desired = Vec::new();
+		let mut removed_desired = SmallVec::<[TileClassKey; 16]>::new();
+		let mut unwanted = SmallVec::<[TileClassKey; 16]>::new();
 		for &key in removed {
 			if !self.desired.remove(&key) {
 				continue;
 			}
 			removed_desired.push(key);
-			if !self.entries.contains_key(&key) {
-				continue;
+			if self.entries.contains_key(&key) {
+				unwanted.push(key);
 			}
-
-			self.coverage.set_unwanted(key, |released| release.push(released));
 		}
 		if !removed_desired.is_empty() {
 			self.desired_index.remove_batch(removed_desired);
+		}
+		if !unwanted.is_empty() {
+			self.coverage.set_unwanted(&unwanted, |released| release.push(released));
 		}
 
 		self.remove_releasable(release);
@@ -86,16 +93,22 @@ impl TileLifecycle {
 
 	pub(crate) fn resolve(
 		&mut self,
-		key: TileClassKey,
-		tile_entity: Entity,
+		resolved: &[(TileClassKey, Entity)],
 		mut on_release: impl FnMut(TileClassKey),
 	) {
-		let Some(resolution) = self.entries.get_mut(&key) else { return };
-		if !resolution.is_requested() {
+		let mut newly_resolved = SmallVec::<[TileClassKey; 16]>::new();
+		for &(key, tile_entity) in resolved {
+			let Some(resolution) = self.entries.get_mut(&key) else { continue };
+			if !resolution.is_requested() {
+				continue;
+			}
+			*resolution = TileResolution::Loaded(tile_entity);
+			Self::update_loaded_entity(&mut self.loaded_entity_counts, &mut self.marker_updates, tile_entity, true);
+			newly_resolved.push(key);
+		}
+		if newly_resolved.is_empty() {
 			return;
 		}
-		*resolution = TileResolution::Loaded(tile_entity);
-		Self::update_loaded_entity(&mut self.loaded_entity_counts, &mut self.marker_updates, tile_entity, true);
 
 		let desired = &self.desired;
 		let entries = &mut self.entries;
@@ -111,9 +124,15 @@ impl TileLifecycle {
 				}
 			}
 		};
-		self.coverage.set_resolved(key, &mut release);
-		if !desired.contains(&key) {
-			self.coverage.set_unwanted(key, &mut release);
+		self.coverage.set_resolved(&newly_resolved, &mut release);
+		let mut unwanted = SmallVec::<[TileClassKey; 8]>::new();
+		for &key in &newly_resolved {
+			if !desired.contains(&key) {
+				unwanted.push(key);
+			}
+		}
+		if !unwanted.is_empty() {
+			self.coverage.set_unwanted(&unwanted, &mut release);
 		}
 	}
 

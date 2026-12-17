@@ -6,6 +6,7 @@ use bevy::prelude::*;
 use bile_math::NonZeroRegion;
 use rustc_hash::{FxHashMap, FxHashSet};
 use small_map::FxSmallSet;
+use smallvec::SmallVec;
 
 use crate::TileKey;
 
@@ -371,7 +372,7 @@ impl<V, K: TileIndexKey> TileKeyMap<V, K> {
 		out
 	}
 	pub fn insert_batch(&mut self, entries: impl IntoIterator<Item = (K, V)>) {
-		let mut added = Vec::new();
+		let mut added = SmallVec::<[K; 16]>::new();
 		for (tile_key, value) in entries {
 			if self.map.insert(tile_key, value).is_none() {
 				added.push(tile_key);
@@ -389,7 +390,7 @@ impl<V, K: TileIndexKey> TileKeyMap<V, K> {
 		out
 	}
 	pub fn remove_batch(&mut self, tile_keys: impl IntoIterator<Item = K>) {
-		let mut removed = Vec::new();
+		let mut removed = SmallVec::<[K; 16]>::new();
 		for tile_key in tile_keys {
 			if self.map.remove(&tile_key).is_some() {
 				removed.push(tile_key);
@@ -449,14 +450,18 @@ impl<K: TileIndexKey> TileKeySet<K> {
 		out
 	}
 	pub fn insert_batch(&mut self, tile_keys: impl IntoIterator<Item = K>) {
-		let mut added = Vec::new();
+		let mut added = SmallVec::<[K; 16]>::new();
+		self.insert_batch_into(tile_keys, &mut added);
+	}
+	pub fn insert_batch_into(&mut self, tile_keys: impl IntoIterator<Item = K>, added: &mut SmallVec<[K; 16]>) {
+		let start = added.len();
 		for tile_key in tile_keys {
 			if self.map.insert(tile_key) {
 				added.push(tile_key);
 			}
 		}
-		if !added.is_empty() {
-			self.index.insert_batch(added);
+		if added.len() > start {
+			self.index.insert_batch(added[start..].iter().copied());
 		}
 	}
 	pub fn remove(&mut self, tile_key: K) -> bool {
@@ -467,7 +472,7 @@ impl<K: TileIndexKey> TileKeySet<K> {
 		out
 	}
 	pub fn remove_batch(&mut self, tile_keys: impl IntoIterator<Item = K>) {
-		let mut removed = Vec::new();
+		let mut removed = SmallVec::<[K; 16]>::new();
 		for tile_key in tile_keys {
 			if self.map.remove(&tile_key) {
 				removed.push(tile_key);
