@@ -5,7 +5,8 @@ use bevy_trait_query::One;
 use smallvec::SmallVec;
 use tracy_client::span;
 
-use crate::{DataType, DirtyState, Request, StateTick, dyn_system_params::DynSystemParams};
+use crate::{DataType, DirtyState, ParamId, StateTick, dyn_system_params::DynSystemParams};
+pub use crate::{CostArgs, StorageRequestArgs};
 
 // ============================ Requester ============================
 
@@ -17,8 +18,9 @@ impl<DT: DataType> Default for StorageRequesterParams<DT> {
 
 pub type DynStorageRequesterParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, StorageRequesterParams<DT>>;
 
-pub struct CancelArgs<'a, DT: DataType> {
-	pub params: &'a DT::Params,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CancelArgs {
+	pub param_id: ParamId,
 	pub latest: DirtyState,
 	pub oldest: Option<u64>, // None if everything before latest
 }
@@ -29,13 +31,13 @@ pub trait StorageRequesterAPI<DT: DataType> {
 		&mut self,
 		storage_params: &mut DynSystemParams<StorageRequesterParams<DT>>,
 		requester: Entity,
-		requests: &[Request<DT>],
-	) -> SmallVec<[Option<(DT::Data, DirtyState)>; 1]>;
+		requests: &[StorageRequestArgs<'_, DT>],
+	) -> SmallVec<[(ParamId, Option<(DT::Data, DirtyState)>); 1]>;
 	fn cancel(
 		&mut self,
 		storage_params: &mut DynSystemParams<StorageRequesterParams<DT>>,
 		requester: Entity,
-		cancels: &[CancelArgs<'_, DT>],
+		cancels: &[CancelArgs],
 	);
 }
 
@@ -46,11 +48,11 @@ pub struct Requester<'w, 's, DT: DataType> {
 }
 
 impl<DT: DataType> Requester<'_, '_, DT> {
-	pub fn request(&mut self, requester_node: Entity, requests: &[Request<DT>]) -> SmallVec<[Option<(DT::Data, DirtyState)>; 1]> {
+	pub fn request(&mut self, requester_node: Entity, requests: &[StorageRequestArgs<'_, DT>]) -> SmallVec<[(ParamId, Option<(DT::Data, DirtyState)>); 1]> {
 		let _zone = span!("simple::Requester::request");
 		self.storage.request(&mut self.storage_params, requester_node, requests)
 	}
-	pub fn cancel(&mut self, requester_node: Entity, cancels: &[CancelArgs<'_, DT>]) {
+	pub fn cancel(&mut self, requester_node: Entity, cancels: &[CancelArgs]) {
 		let _zone = span!("simple::Requester::cancel");
 		self.storage.cancel(&mut self.storage_params, requester_node, cancels);
 	}
@@ -65,13 +67,13 @@ impl<DT: DataType> Default for RequesterParams<DT> {
 pub type DynRequesterParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, RequesterParams<DT>>;
 
 pub struct PassDataArgs<'a, DT: DataType> {
-	pub params: &'a DT::Params,
+	pub param_id: ParamId,
 	pub dirty_state: DirtyState,
 	pub data: &'a DT::Data,
 }
 
 pub struct DirtyDataArgs<'a, DT: DataType> {
-	pub params: &'a DT::Params,
+	pub param_id: ParamId,
 	pub last_clean_tick: u64,
 	pub diff: Option<&'a DT::Diff>,
 }
@@ -115,9 +117,9 @@ impl<DT: DataType> Default for StorageFulfillerParams<DT> {
 
 pub type DynStorageFulfillerParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, StorageFulfillerParams<DT>>;
 
-pub struct StoragePassDataArgs<'a, DT: DataType> {
+pub struct StoragePassDataArgs<DT: DataType> {
 	pub fulfiller: Entity,
-	pub params: &'a DT::Params,
+	pub param_id: ParamId,
 	pub dirty_state: DirtyState,
 	pub data: DT::Data,
 }
@@ -127,7 +129,7 @@ pub trait StorageFulfillerAPI<DT: DataType> {
 	fn pass_data(
 		&mut self,
 		storage_params: &mut DynStorageFulfillerParams<DT>,
-		passes: &mut [Option<StoragePassDataArgs<'_, DT>>],
+		passes: &mut [Option<StoragePassDataArgs<DT>>],
 	);
 	fn dirty_data(
 		&mut self,
@@ -143,7 +145,7 @@ pub struct DataPasser<'w, 's, DT: DataType> {
 }
 
 impl<DT: DataType> DataPasser<'_, '_, DT> {
-	pub fn pass_data(&mut self, passes: &mut [Option<StoragePassDataArgs<'_, DT>>]) {
+	pub fn pass_data(&mut self, passes: &mut [Option<StoragePassDataArgs<DT>>]) {
 		let _zone = span!("simple::DataPasser::pass_data");
 		self.storage.pass_data(&mut self.storage_params, passes);
 	}
@@ -175,40 +177,46 @@ impl<DT: DataType> Default for FulfillerParams<DT> {
 
 pub type DynFulfillerParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, FulfillerParams<DT>>;
 
+pub struct RequestArgs<DT: DataType> {
+	pub param_id: ParamId,
+	pub params: DT::Params,
+	pub allowed_tick: DirtyState,
+}
+
 #[bevy_trait_query::queryable]
 pub trait FulfillerAPI<DT: DataType> {
 	fn cost(
 		&self,
 		fulfiller_params: &mut DynFulfillerParams<DT>,
-		requests: &[Request<DT>],
+		requests: &[CostArgs<'_, DT>],
 	) -> SmallVec<[Option<f32>; 4]>; // None if the node can not fulfill the request
 	fn request(
 		&mut self,
 		fulfiller_params: &mut DynFulfillerParams<DT>,
-		requests: &mut [Option<Request<DT>>],
+		requests: &mut [Option<RequestArgs<DT>>],
 	);
 	fn cancel(
 		&mut self,
 		fulfiller_params: &mut DynFulfillerParams<DT>,
-		cancels: &[CancelArgs<'_, DT>],
+		cancels: &[CancelArgs],
 	);
 }
 
 /// [`FulfillerAPI`] for nodes that do not need [`DynFulfillerParams`].
 pub trait SimpleFulfillerAPI<DT: DataType>: 'static {
-	fn cost(&self, requests: &[Request<DT>]) -> SmallVec<[Option<f32>; 4]>;
-	fn request(&mut self, requests: &mut [Option<Request<DT>>]);
-	fn cancel(&mut self, cancels: &[CancelArgs<'_, DT>]);
+	fn cost(&self, requests: &[CostArgs<'_, DT>]) -> SmallVec<[Option<f32>; 4]>;
+	fn request(&mut self, requests: &mut [Option<RequestArgs<DT>>]);
+	fn cancel(&mut self, cancels: &[CancelArgs]);
 }
 
 impl<DT: DataType, T: SimpleFulfillerAPI<DT>> FulfillerAPI<DT> for T {
-	fn cost(&self, _fulfiller_params: &mut DynFulfillerParams<DT>, requests: &[Request<DT>]) -> SmallVec<[Option<f32>; 4]> {
+	fn cost(&self, _fulfiller_params: &mut DynFulfillerParams<DT>, requests: &[CostArgs<'_, DT>]) -> SmallVec<[Option<f32>; 4]> {
 		SimpleFulfillerAPI::cost(self, requests)
 	}
-	fn request(&mut self, _fulfiller_params: &mut DynFulfillerParams<DT>, requests: &mut [Option<Request<DT>>]) {
+	fn request(&mut self, _fulfiller_params: &mut DynFulfillerParams<DT>, requests: &mut [Option<RequestArgs<DT>>]) {
 		SimpleFulfillerAPI::request(self, requests);
 	}
-	fn cancel(&mut self, _fulfiller_params: &mut DynFulfillerParams<DT>, cancels: &[CancelArgs<'_, DT>]) {
+	fn cancel(&mut self, _fulfiller_params: &mut DynFulfillerParams<DT>, cancels: &[CancelArgs]) {
 		SimpleFulfillerAPI::cancel(self, cancels);
 	}
 }

@@ -6,9 +6,9 @@ use bevy::{
 };
 use bevy_trait_query::RegisterExt;
 use bile_data::{
-	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request,
+	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId,
 	dyn_system_params::{DynParam, RegisterDynParam},
-	simple::api::{CancelArgs, DirtyDataArgs, DynStorageFulfillerParams, DynStorageRequesterParams, StorageFulfillerAPI, StorageFulfillerParams, StoragePassDataArgs, StorageRequesterAPI, StorageRequesterParams},
+	simple::api::{CancelArgs, DirtyDataArgs, DynStorageFulfillerParams, DynStorageRequesterParams, StorageFulfillerAPI, StorageFulfillerParams, StoragePassDataArgs, StorageRequestArgs, StorageRequesterAPI, StorageRequesterParams},
 	simple::storage::{Fulfillers, Fulfilling, MissBatch, Requesters, StorageRequests},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -132,11 +132,11 @@ impl WantCommands for EntityCommands<'_> {
 #[derive(Resource)]
 pub struct ComponentStorage<DT: ComponentData> {
 	entity: Entity, // The resource entity, the storage knows the wants by it
-	entries: FxHashMap<DT::Params, Entry<DT>>,
+	entries: FxHashMap<ParamId, Entry<DT>>,
 	requests: StorageRequests<DT>,
-	moved: FxHashSet<DT::Params>,       // the components are updated at the end of the bile update
-	unsatisfied: FxHashSet<DT::Params>, // they may want data that is not up to date
-	released: FxHashSet<DT::Params>,    // nothing wants them anymore, their request is cancelled next
+	moved: FxHashSet<ParamId>,       // the components are updated at the end of the bile update
+	unsatisfied: FxHashSet<ParamId>, // they may want data that is not up to date
+	released: FxHashSet<ParamId>,    // nothing wants them anymore, their request is cancelled next
 }
 
 struct Entry<DT: ComponentData> {
@@ -155,8 +155,8 @@ impl<DT: ComponentData> Default for Entry<DT> {
 }
 
 impl<DT: ComponentData> ComponentStorage<DT> {
-	fn get(&self, components: &Query<&DT::Component>, params: &DT::Params) -> Option<(DirtyState, DT::Data)> {
-		let entry = self.entries.get(params)?;
+	fn get(&self, components: &Query<&DT::Component>, param_id: ParamId) -> Option<(DirtyState, DT::Data)> {
+		let entry = self.entries.get(&param_id)?;
 		let (dirty_state, location) = entry.stored.as_ref()?;
 		let data = match location {
 			Location::Column(data) => data.clone(),
@@ -165,36 +165,39 @@ impl<DT: ComponentData> ComponentStorage<DT> {
 		Some((*dirty_state, data))
 	}
 	// The components keep the older data until the new data is up to date
-	fn store(&mut self, params: &DT::Params, dirty_state: DirtyState, data: DT::Data) {
-		self.entries.entry(params.clone()).or_default().stored = Some((dirty_state, Location::Column(data)));
-		self.moved.insert(params.clone());
-		self.unsatisfied.insert(params.clone());
+	fn store(&mut self, param_id: ParamId, dirty_state: DirtyState, data: DT::Data) {
+		self.entries.entry(param_id).or_default().stored = Some((dirty_state, Location::Column(data)));
+		self.moved.insert(param_id);
+		self.unsatisfied.insert(param_id);
 	}
 	fn want(&mut self, params: &DT::Params, entity: Entity) {
-		let entry = self.entries.entry(params.clone()).or_default();
+		let param_id = self.requests.intern(params);
+		let entry = self.entries.entry(param_id).or_default();
 		entry.wanting.insert(entity);
 		// Its request counts right away, so the data is kept if every requester cancels before the Request stage
 		let served = matches!(entry.stored, Some((DirtyState::UpToDate, _))).then_some(DirtyState::UpToDate);
-		self.requests.request(self.entity, &Request::new(params.clone(), DirtyState::UpToDate), served);
-		self.moved.insert(params.clone());
-		self.unsatisfied.insert(params.clone());
+		self.requests.request(self.entity, param_id, DirtyState::UpToDate, served);
+		self.moved.insert(param_id);
+		self.unsatisfied.insert(param_id);
 	}
 	// `data` is what the component of the entity was
 	fn unwant(&mut self, params: &DT::Params, entity: Entity, data: DT::Data) {
-		let Some(entry) = self.entries.get_mut(params) else { return; };
+		let Some(param_id) = self.requests.id(params) else { return; };
+		let Some(entry) = self.entries.get_mut(&param_id) else { return; };
 		entry.wanting.remove(&entity);
 		// The last holder takes the data with it, so it is moved back to the column.
 		if entry.holders.remove(&entity) && entry.holders.is_empty() && let Some((_, location @ Location::Components)) = &mut entry.stored {
 			*location = Location::Column(data);
 		}
 		if entry.wanting.is_empty() {
-			self.released.insert(params.clone());
+			self.released.insert(param_id);
 		}
 	}
 	// Drops the entry if nothing wants or requests it anymore
-	fn release_unused(&mut self, params: &DT::Params) {
-		if self.entries.get(params).is_some_and(|entry| entry.wanting.is_empty()) && !self.requests.is_requested(params) {
-			self.entries.remove(params);
+	fn release_unused(&mut self, param_id: ParamId) {
+		if self.entries.get(&param_id).is_some_and(|entry| entry.wanting.is_empty()) && !self.requests.is_requested(param_id) {
+			self.entries.remove(&param_id);
+			self.requests.remove_entry(param_id);
 		}
 	}
 }
@@ -216,71 +219,74 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 		&mut self,
 		storage_params: &mut DynStorageRequesterParams<DT>,
 		requester: Entity,
-		requests: &[Request<DT>],
-	) -> SmallVec<[Option<(DT::Data, DirtyState)>; 1]> {
-		let mut out: SmallVec<[Option<(DT::Data, DirtyState)>; 1]> = SmallVec::with_capacity(requests.len());
-		out.resize_with(requests.len(), || None);
+		requests: &[StorageRequestArgs<'_, DT>],
+	) -> SmallVec<[(ParamId, Option<(DT::Data, DirtyState)>); 1]> {
+		let mut out: SmallVec<[(ParamId, Option<(DT::Data, DirtyState)>); 1]> = SmallVec::with_capacity(requests.len());
 		let (mut fulfillers, components) = storage_params.get::<ComponentRequesterSystemParams<DT>>();
 		let mut misses = MissBatch::default();
 
 		for (idx, request) in requests.iter().enumerate() {
-			if let Some((dirty_state, data)) = self.get(&components, &request.params) && dirty_state >= request.allowed_tick {
-				self.requests.request(requester, request, Some(dirty_state));
-				out[idx] = Some((data, dirty_state));
+			let param_id = self.requests.intern(request.params);
+			if let Some((dirty_state, data)) = self.get(&components, param_id) && dirty_state >= request.allowed_tick {
+				self.requests.request(requester, param_id, request.allowed_tick, Some(dirty_state));
+				out.push((param_id, Some((data, dirty_state))));
 				continue;
 			}
-			self.requests.request(requester, request, None);
-			if self.requests.is_in_flight(request) {
+			self.requests.request(requester, param_id, request.allowed_tick, None);
+			out.push((param_id, None));
+			if self.requests.is_in_flight(param_id, request.allowed_tick) {
 				continue;
 			}
 			let entries = &self.entries;
 			let storage_requests = &self.requests;
-			misses.push(idx, request, || {
-				let entry = entries.get(&request.params)?;
+			misses.push(idx, param_id, request.allowed_tick, || {
+				let entry = entries.get(&param_id)?;
 				let (_, location) = entry.stored.as_ref()?;
 				let data = match location {
 					Location::Column(data) => data.clone(),
 					Location::Components => components.get(*entry.holders.iter().next()?).ok().cloned(),
 				};
-				Some((data, storage_requests.diffs(request)?))
+				Some((data, storage_requests.diffs(param_id, request.allowed_tick)?))
 			});
 		}
 
-		if !misses.requests.is_empty() {
-			let results = fulfillers.request(&mut misses);
+		if !misses.param_ids.is_empty() {
+			let results = fulfillers.request(&self.requests, &mut misses);
 			for (miss_idx, fulfilling) in results.into_iter().enumerate() {
 				let Some(fulfilling) = fulfilling else { continue; };
 				let targets = &misses.targets[miss_idx];
-				let request = &misses.requests[miss_idx];
+				let param_id = misses.param_ids[miss_idx];
+				let allowed_tick = misses.allowed_ticks[miss_idx];
 				let diffs_len = misses.diffs_lens[miss_idx];
 				match fulfilling {
 					Fulfilling::Applied(data) => {
-						let dirty_state = self.requests.applied(&request.params, diffs_len);
-						self.store(&request.params, dirty_state, data.clone());
+						let dirty_state = self.requests.applied(param_id, diffs_len);
+						self.store(param_id, dirty_state, data.clone());
 						let mut remaining = targets.len();
 						let mut data = Some(data);
 						for &req_idx in targets {
-							self.requests.request(requester, &requests[req_idx], Some(dirty_state));
+							self.requests.request(requester, param_id, requests[req_idx].allowed_tick, Some(dirty_state));
 							remaining -= 1;
 							let item_data = if remaining == 0 {
 								data.take().expect("last target")
 							} else {
 								data.as_ref().expect("still present").clone()
 							};
-							out[req_idx] = Some((item_data, dirty_state));
+							out[req_idx].1 = Some((item_data, dirty_state));
 						}
 					}
-					Fulfilling::Applying(diff_fulfiller) => self.requests.diffing(request, diff_fulfiller, diffs_len),
-					Fulfilling::Requested(fulfiller) => self.requests.passed_on(request, fulfiller),
+					Fulfilling::Applying(diff_fulfiller) => self.requests.diffing(param_id, allowed_tick, diff_fulfiller, diffs_len),
+					Fulfilling::Requested(fulfiller) => self.requests.passed_on(param_id, allowed_tick, fulfiller),
 				}
 			}
 		}
 
 		for (idx, request) in requests.iter().enumerate() {
-			if out[idx].is_some() { continue; }
-			if let Some((dirty_state, data)) = self.get(&components, &request.params) && dirty_state >= request.allowed_tick {
-				self.requests.request(requester, request, Some(dirty_state));
-				out[idx] = Some((data, dirty_state));
+			if out[idx].1.is_some() { continue; }
+			let param_id = out[idx].0;
+			if let Some((dirty_state, data)) = self.get(&components, param_id) && dirty_state >= request.allowed_tick {
+				self.requests.request(requester, param_id, request.allowed_tick, Some(dirty_state));
+				out[idx].1 = Some((data, dirty_state));
 			}
 		}
 		out
@@ -290,22 +296,20 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 		&mut self,
 		storage_params: &mut DynStorageRequesterParams<DT>,
 		requester: Entity,
-		cancels: &[CancelArgs<'_, DT>],
+		cancels: &[CancelArgs],
 	) {
-		let mut cancel_grouped: SmallVec<[(Entity, usize, DirtyState, Option<u64>); 8]> = SmallVec::new();
+		let mut cancel_grouped: SmallVec<[(Entity, ParamId, DirtyState, Option<u64>); 8]> = SmallVec::new();
 		let mut cancel_raw: SmallVec<[(Entity, DirtyState, Option<u64>); 8]> = SmallVec::new();
-		let mut param_refs: SmallVec<[&DT::Params; 8]> = SmallVec::with_capacity(cancels.len());
-		for (param_idx, &CancelArgs { params, latest, oldest }) in cancels.iter().enumerate() {
-			param_refs.push(params);
+		for &CancelArgs { param_id, latest, oldest } in cancels {
 			cancel_raw.clear();
-			self.requests.cancel_into(requester, params, latest, oldest, &mut cancel_raw);
-			self.release_unused(params);
+			self.requests.cancel_into(requester, param_id, latest, oldest, &mut cancel_raw);
+			self.release_unused(param_id);
 			for (fulfiller, latest, oldest) in cancel_raw.drain(..) {
-				cancel_grouped.push((fulfiller, param_idx, latest, oldest));
+				cancel_grouped.push((fulfiller, param_id, latest, oldest));
 			}
 		}
 		if !cancel_grouped.is_empty() {
-			storage_params.get::<ComponentRequesterSystemParams<DT>>().0.cancel(&mut cancel_grouped, &param_refs);
+			storage_params.get::<ComponentRequesterSystemParams<DT>>().0.cancel(&mut cancel_grouped);
 		}
 	}
 }
@@ -314,32 +318,32 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 	fn pass_data(
 		&mut self,
 		storage_params: &mut DynStorageFulfillerParams<DT>,
-		passes: &mut [Option<StoragePassDataArgs<'_, DT>>],
+		passes: &mut [Option<StoragePassDataArgs<DT>>],
 	) {
 		let mut accepted: SmallVec<[(usize, DirtyState); 8]> = SmallVec::new();
 		let mut deliveries: SmallVec<[(Entity, usize, DirtyState); 8]> = SmallVec::new();
-		let mut batch_ticks: FxSmallMap<8, DT::Params, DirtyState> = FxSmallMap::default();
+		let mut batch_ticks: FxSmallMap<8, ParamId, DirtyState> = FxSmallMap::default();
 		for (idx, pass_slot) in passes.iter_mut().enumerate() {
 			let Some(pass) = pass_slot.as_ref() else { continue; };
-			let Some(dirty_state) = self.requests.answered(pass.fulfiller, pass.params, pass.dirty_state) else {
+			let Some(dirty_state) = self.requests.answered(pass.fulfiller, pass.param_id, pass.dirty_state) else {
 				*pass_slot = None;
 				continue;
 			};
-			let existing_tick = batch_ticks.get(pass.params).copied()
-				.or_else(|| self.entries.get(pass.params).and_then(|entry| entry.stored.as_ref()).map(|(stored, _)| *stored));
+			let existing_tick = batch_ticks.get(&pass.param_id).copied()
+				.or_else(|| self.entries.get(&pass.param_id).and_then(|entry| entry.stored.as_ref()).map(|(stored, _)| *stored));
 			if existing_tick.is_some_and(|stored| stored > dirty_state) {
 				*pass_slot = None;
 				continue;
 			}
 			// The wants are not requesters, they get the data at the end of the bile update
-			let Some(requesters) = self.requests.pass_data(pass.fulfiller, pass.params, dirty_state) else {
+			let Some(requesters) = self.requests.pass_data(pass.fulfiller, pass.param_id, dirty_state) else {
 				*pass_slot = None;
 				continue;
 			};
 			for requester in requesters {
 				deliveries.push((requester, idx, dirty_state));
 			}
-			batch_ticks.insert(pass.params.clone(), dirty_state);
+			batch_ticks.insert(pass.param_id, dirty_state);
 			accepted.push((idx, dirty_state));
 		}
 		if !deliveries.is_empty() {
@@ -347,7 +351,7 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 		}
 		for (idx, dirty_state) in accepted {
 			let pass = passes[idx].take().expect("accepted pass must be Some");
-			self.store(pass.params, dirty_state, pass.data);
+			self.store(pass.param_id, dirty_state, pass.data);
 		}
 	}
 
@@ -357,12 +361,12 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 		dirtied: &[DirtyDataArgs<'_, DT>],
 	) {
 		let mut deliveries: SmallVec<[(Entity, usize); 8]> = SmallVec::new();
-		for (idx, &DirtyDataArgs { params, last_clean_tick, diff }) in dirtied.iter().enumerate() {
-			if !self.requests.has_dirty(params, last_clean_tick) && let Some((dirty_state, _)) = self.entries.get_mut(params).and_then(|entry| entry.stored.as_mut()) {
+		for (idx, &DirtyDataArgs { param_id, last_clean_tick, diff }) in dirtied.iter().enumerate() {
+			if !self.requests.has_dirty(param_id, last_clean_tick) && let Some((dirty_state, _)) = self.entries.get_mut(&param_id).and_then(|entry| entry.stored.as_mut()) {
 				*dirty_state = (*dirty_state).min(DirtyState::Dirty { tick: last_clean_tick });
-				self.unsatisfied.insert(params.clone());
+				self.unsatisfied.insert(param_id);
 			}
-			let Some(requesters) = self.requests.dirty_data(params, last_clean_tick, diff) else { continue; };
+			let Some(requesters) = self.requests.dirty_data(param_id, last_clean_tick, diff) else { continue; };
 			for requester in requesters {
 				deliveries.push((requester, idx));
 			}
@@ -375,24 +379,23 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 
 fn cancel_unwanted<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut storage_params: DynStorageRequesterParams<DT>) {
 	let storage = &mut *storage;
-	let to_cancel: Vec<DT::Params> = std::mem::take(&mut storage.released)
+	let cancels: SmallVec<[CancelArgs; 8]> = std::mem::take(&mut storage.released)
 		.into_iter()
 		// wanted again
-		.filter(|params| !storage.entries.get(params).is_some_and(|entry| !entry.wanting.is_empty()))
+		.filter(|param_id| !storage.entries.get(param_id).is_some_and(|entry| !entry.wanting.is_empty()))
+		.map(|param_id| CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None })
 		.collect();
-	if to_cancel.is_empty() { return; }
-	let cancels: SmallVec<[CancelArgs<'_, DT>; 8]> = to_cancel.iter()
-		.map(|params| CancelArgs { params, latest: DirtyState::UpToDate, oldest: None })
-		.collect();
-	storage.cancel(&mut storage_params, storage.entity, &cancels);
+	if !cancels.is_empty() {
+		storage.cancel(&mut storage_params, storage.entity, &cancels);
+	}
 }
 
 fn pass_applied<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut requesters: Requesters<DT>, components: Query<&DT::Component>) {
-	let mut entries: SmallVec<[(DT::Params, DirtyState, DT::Data); 8]> = SmallVec::new();
+	let mut entries: SmallVec<[(ParamId, DirtyState, DT::Data); 8]> = SmallVec::new();
 	let mut deliveries: SmallVec<[(Entity, usize, DirtyState); 8]> = SmallVec::new();
-	for params in storage.requests.take_applied() {
-		let Some((dirty_state, data)) = storage.get(&components, &params) else { continue; };
-		let Some(satisfied) = storage.requests.satisfied(&params, dirty_state) else { continue; };
+	for param_id in storage.requests.take_applied() {
+		let Some((dirty_state, data)) = storage.get(&components, param_id) else { continue; };
+		let Some(satisfied) = storage.requests.satisfied(param_id, dirty_state) else { continue; };
 		let idx = entries.len();
 		let mut any = false;
 		for requester in satisfied {
@@ -400,11 +403,11 @@ fn pass_applied<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mu
 			any = true;
 		}
 		if any {
-			entries.push((params, dirty_state, data));
+			entries.push((param_id, dirty_state, data));
 		}
 	}
 	if !deliveries.is_empty() {
-		let stored_refs: SmallVec<[(&DT::Params, &DT::Data); 8]> = entries.iter().map(|(params, _, data)| (params, data)).collect();
+		let stored_refs: SmallVec<[(ParamId, &DT::Data); 8]> = entries.iter().map(|(param_id, _, data)| (*param_id, data)).collect();
 		requesters.pass_stored(&mut deliveries, &stored_refs);
 	}
 }
@@ -414,36 +417,37 @@ fn request_again<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, m
 	let storage = &mut *storage;
 	let (mut fulfillers, components) = storage_params.get::<ComponentRequesterSystemParams<DT>>();
 	let mut misses = MissBatch::default();
-	for request in storage.requests.take_fell_short() {
+	for (param_id, allowed_tick) in storage.requests.take_fell_short() {
 		// Not if the stored data is enough by now, the requesters that wait get that in the PassData stage
-		if storage.entries.get(&request.params).and_then(|entry| entry.stored.as_ref()).is_some_and(|(stored, _)| *stored >= request.allowed_tick) { continue; }
-		if !storage.requests.is_waited(&request) || storage.requests.is_in_flight(&request) { continue; }
-		let idx = misses.requests.len();
+		if storage.entries.get(&param_id).and_then(|entry| entry.stored.as_ref()).is_some_and(|(stored, _)| *stored >= allowed_tick) { continue; }
+		if !storage.requests.is_waited(param_id, allowed_tick) || storage.requests.is_in_flight(param_id, allowed_tick) { continue; }
+		let idx = misses.param_ids.len();
 		let entries = &storage.entries;
 		let storage_requests = &storage.requests;
-		misses.push(idx, &request, || {
-			let entry = entries.get(&request.params)?;
+		misses.push(idx, param_id, allowed_tick, || {
+			let entry = entries.get(&param_id)?;
 			let (_, location) = entry.stored.as_ref()?;
 			let data = match location {
 				Location::Column(data) => data.clone(),
 				Location::Components => components.get(*entry.holders.iter().next()?).ok().cloned(),
 			};
-			Some((data, storage_requests.diffs(&request)?))
+			Some((data, storage_requests.diffs(param_id, allowed_tick)?))
 		});
 	}
-	if misses.requests.is_empty() { return; }
-	let results = fulfillers.request(&mut misses);
+	if misses.param_ids.is_empty() { return; }
+	let results = fulfillers.request(&storage.requests, &mut misses);
 	for (miss_idx, fulfilling) in results.into_iter().enumerate() {
 		let Some(fulfilling) = fulfilling else { continue; };
-		let request = &misses.requests[miss_idx];
+		let param_id = misses.param_ids[miss_idx];
+		let allowed_tick = misses.allowed_ticks[miss_idx];
 		let diffs_len = misses.diffs_lens[miss_idx];
 		match fulfilling {
 			Fulfilling::Applied(data) => {
-				let dirty_state = storage.requests.applied(&request.params, diffs_len);
-				storage.store(&request.params, dirty_state, data);
+				let dirty_state = storage.requests.applied(param_id, diffs_len);
+				storage.store(param_id, dirty_state, data);
 			}
-			Fulfilling::Applying(diff_fulfiller) => storage.requests.diffing(request, diff_fulfiller, diffs_len),
-			Fulfilling::Requested(fulfiller) => storage.requests.passed_on(request, fulfiller),
+			Fulfilling::Applying(diff_fulfiller) => storage.requests.diffing(param_id, allowed_tick, diff_fulfiller, diffs_len),
+			Fulfilling::Requested(fulfiller) => storage.requests.passed_on(param_id, allowed_tick, fulfiller),
 		}
 	}
 }
@@ -451,14 +455,16 @@ fn request_again<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, m
 // The wants keep their component up to date
 fn request_wanted<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut storage_params: DynStorageRequesterParams<DT>) {
 	let storage = &mut *storage;
-	let requests: SmallVec<[Request<DT>; 8]> = std::mem::take(&mut storage.unsatisfied)
+	let params_list: SmallVec<[DT::Params; 8]> = std::mem::take(&mut storage.unsatisfied)
 		.into_iter()
-		.filter(|params| storage.entries.get(params).is_some_and(|entry| !entry.wanting.is_empty()))
-		.map(|params| Request::new(params, DirtyState::UpToDate))
+		.filter(|param_id| storage.entries.get(param_id).is_some_and(|entry| !entry.wanting.is_empty()))
+		.filter_map(|param_id| storage.requests.params(param_id).cloned())
 		.collect();
-	if !requests.is_empty() {
-		storage.request(&mut storage_params, storage.entity, &requests);
-	}
+	if params_list.is_empty() { return; }
+	let requests: SmallVec<[StorageRequestArgs<'_, DT>; 8]> = params_list.iter()
+		.map(|params| StorageRequestArgs { params, allowed_tick: DirtyState::UpToDate })
+		.collect();
+	storage.request(&mut storage_params, storage.entity, &requests);
 }
 
 // Right away, so a want that moves to another entity in the same frame keeps the data
@@ -486,8 +492,8 @@ fn update_components<DT: ComponentData>(
 	mut resolved: MessageWriter<ComponentResolved>,
 ) {
 	let storage = &mut *storage;
-	for params in std::mem::take(&mut storage.moved) {
-		let Some(entry) = storage.entries.get_mut(&params) else { continue; };
+	for param_id in std::mem::take(&mut storage.moved) {
+		let Some(entry) = storage.entries.get_mut(&param_id) else { continue; };
 		if entry.wanting.is_empty() { continue; }
 		let (data, entities): (DT::Data, Vec<Entity>) = match &mut entry.stored {
 			Some((DirtyState::UpToDate, location @ Location::Column(_))) => {

@@ -4,7 +4,7 @@ use bevy::{ecs::system::SystemParam, prelude::*};
 use smallvec::SmallVec;
 
 use crate::{
-	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, dyn_system_params::DynSystemParams,
+	BileDataSchedule, BileDataSystemSet, DataType, dyn_system_params::DynSystemParams,
 	streaming::{api as streaming_api, gather::{self, BileRegisterGather}},
 };
 use super::super::{
@@ -37,13 +37,13 @@ where
 {
 	fn request(&mut self, requests: &[streaming_api::StreamRequestArgs<DT>]) {
 		for req in requests {
-			self.core.events.push(StreamEvent::Request(req.stream_id, req.request.clone()));
+			self.core.events.push(StreamEvent::Request(req.stream_id, req.param_id, req.params.clone(), req.allowed_tick));
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs<'_, DT>]) {
+	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
 		for cancel in cancels {
-			self.core.events.push(StreamEvent::Cancel(cancel.params.clone(), cancel.latest, cancel.oldest));
+			self.core.events.push(StreamEvent::Cancel(cancel.param_id, cancel.latest, cancel.oldest));
 		}
 	}
 }
@@ -54,7 +54,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 		DynSystemParams<NodeQueryParams<Q>>,
 		gather::DataDirtier<'static, 'static, DT>,
 	)>,
-	mut scratch: Local<StreamPropagateScratch<DT, Q>>,
+	mut scratch: Local<StreamPropagateScratch<Q>>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -69,7 +69,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 		|node| &mut node.core,
 		|dirtier, entries| {
 			let dirtied: SmallVec<[streaming_api::DirtyDataArgs<'_, DT>; 8]> = entries.iter()
-				.map(|(p, tick)| streaming_api::DirtyDataArgs { params: p, last_clean_tick: *tick, diff: None })
+				.map(|&(param_id, tick)| streaming_api::DirtyDataArgs { param_id, last_clean_tick: tick, diff: None })
 				.collect();
 			dirtier.mark_dirty(&dirtied);
 		},
@@ -110,7 +110,7 @@ fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
 
 struct GatherPassScratch<DT: DataType> {
 	poll: StreamPollScratch<DT>,
-	ops: Vec<(Entity, DT::Params, StreamPassOp<DT::Data>)>,
+	ops: Vec<(Entity, StreamPassOp<DT::Data>)>,
 }
 
 impl<DT: DataType> Default for GatherPassScratch<DT> {
@@ -139,44 +139,32 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 	ops.clear();
 	{
 		let mut nodes = params.p0();
-		stream_poll_outputs(&mut nodes, poll, |node| &mut node.core, |node_entity, out_params, op| {
-			ops.push((node_entity, out_params.clone(), op));
+		stream_poll_outputs(&mut nodes, poll, |node| &mut node.core, |node_entity, op| {
+			ops.push((node_entity, op));
 		});
 	}
 	if ops.is_empty() { return; }
 
-	let mut push_meta: SmallVec<[(Entity, DT::Params, streaming_api::StreamId, DirtyState); 8]> = SmallVec::new();
-	let mut push_data: SmallVec<[Option<DT::Data>; 8]> = SmallVec::new();
-	let mut finish_meta: SmallVec<[(Entity, DT::Params, streaming_api::StreamId); 8]> = SmallVec::new();
-	for (node_entity, out_params, op) in ops.drain(..) {
+	let mut pushes: SmallVec<[Option<gather::GatherPushArgs<DT>>; 8]> = SmallVec::new();
+	let mut finishes: SmallVec<[gather::GatherFinishArgs; 8]> = SmallVec::new();
+	for (source_entity, op) in ops.drain(..) {
 		match op {
 			StreamPassOp::Push(stream_id, dirty_state, data) => {
-				push_meta.push((node_entity, out_params, stream_id, dirty_state));
-				push_data.push(Some(data));
+				pushes.push(Some(gather::GatherPushArgs {
+					source_entity,
+					stream_id,
+					dirty_state,
+					data,
+				}));
 			}
 			StreamPassOp::Finish(stream_id) => {
-				finish_meta.push((node_entity, out_params, stream_id));
+				finishes.push(gather::GatherFinishArgs {
+					source_entity,
+					stream_id,
+				});
 			}
 		}
 	}
-
-	let mut pushes: SmallVec<[Option<gather::GatherPushArgs<'_, DT>>; 8]> = push_meta.iter()
-		.zip(push_data.iter_mut())
-		.map(|((source_entity, params, stream_id, dirty_state), data)| Some(gather::GatherPushArgs {
-			source_entity: *source_entity,
-			stream_id: *stream_id,
-			params,
-			dirty_state: *dirty_state,
-			data: data.take().expect("Matched push meta and data"),
-		}))
-		.collect();
-	let finishes: SmallVec<[gather::GatherFinishArgs<'_, DT>; 8]> = finish_meta.iter()
-		.map(|(source_entity, params, stream_id)| gather::GatherFinishArgs {
-			source_entity: *source_entity,
-			stream_id: *stream_id,
-			params,
-		})
-		.collect();
 
 	let mut passer = params.p1();
 	if !pushes.is_empty() {

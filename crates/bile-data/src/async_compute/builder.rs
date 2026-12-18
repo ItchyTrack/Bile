@@ -3,7 +3,7 @@ use std::{any::TypeId, marker::PhantomData};
 use bevy::prelude::*;
 use rustc_hash::FxHashSet;
 
-use crate::{DataType, Request};
+use crate::{CostArgs, DataType};
 use super::{
 	param::NodeFunction,
 	query::{Before, During, NodeQuery, QueryBatch, QueryMapper},
@@ -11,14 +11,14 @@ use super::{
 };
 
 /// Optional cost evaluator for async compute nodes. Defaults to `Some(1.0)`.
-pub struct CostFn<DT: DataType>(Option<Box<dyn Fn(&Request<DT>) -> Option<f32> + Send + Sync>>);
+pub struct CostFn<DT: DataType>(Option<Box<dyn Fn(&CostArgs<'_, DT>) -> Option<f32> + Send + Sync>>);
 
 impl<DT: DataType> CostFn<DT> {
 	pub(crate) fn default_cost() -> Self {
 		Self(None)
 	}
 
-	pub(crate) fn eval(&self, request: &Request<DT>) -> Option<f32> {
+	pub(crate) fn eval(&self, request: &CostArgs<'_, DT>) -> Option<f32> {
 		match &self.0 {
 			None => Some(1.0),
 			Some(f) => f(request),
@@ -197,7 +197,7 @@ impl<'a, Target: ComputeTarget, Map> AsyncComputeBuilder<'a, Target, Map> {
 	/// Sets a custom cost function for fulfilling requests. Defaults to `Some(1.0)`.
 	pub fn cost(
 		mut self,
-		cost: impl Fn(&Request<Target::Data>) -> Option<f32> + Send + Sync + 'static,
+		cost: impl Fn(&CostArgs<'_, Target::Data>) -> Option<f32> + Send + Sync + 'static,
 	) -> Self {
 		self.cost = CostFn(Some(Box::new(cost)));
 		self

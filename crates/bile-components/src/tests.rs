@@ -1,8 +1,8 @@
 use bevy::ecs::system::RunSystemOnce;
 use bevy_trait_query::RegisterExt;
 use bile_data::{
-	BileDataPlugin,
-	simple::api::{CancelArgs, DataDirtier, DataPasser, DirtyDataArgs, FulfillerAPI, PassDataArgs, Requester, RequesterAPI, SimpleFulfillerAPI, SimpleRequesterAPI, StoragePassDataArgs},
+	BileDataPlugin, ParamId,
+	simple::api::{CancelArgs, CostArgs, DataDirtier, DataPasser, DirtyDataArgs, FulfillerAPI, PassDataArgs, RequestArgs, Requester, RequesterAPI, SimpleFulfillerAPI, SimpleRequesterAPI, StoragePassDataArgs, StorageRequestArgs},
 	simple::diff::{BileRegisterDiff, DiffApplyingNode, DiffApplyArgs, DiffCostArgs, DiffPassDataArgs},
 };
 use smallvec::SmallVec;
@@ -40,19 +40,24 @@ impl ComponentData for OtherNum {
 struct Producer {
 	requests: Vec<u32>,
 	cancels: Vec<(u32, DirtyState, Option<u64>)>,
+	by_param: FxHashMap<ParamId, u32>,
+	param_ids: FxHashMap<u32, ParamId>,
 }
 
 impl SimpleFulfillerAPI<Num> for Producer {
-	fn cost(&self, requests: &[Request<Num>]) -> SmallVec<[Option<f32>; 4]> { smallvec::smallvec![Some(1.0); requests.len()] }
-	fn request(&mut self, requests: &mut [Option<Request<Num>>]) {
+	fn cost(&self, requests: &[CostArgs<'_, Num>]) -> SmallVec<[Option<f32>; 4]> { smallvec::smallvec![Some(1.0); requests.len()] }
+	fn request(&mut self, requests: &mut [Option<RequestArgs<Num>>]) {
 		for request in requests {
 			let Some(request) = request.take() else { continue; };
+			self.by_param.insert(request.param_id, request.params);
+			self.param_ids.insert(request.params, request.param_id);
 			self.requests.push(request.params);
 		}
 	}
-	fn cancel(&mut self, cancels: &[CancelArgs<'_, Num>]) {
+	fn cancel(&mut self, cancels: &[CancelArgs]) {
 		for cancel in cancels {
-			self.cancels.push((*cancel.params, cancel.latest, cancel.oldest));
+			let params = self.by_param[&cancel.param_id];
+			self.cancels.push((params, cancel.latest, cancel.oldest));
 		}
 	}
 }
@@ -71,16 +76,18 @@ fn setup() -> (App, Entity, Entity) {
 }
 
 fn pass(app: &mut App, producer: Entity, params: u32, data: Option<Value>) {
+	let param_id = app.world().get::<Producer>(producer).unwrap().param_ids[&params];
 	app.world_mut()
-		.run_system_once(move |mut passer: DataPasser<Num>| passer.pass_data(&mut [Some(StoragePassDataArgs { fulfiller: producer, params: &params, dirty_state: DirtyState::UpToDate, data: data.clone() })]))
+		.run_system_once(move |mut passer: DataPasser<Num>| passer.pass_data(&mut [Some(StoragePassDataArgs { fulfiller: producer, param_id, dirty_state: DirtyState::UpToDate, data: data.clone() })]))
 		.unwrap();
 }
 
 fn dirty(app: &mut App, diff: Option<u32>) {
+	let param_id = app.world().resource::<ComponentStorage<Num>>().requests.id(&3).unwrap();
 	app.world_mut()
 		.run_system_once(move |mut dirtier: DataDirtier<Num>| {
 			let tick = dirtier.current_tick();
-			dirtier.mark_dirty(&[DirtyDataArgs { params: &3, last_clean_tick: tick, diff: diff.as_ref() }]);
+			dirtier.mark_dirty(&[DirtyDataArgs { param_id, last_clean_tick: tick, diff: diff.as_ref() }]);
 		})
 		.unwrap();
 }
@@ -299,7 +306,8 @@ fn diffs_applied_later_reach_the_component() {
 	dirty(&mut app, Some(5));
 	app.update();
 	assert_eq!(producer(&app, source).requests, vec![3]);
-	app.world_mut().run_system_once(move |mut passer: bile_data::simple::diff::DataPasser<Num>| passer.pass_data(&mut [Some(DiffPassDataArgs { source_entity: adder, params: &3, data: Some(Value(35)) })])).unwrap();
+	let param_id = app.world().resource::<ComponentStorage<Num>>().requests.id(&3).unwrap();
+	app.world_mut().run_system_once(move |mut passer: bile_data::simple::diff::DataPasser<Num>| passer.pass_data(&mut [Some(DiffPassDataArgs { source_entity: adder, param_id, data: Some(Value(35)) })])).unwrap();
 	app.update();
 	assert_eq!(app.world().get::<Value>(entity), Some(&Value(35)));
 }
@@ -316,12 +324,13 @@ impl SimpleRequesterAPI<Num> for Consumer {
 
 fn request(app: &mut App, consumer: Entity) -> Option<Option<Value>> {
 	app.world_mut()
-		.run_system_once(move |mut requester: Requester<Num>| requester.request(consumer, &[Request::new(3, DirtyState::UpToDate)])[0].take().map(|(data, _)| data))
+		.run_system_once(move |mut requester: Requester<Num>| requester.request(consumer, &[StorageRequestArgs { params: &3, allowed_tick: DirtyState::UpToDate }])[0].1.take().map(|(data, _)| data))
 		.unwrap()
 }
 
 fn cancel(app: &mut App, consumer: Entity) {
-	app.world_mut().run_system_once(move |mut requester: Requester<Num>| requester.cancel(consumer, &[CancelArgs { params: &3, latest: DirtyState::UpToDate, oldest: None }])).unwrap();
+	let param_id = app.world().resource::<ComponentStorage<Num>>().requests.id(&3).unwrap();
+	app.world_mut().run_system_once(move |mut requester: Requester<Num>| requester.cancel(consumer, &[CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None }])).unwrap();
 }
 
 #[test]
