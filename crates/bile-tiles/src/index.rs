@@ -1,7 +1,7 @@
-use std::collections::hash_map::Entry;
 use std::fmt::Debug;
 use std::hash::Hash;
 
+use bevy::math::I64Vec3;
 use bevy::prelude::*;
 use bile_math::NonZeroRegion;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -14,190 +14,94 @@ pub trait TileIndexKey: Debug + Copy + Eq + Hash {
 	fn region(self) -> NonZeroRegion;
 }
 
-/// Coarsest bin level. Bins at this level are `2^30` wide, the largest size that fits in an `i32`, and have no parent.
-const MAX_LOD: u8 = (i32::BITS - 2) as u8;
-const LOD_COUNT: usize = MAX_LOD as usize + 1;
+/// Coarsest key level. Bins at this level are `2^30` wide, the largest size that fits in an `i32`.
+const MAX_KEY_LOD: u8 = (i32::BITS - 2) as u8;
+const NO_NODE: u32 = u32::MAX;
+const NO_BUCKET: u32 = u32::MAX;
 
-/// One aligned cube of space: the bin at `(lod, min)`.
-#[derive(Debug, Clone)]
-struct Node<K> {
-	/// Keys binned at this level that intersect this bin.
-	keys: FxSmallSet<8, K>,
-	/// Which of the eight child bins exist. A bin exists only while it or one of its descendants holds a key.
-	children: u8,
+#[derive(Debug, Clone, Copy)]
+struct Node {
+	children: [u32; 8],
+	bucket: u32,
+	child_mask: u8,
 }
 
-impl<K> Node<K> {
-	fn is_unused(&self) -> bool {
-		self.keys.is_empty() && self.children == 0
-	}
+impl Node {
+	const EMPTY: Self = Self {
+		children: [NO_NODE; 8],
+		bucket: NO_BUCKET,
+		child_mask: 0,
+	};
 }
 
-/// Spatial index over keys of any size.
+/// Spatial index over keys of any size, backed by a flat arena octree.
 ///
-/// A key is stored in the bins of the level matching its size, as in a multi-level grid. The bins of all levels
-/// also form a sparse octree: each bin records which of its children exist, so a query over a large region
-/// descends only into occupied space.
+/// Keys are placed in the overlapping `2^lod`-sized nodes matching their size (`bin_lod`), while the
+/// single root `(root_pos, root_lod)` expands and shrinks tightly around the occupied space.
 #[derive(Debug, Clone)]
 pub struct TileIndex<K: TileIndexKey> {
-	/// The existing bins of each level, by minimum corner.
-	levels: [FxHashMap<IVec3, Node<K>>; LOD_COUNT],
-	/// Number of keys binned at each level, so queries can skip unused levels.
-	keys_per_lod: [u32; LOD_COUNT],
+	nodes: Vec<Node>,
+	free_nodes: Vec<u32>,
+	buckets: Vec<SmallVec<[K; 2]>>,
+	free_buckets: Vec<u32>,
+	root: u32,
+	root_pos: I64Vec3,
+	root_lod: u8,
 }
 
 impl<K: TileIndexKey> Default for TileIndex<K> {
 	fn default() -> Self {
-		Self { levels: default(), keys_per_lod: default() }
+		Self {
+			nodes: Vec::new(),
+			free_nodes: Vec::new(),
+			buckets: Vec::new(),
+			free_buckets: Vec::new(),
+			root: NO_NODE,
+			root_pos: I64Vec3::ZERO,
+			root_lod: 0,
+		}
 	}
 }
 
 impl<K: TileIndexKey> TileIndex<K> {
 	pub fn insert(&mut self, key: K) {
-		let lod = bin_lod(key.region().size());
-		let mut inserted = false;
-		for_each_bin_intersecting_key(key, lod, |bin| {
-			match self.levels[lod as usize].entry(bin) {
-				Entry::Occupied(mut entry) => {
-					let node = entry.get_mut();
-					if !node.keys.contains(&key) {
-						node.keys.insert(key);
-						inserted = true;
-					}
-				}
-				Entry::Vacant(entry) => {
-					entry.insert(Node { keys: FxSmallSet::<8, K>::from_iter([key]), children: 0 });
-					inserted = true;
-					self.link_to_parent(lod, bin);
-				}
-			}
-		});
-		if inserted {
-			self.keys_per_lod[lod as usize] += 1;
-		}
+		let key_region = key.region();
+		let key_lod = bin_lod(key_region.size());
+		let key_min = key_region.min().as_i64vec3();
+		let key_max = key_region.max().as_i64vec3();
+		self.ensure_covers(key_min, key_max, key_lod);
+		self.insert_into(self.root, self.root_pos, self.root_lod, key, key_lod, key_min, key_max);
 	}
 
 	pub fn insert_batch(&mut self, keys: impl IntoIterator<Item = K>) {
-		let mut created: [Vec<IVec3>; LOD_COUNT] = std::array::from_fn(|_| Vec::new());
 		for key in keys {
-			let lod = bin_lod(key.region().size());
-			let mut inserted = false;
-			for_each_bin_intersecting_key(key, lod, |bin| {
-				match self.levels[lod as usize].entry(bin) {
-					Entry::Occupied(mut entry) => {
-						let node = entry.get_mut();
-						if !node.keys.contains(&key) {
-							node.keys.insert(key);
-							inserted = true;
-						}
-					}
-					Entry::Vacant(entry) => {
-						entry.insert(Node { keys: FxSmallSet::<8, K>::from_iter([key]), children: 0 });
-						inserted = true;
-						created[lod as usize].push(bin);
-					}
-				}
-			});
-			if inserted {
-				self.keys_per_lod[lod as usize] += 1;
-			}
-		}
-		for lod in 0..MAX_LOD as usize {
-			let bins = std::mem::take(&mut created[lod]);
-			if bins.is_empty() { continue; }
-			let parents = &mut self.levels[lod + 1];
-			let next_created = &mut created[lod + 1];
-			for bin in bins {
-				let parent = align_to_lod_bin(bin, lod as u8 + 1);
-				let bit = child_bit(bin, parent, lod as u8);
-				match parents.entry(parent) {
-					Entry::Occupied(mut entry) => {
-						entry.get_mut().children |= bit;
-					}
-					Entry::Vacant(entry) => {
-						entry.insert(Node { keys: FxSmallSet::default(), children: bit });
-						next_created.push(parent);
-					}
-				}
-			}
+			self.insert(key);
 		}
 	}
 
 	pub fn remove(&mut self, key: K) {
-		let lod = bin_lod(key.region().size());
-		let mut removed = false;
-		for_each_bin_intersecting_key(key, lod, |bin| {
-			let Some(node) = self.levels[lod as usize].get_mut(&bin) else { return };
-			let len = node.keys.len();
-			node.keys.retain(|candidate| *candidate != key);
-			removed |= node.keys.len() != len;
-			if node.is_unused() {
-				self.levels[lod as usize].remove(&bin);
-				self.unlink_from_parent(lod, bin);
-			}
-		});
-		if removed {
-			self.keys_per_lod[lod as usize] -= 1;
-		}
+		self.remove_no_shrink(key);
+		self.shrink_root();
 	}
 
 	pub fn remove_batch(&mut self, keys: impl IntoIterator<Item = K>) {
-		let mut removed_bins: [Vec<IVec3>; LOD_COUNT] = std::array::from_fn(|_| Vec::new());
 		for key in keys {
-			let lod = bin_lod(key.region().size());
-			let mut removed = false;
-			for_each_bin_intersecting_key(key, lod, |bin| {
-				let Some(node) = self.levels[lod as usize].get_mut(&bin) else { return };
-				let len = node.keys.len();
-				node.keys.retain(|candidate| *candidate != key);
-				removed |= node.keys.len() != len;
-				if node.is_unused() {
-					self.levels[lod as usize].remove(&bin);
-					removed_bins[lod as usize].push(bin);
-				}
-			});
-			if removed {
-				self.keys_per_lod[lod as usize] -= 1;
-			}
+			self.remove_no_shrink(key);
 		}
-		for lod in 0..MAX_LOD as usize {
-			let bins = std::mem::take(&mut removed_bins[lod]);
-			if bins.is_empty() { continue; }
-			let parents = &mut self.levels[lod + 1];
-			let next_removed = &mut removed_bins[lod + 1];
-			for bin in bins {
-				let parent = align_to_lod_bin(bin, lod as u8 + 1);
-				let bit = child_bit(bin, parent, lod as u8);
-				let Some(node) = parents.get_mut(&parent) else { continue };
-				node.children &= !bit;
-				if node.is_unused() {
-					parents.remove(&parent);
-					next_removed.push(parent);
-				}
-			}
-		}
+		self.shrink_root();
 	}
 
 	pub fn for_each_overlapping(&self, region: NonZeroRegion, mut f: impl FnMut(K)) {
-		let region_lod = bin_lod(region.size());
-		// Keys at or below the region's own level: walk down from the few bins the region covers at that level,
-		// following only children that exist.
-		for_each_bin_intersecting_region(region, region_lod, |bin| {
-			if self.levels[region_lod as usize].contains_key(&bin) {
-				self.visit_overlapping(region, region_lod, bin, &mut f);
-			}
-		});
-		// Larger keys: the region covers at most eight bins per level.
-		for lod in region_lod + 1..=MAX_LOD {
-			if self.keys_per_lod[lod as usize] == 0 {
-				continue;
-			}
-			for_each_bin_intersecting_region(region, lod, |bin| {
-				if let Some(node) = self.levels[lod as usize].get(&bin) {
-					report_overlapping(node, region, lod, bin, &mut f);
-				}
-			});
+		if self.root == NO_NODE {
+			return;
 		}
+		let r_min = region.min().as_i64vec3();
+		let r_max = region.max().as_i64vec3();
+		let root_end = self.root_pos + I64Vec3::splat(1i64 << self.root_lod);
+		if r_max.cmplt(self.root_pos).any() || r_min.cmpge(root_end).any() {
+			return;
+		}
+		self.visit_overlapping(self.root, self.root_pos, self.root_lod, region, r_min, r_max, &mut f);
 	}
 
 	pub fn for_each_overlapping_any(&self, regions: &[NonZeroRegion], mut f: impl FnMut(K)) {
@@ -205,6 +109,9 @@ impl<K: TileIndexKey> TileIndex<K> {
 			[] => {}
 			[region] => self.for_each_overlapping(*region, f),
 			_ => {
+				if self.root == NO_NODE {
+					return;
+				}
 				let mut seen = FxSmallSet::<8, K>::default();
 				for &region in regions {
 					self.for_each_overlapping(region, |key| {
@@ -219,127 +126,343 @@ impl<K: TileIndexKey> TileIndex<K> {
 
 	pub fn keys_covering_point(&self, point: IVec3) -> Vec<K> {
 		let mut out = Vec::new();
-		for lod in 0..=MAX_LOD {
-			if self.keys_per_lod[lod as usize] == 0 {
-				continue;
+		if self.root == NO_NODE {
+			return out;
+		}
+		let pt = point.as_i64vec3();
+		let mut node_pos = self.root_pos;
+		let mut node_size = 1i64 << self.root_lod;
+		if pt.cmplt(node_pos).any() || pt.cmpge(node_pos + I64Vec3::splat(node_size)).any() {
+			return out;
+		}
+		let mut node_idx = self.root;
+		loop {
+			let node = &self.nodes[node_idx as usize];
+			if node.bucket != NO_BUCKET {
+				out.extend(self.buckets[node.bucket as usize].iter().copied().filter(|key| key.region().contains(point)));
 			}
-			let Some(node) = self.levels[lod as usize].get(&align_to_lod_bin(point, lod)) else { continue };
-			out.extend(node.keys.iter().copied().filter(|key| key.region().contains(point)));
+			if node.child_mask == 0 {
+				break;
+			}
+			node_size >>= 1;
+			let mid = node_pos + I64Vec3::splat(node_size);
+			let x = usize::from(pt.x >= mid.x);
+			let y = usize::from(pt.y >= mid.y);
+			let z = usize::from(pt.z >= mid.z);
+			let slot = x | (y << 1) | (z << 2);
+			if node.child_mask & (1 << slot) == 0 {
+				break;
+			}
+			node_pos += I64Vec3::new(x as i64, y as i64, z as i64) * node_size;
+			node_idx = node.children[slot];
 		}
 		out
 	}
 
 	pub fn is_empty(&self) -> bool {
-		self.levels.iter().all(FxHashMap::is_empty)
+		self.root == NO_NODE
 	}
 
-	/// Reports the keys in the existing bin `(lod, bin)` and everything below it that overlap `region`.
-	fn visit_overlapping(&self, region: NonZeroRegion, lod: u8, bin: IVec3, f: &mut impl FnMut(K)) {
-		let node = &self.levels[lod as usize][&bin];
-		report_overlapping(node, region, lod, bin, f);
-		if node.children == 0 {
+	fn alloc_node(&mut self) -> u32 {
+		if let Some(idx) = self.free_nodes.pop() {
+			self.nodes[idx as usize] = Node::EMPTY;
+			idx
+		} else {
+			let idx = self.nodes.len() as u32;
+			self.nodes.push(Node::EMPTY);
+			idx
+		}
+	}
+
+	fn free_node(&mut self, idx: u32) {
+		self.nodes[idx as usize] = Node::EMPTY;
+		self.free_nodes.push(idx);
+	}
+
+	fn alloc_bucket(&mut self) -> u32 {
+		if let Some(idx) = self.free_buckets.pop() {
+			idx
+		} else {
+			let idx = self.buckets.len() as u32;
+			self.buckets.push(SmallVec::new());
+			idx
+		}
+	}
+
+	fn free_bucket(&mut self, idx: u32) {
+		self.buckets[idx as usize].clear();
+		self.free_buckets.push(idx);
+	}
+
+	fn root_covers(&self, min: I64Vec3, max: I64Vec3) -> bool {
+		let end = self.root_pos + I64Vec3::splat(1i64 << self.root_lod);
+		min.cmpge(self.root_pos).all() && max.cmplt(end).all()
+	}
+
+	fn ensure_covers(&mut self, min: I64Vec3, max: I64Vec3, key_lod: u8) {
+		if self.root == NO_NODE {
+			let align = !((1i64 << key_lod) - 1);
+			self.root_pos = I64Vec3::new(min.x & align, min.y & align, min.z & align);
+			self.root_lod = key_lod;
+			self.root = self.alloc_node();
+		}
+		while self.root_lod < key_lod || !self.root_covers(min, max) {
+			self.promote_one(min);
+		}
+	}
+
+	fn promote_one(&mut self, target_min: I64Vec3) {
+		let old_root = self.root;
+		let old_lod = self.root_lod;
+		let old_size = 1i64 << old_lod;
+		let mut new_pos = self.root_pos;
+		let mut old_slot = 0usize;
+		if target_min.x < new_pos.x {
+			new_pos.x -= old_size;
+			old_slot |= 1;
+		}
+		if target_min.y < new_pos.y {
+			new_pos.y -= old_size;
+			old_slot |= 2;
+		}
+		if target_min.z < new_pos.z {
+			new_pos.z -= old_size;
+			old_slot |= 4;
+		}
+		let new_root = self.alloc_node();
+		let node = &mut self.nodes[new_root as usize];
+		node.child_mask = 1u8 << old_slot;
+		node.children[old_slot] = old_root;
+		self.root = new_root;
+		self.root_pos = new_pos;
+		self.root_lod = old_lod + 1;
+	}
+
+	fn reset_empty(&mut self) {
+		self.nodes.clear();
+		self.free_nodes.clear();
+		self.buckets.clear();
+		self.free_buckets.clear();
+		self.root = NO_NODE;
+		self.root_pos = I64Vec3::ZERO;
+		self.root_lod = 0;
+	}
+
+	fn shrink_root(&mut self) {
+		while self.root != NO_NODE {
+			let node = self.nodes[self.root as usize];
+			if node.bucket != NO_BUCKET {
+				break;
+			}
+			let count = node.child_mask.count_ones();
+			if count == 0 {
+				self.reset_empty();
+				break;
+			}
+			if count > 1 {
+				break;
+			}
+			let slot = node.child_mask.trailing_zeros() as usize;
+			let child = node.children[slot];
+			self.free_node(self.root);
+			self.root = child;
+			self.root_lod -= 1;
+			let half = 1i64 << self.root_lod;
+			self.root_pos += I64Vec3::new((slot & 1) as i64, ((slot >> 1) & 1) as i64, ((slot >> 2) & 1) as i64) * half;
+		}
+	}
+
+	fn get_or_create_child(&mut self, parent_idx: u32, slot: usize) -> u32 {
+		let parent = &self.nodes[parent_idx as usize];
+		if parent.child_mask & (1u8 << slot) != 0 {
+			return parent.children[slot];
+		}
+		let child_idx = self.alloc_node();
+		let parent = &mut self.nodes[parent_idx as usize];
+		parent.child_mask |= 1u8 << slot;
+		parent.children[slot] = child_idx;
+		child_idx
+	}
+
+	fn insert_into(
+		&mut self,
+		node_idx: u32,
+		node_pos: I64Vec3,
+		node_lod: u8,
+		key: K,
+		key_lod: u8,
+		key_min: I64Vec3,
+		key_max: I64Vec3,
+	) {
+		if node_lod == key_lod {
+			let mut bucket_idx = self.nodes[node_idx as usize].bucket;
+			if bucket_idx == NO_BUCKET {
+				bucket_idx = self.alloc_bucket();
+				self.nodes[node_idx as usize].bucket = bucket_idx;
+			}
+			let bucket = &mut self.buckets[bucket_idx as usize];
+			if !bucket.contains(&key) {
+				bucket.push(key);
+			}
 			return;
 		}
-		let child_lod = lod - 1;
-		let child_size = lod_bin_size(child_lod);
-		let (region_min, region_max) = (region.min(), region.max());
-		for child in 0..8u8 {
-			if node.children & (1 << child) == 0 {
-				continue;
-			}
-			let child_min = bin + child_offset(child) * child_size;
-			let child_max = child_min + IVec3::splat(child_size - 1);
-			if child_min.cmple(region_max).all() && child_max.cmpge(region_min).all() {
-				self.visit_overlapping(region, child_lod, child_min, f);
-			}
-		}
-	}
 
-	/// Records the new bin `(lod, bin)` in its parent, creating ancestors until one already exists.
-	fn link_to_parent(&mut self, mut lod: u8, mut bin: IVec3) {
-		while lod < MAX_LOD {
-			let parent = align_to_lod_bin(bin, lod + 1);
-			let bit = child_bit(bin, parent, lod);
-			match self.levels[lod as usize + 1].entry(parent) {
-				Entry::Occupied(mut entry) => {
-					entry.get_mut().children |= bit;
-					return;
-				}
-				Entry::Vacant(entry) => {
-					entry.insert(Node { keys: FxSmallSet::default(), children: bit });
+		let child_lod = node_lod - 1;
+		let child_size = 1i64 << child_lod;
+		let ([x0, y0, z0], [x1, y1, z1]) = child_slot_bounds(node_pos, child_size, key_min, key_max);
+		for z in z0..=z1 {
+			for y in y0..=y1 {
+				for x in x0..=x1 {
+					let slot = x | (y << 1) | (z << 2);
+					let child_pos = node_pos + I64Vec3::new(x as i64, y as i64, z as i64) * child_size;
+					let child_idx = self.get_or_create_child(node_idx, slot);
+					self.insert_into(child_idx, child_pos, child_lod, key, key_lod, key_min, key_max);
 				}
 			}
-			(lod, bin) = (lod + 1, parent);
 		}
 	}
 
-	/// Clears the removed bin `(lod, bin)` from its parent, removing ancestors that become unused.
-	fn unlink_from_parent(&mut self, mut lod: u8, mut bin: IVec3) {
-		while lod < MAX_LOD {
-			let parent = align_to_lod_bin(bin, lod + 1);
-			let bit = child_bit(bin, parent, lod);
-			let Some(node) = self.levels[lod as usize + 1].get_mut(&parent) else { return };
-			node.children &= !bit;
-			if !node.is_unused() {
-				return;
-			}
-			self.levels[lod as usize + 1].remove(&parent);
-			(lod, bin) = (lod + 1, parent);
+	fn remove_no_shrink(&mut self, key: K) {
+		if self.root == NO_NODE {
+			return;
 		}
-	}
-}
-
-/// Reports the keys of one bin that overlap `region`.
-///
-/// A key can sit in several bins of its level. It is reported only from the bin holding the minimum corner of its
-/// overlap with `region`, which every query visits, so each key is reported exactly once.
-fn report_overlapping<K: TileIndexKey>(node: &Node<K>, region: NonZeroRegion, lod: u8, bin: IVec3, f: &mut impl FnMut(K)) {
-	for &key in &node.keys {
 		let key_region = key.region();
-		if region.intersects(key_region) && align_to_lod_bin(key_region.min().max(region.min()), lod) == bin {
-			f(key);
+		let key_lod = bin_lod(key_region.size());
+		if key_lod > self.root_lod {
+			return;
+		}
+		let key_min = key_region.min().as_i64vec3();
+		let key_max = key_region.max().as_i64vec3();
+		if !self.root_covers(key_min, key_max) {
+			return;
+		}
+		if self.remove_from(self.root, self.root_pos, self.root_lod, key, key_lod, key_min, key_max) {
+			self.reset_empty();
+		}
+	}
+
+	fn remove_from(
+		&mut self,
+		node_idx: u32,
+		node_pos: I64Vec3,
+		node_lod: u8,
+		key: K,
+		key_lod: u8,
+		key_min: I64Vec3,
+		key_max: I64Vec3,
+	) -> bool {
+		if node_lod == key_lod {
+			let bucket_idx = self.nodes[node_idx as usize].bucket;
+			if bucket_idx != NO_BUCKET {
+				let bucket = &mut self.buckets[bucket_idx as usize];
+				if let Some(pos) = bucket.iter().position(|existing| *existing == key) {
+					bucket.swap_remove(pos);
+					if bucket.is_empty() {
+						self.free_bucket(bucket_idx);
+						self.nodes[node_idx as usize].bucket = NO_BUCKET;
+					}
+				}
+			}
+			let node = &self.nodes[node_idx as usize];
+			return node.bucket == NO_BUCKET && node.child_mask == 0;
+		}
+
+		let child_lod = node_lod - 1;
+		let child_size = 1i64 << child_lod;
+		let ([x0, y0, z0], [x1, y1, z1]) = child_slot_bounds(node_pos, child_size, key_min, key_max);
+		for z in z0..=z1 {
+			for y in y0..=y1 {
+				for x in x0..=x1 {
+					let slot = x | (y << 1) | (z << 2);
+					let node = &self.nodes[node_idx as usize];
+					if node.child_mask & (1u8 << slot) == 0 {
+						continue;
+					}
+					let child_idx = node.children[slot];
+					let child_pos = node_pos + I64Vec3::new(x as i64, y as i64, z as i64) * child_size;
+					if self.remove_from(child_idx, child_pos, child_lod, key, key_lod, key_min, key_max) {
+						self.free_node(child_idx);
+						let node = &mut self.nodes[node_idx as usize];
+						node.child_mask &= !(1u8 << slot);
+						node.children[slot] = NO_NODE;
+					}
+				}
+			}
+		}
+		let node = &self.nodes[node_idx as usize];
+		node.bucket == NO_BUCKET && node.child_mask == 0
+	}
+
+	fn visit_overlapping(
+		&self,
+		node_idx: u32,
+		node_pos: I64Vec3,
+		node_lod: u8,
+		region: NonZeroRegion,
+		r_min: I64Vec3,
+		r_max: I64Vec3,
+		f: &mut impl FnMut(K),
+	) {
+		let node = &self.nodes[node_idx as usize];
+		let node_size = 1i64 << node_lod;
+		if node.bucket != NO_BUCKET {
+			let node_end = node_pos + I64Vec3::splat(node_size);
+			for &key in &self.buckets[node.bucket as usize] {
+				let key_region = key.region();
+				if region.intersects(key_region) {
+					let p = key_region.min().max(region.min()).as_i64vec3();
+					if p.cmpge(node_pos).all() && p.cmplt(node_end).all() {
+						f(key);
+					}
+				}
+			}
+		}
+		if node.child_mask == 0 {
+			return;
+		}
+		let child_lod = node_lod - 1;
+		let child_size = node_size >> 1;
+		let ([x0, y0, z0], [x1, y1, z1]) = child_slot_bounds(node_pos, child_size, r_min, r_max);
+		for z in z0..=z1 {
+			for y in y0..=y1 {
+				for x in x0..=x1 {
+					let slot = x | (y << 1) | (z << 2);
+					if node.child_mask & (1u8 << slot) == 0 {
+						continue;
+					}
+					let child_pos = node_pos + I64Vec3::new(x as i64, y as i64, z as i64) * child_size;
+					self.visit_overlapping(node.children[slot], child_pos, child_lod, region, r_min, r_max, f);
+				}
+			}
 		}
 	}
 }
 
-fn child_offset(child: u8) -> IVec3 {
-	IVec3::new((child & 1) as i32, ((child >> 1) & 1) as i32, ((child >> 2) & 1) as i32)
-}
-
-fn child_bit(bin: IVec3, parent: IVec3, lod: u8) -> u8 {
-	let offset = (bin - parent) >> lod;
-	1 << (offset.x | (offset.y << 1) | (offset.z << 2))
-}
-
-fn for_each_bin_intersecting_key<K: TileIndexKey>(key: K, lod: u8, f: impl FnMut(IVec3)) {
-	for_each_bin_intersecting_region(key.region(), lod, f);
+#[inline]
+fn child_slot_bounds(
+	node_pos: I64Vec3,
+	child_size: i64,
+	min: I64Vec3,
+	max: I64Vec3,
+) -> ([usize; 3], [usize; 3]) {
+	let mid = node_pos + I64Vec3::splat(child_size);
+	(
+		[
+			usize::from(min.x >= mid.x),
+			usize::from(min.y >= mid.y),
+			usize::from(min.z >= mid.z),
+		],
+		[
+			usize::from(max.x >= mid.x),
+			usize::from(max.y >= mid.y),
+			usize::from(max.z >= mid.z),
+		],
+	)
 }
 
 fn bin_lod(size: UVec3) -> u8 {
 	let max_size = size.max_element().max(1);
-	(u32::BITS - (max_size - 1).leading_zeros()).min(MAX_LOD as u32) as u8
-}
-
-fn for_each_bin_intersecting_region(region: NonZeroRegion, lod: u8, mut f: impl FnMut(IVec3)) {
-	let bin_size = lod_bin_size(lod);
-	let start = align_to_lod_bin(region.min(), lod);
-	let end = align_to_lod_bin(region.max(), lod);
-	for x in (start.x..=end.x).step_by(bin_size as usize) {
-		for y in (start.y..=end.y).step_by(bin_size as usize) {
-			for z in (start.z..=end.z).step_by(bin_size as usize) {
-				f(IVec3::new(x, y, z));
-			}
-		}
-	}
-}
-
-fn align_to_lod_bin(pos: IVec3, lod: u8) -> IVec3 {
-	let size = IVec3::splat(lod_bin_size(lod));
-	pos.div_euclid(size) * size
-}
-
-fn lod_bin_size(lod: u8) -> i32 {
-	1i32 << lod
+	(u32::BITS - (max_size - 1).leading_zeros()).min(MAX_KEY_LOD as u32) as u8
 }
 
 impl TileIndexKey for NonZeroRegion {
@@ -616,7 +739,29 @@ mod tests {
 			index.remove(key);
 		}
 		assert!(index.is_empty());
-		assert_eq!(index.keys_per_lod, [0; LOD_COUNT]);
+		assert!(index.nodes.is_empty());
+		assert!(index.buckets.is_empty());
+	}
+
+	#[test]
+	fn root_shrinks_after_removing_far_keys() {
+		let mut index = TileIndex::default();
+		let local_a = TestKey::new(0, IVec3::ZERO, UVec3::splat(16));
+		let local_b = TestKey::new(1, IVec3::splat(16), UVec3::splat(16));
+		let far = TestKey::new(2, IVec3::splat(1 << 20), UVec3::splat(16));
+		index.insert(local_a);
+		index.insert(local_b);
+		index.insert(far);
+		assert!(index.root_lod >= 20);
+
+		index.remove(far);
+		assert!(index.root_lod <= 5);
+		assert_eq!(overlapping(&index, local_a.region()), [local_a]);
+		assert_eq!(overlapping(&index, local_b.region()), [local_b]);
+
+		index.remove_batch([local_a, local_b]);
+		assert!(index.is_empty());
+		assert!(index.nodes.is_empty());
 	}
 
 	#[test]
@@ -688,6 +833,7 @@ mod tests {
 
 		index.remove_batch(keys.drain(..));
 		assert!(index.is_empty());
-		assert_eq!(index.keys_per_lod, [0; LOD_COUNT]);
+		assert!(index.nodes.is_empty());
+		assert!(index.buckets.is_empty());
 	}
 }
