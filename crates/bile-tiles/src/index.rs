@@ -342,6 +342,12 @@ fn lod_bin_size(lod: u8) -> i32 {
 	1i32 << lod
 }
 
+impl TileIndexKey for NonZeroRegion {
+	fn region(self) -> NonZeroRegion {
+		self
+	}
+}
+
 impl TileIndexKey for TileKey {
 	fn region(self) -> NonZeroRegion {
 		self.region
@@ -402,6 +408,9 @@ impl<V, K: TileIndexKey> TileKeyMap<V, K> {
 	}
 	pub fn get(&self, tile_key: K) -> Option<&V> {
 		self.map.get(&tile_key)
+	}
+	pub fn get_mut(&mut self, tile_key: K) -> Option<&mut V> {
+		self.map.get_mut(&tile_key)
 	}
 	pub fn contains(&self, tile_key: K) -> bool {
 		self.map.contains_key(&tile_key)
@@ -473,13 +482,17 @@ impl<K: TileIndexKey> TileKeySet<K> {
 	}
 	pub fn remove_batch(&mut self, tile_keys: impl IntoIterator<Item = K>) {
 		let mut removed = SmallVec::<[K; 16]>::new();
+		self.remove_batch_into(tile_keys, &mut removed);
+	}
+	pub fn remove_batch_into(&mut self, tile_keys: impl IntoIterator<Item = K>, removed: &mut SmallVec<[K; 16]>) {
+		let start = removed.len();
 		for tile_key in tile_keys {
 			if self.map.remove(&tile_key) {
 				removed.push(tile_key);
 			}
 		}
-		if !removed.is_empty() {
-			self.index.remove_batch(removed);
+		if removed.len() > start {
+			self.index.remove_batch(removed[start..].iter().copied());
 		}
 	}
 	pub fn contains(&self, tile_key: K) -> bool {
