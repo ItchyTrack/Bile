@@ -7,7 +7,7 @@ use small_map::FxSmallSet;
 use smallvec::SmallVec;
 use tracy_client::span;
 
-use crate::{CostArgs, DataType, DirtyState, ParamId, StateTick, cancel_range::in_cancel_range, dyn_system_params::{DynParam, RegisterDynParam}};
+use crate::{CostArgs, DataType, DirtyState, ParamId, StateTick, cancel_range::in_cancel_range, dyn_system_params::{DynParam, RegisterDynParam}, id::IdMap};
 use super::api::{CancelArgs, DirtyDataArgs, DynFulfillerParams, DynStorageFulfillerParams, FulfillerAPI, FulfillerParams, StorageFulfillerAPI, StoragePushArgs, StreamId, StreamRequestArgs};
 
 // ============================ Producing API ============================
@@ -36,7 +36,7 @@ struct GatherStream {
 #[derive(Resource)]
 pub struct GatherFulfiller<DT: DataType> {
 	streams: FxHashMap<StreamId, GatherStream>,
-	by_param: FxHashMap<ParamId, SmallVec<[StreamId; 1]>>,
+	by_param: IdMap<ParamId, SmallVec<[StreamId; 1]>>,
 	_marker: PhantomData<fn() -> DT>,
 }
 
@@ -44,7 +44,7 @@ impl<DT: DataType> Default for GatherFulfiller<DT> {
 	fn default() -> Self {
 		Self {
 			streams: FxHashMap::default(),
-			by_param: FxHashMap::default(),
+			by_param: IdMap::default(),
 			_marker: PhantomData,
 		}
 	}
@@ -99,7 +99,7 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 				allowed_tick,
 				nodes,
 			});
-			self.by_param.entry(param_id).or_default().push(stream_id);
+			self.by_param.get_or_default(param_id).push(stream_id);
 		}
 	}
 	fn cancel(
@@ -112,7 +112,7 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 		let mut deliveries: SmallVec<[(Entity, usize); 8]> = SmallVec::new();
 		let mut cancel_nodes: FxSmallSet<8, Entity> = FxSmallSet::default();
 		for (cancel_idx, &CancelArgs { param_id, latest, oldest }) in cancels.iter().enumerate() {
-			let Some(param_streams) = by_param.get_mut(&param_id) else { continue; };
+			let Some(param_streams) = by_param.get_mut(param_id) else { continue; };
 			cancel_nodes.clear();
 			param_streams.retain(|&mut stream_id| {
 				let Some(stream) = streams.get(&stream_id) else { return false; };
@@ -126,7 +126,7 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 				false
 			});
 			if param_streams.is_empty() {
-				by_param.remove(&param_id);
+				by_param.remove(param_id);
 			}
 		}
 		if deliveries.is_empty() { return; }

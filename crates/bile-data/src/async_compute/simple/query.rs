@@ -9,16 +9,17 @@ use smallvec::SmallVec;
 use crate::{
 	DataType, DirtyState, ParamId,
 	dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam},
+	id::IdMap,
 	simple::api as simple_api,
 };
-use super::super::query_source::{CompletedBatch, QuerySource, mark_query_source_registered, record_dirtied, release_hold};
+use super::super::query_source::{CompletedBatch, QuerySource, mark_query_source_registered, record_dirtied, release_hold_id};
 
 /// Queries a `bile_data::simple` [`DataType`].
 pub struct Simple<DT: DataType>(PhantomData<fn() -> DT>);
 
 #[derive(Component)]
 pub struct SimpleQuerySlot<DT: DataType> {
-	active: FxHashMap<ParamId, FxSmallMap<2, DirtyState, usize>>,
+	active: IdMap<ParamId, FxSmallMap<2, DirtyState, usize>>,
 	passed: CompletedBatch<ParamId, DT::Data>,
 	dirtied: FxHashMap<ParamId, u64>,
 }
@@ -26,7 +27,7 @@ pub struct SimpleQuerySlot<DT: DataType> {
 impl<DT: DataType> Default for SimpleQuerySlot<DT> {
 	fn default() -> Self {
 		Self {
-			active: FxHashMap::default(),
+			active: IdMap::default(),
 			passed: CompletedBatch::default(),
 			dirtied: FxHashMap::default(),
 		}
@@ -82,7 +83,7 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 		}
 		let results = requester.request(slot, &reqs);
 		for (&(_, allowed_tick), &(param_id, _)) in requests.iter().zip(results.iter()) {
-			let ticks = slot_data.active.entry(param_id).or_default();
+			let ticks = slot_data.active.get_or_default(param_id);
 			if let Some(count) = ticks.get_mut(&allowed_tick) {
 				*count += 1;
 			} else {
@@ -102,7 +103,7 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 		let mut slot_data = slots.get_mut(slot).expect("SimpleQuerySlot entity missing");
 		let mut cancels: SmallVec<[simple_api::CancelArgs; 8]> = SmallVec::new();
 		for &(param_id, allowed_tick) in releases {
-			release_hold(&mut slot_data.active, &param_id, allowed_tick, |latest, oldest| {
+			release_hold_id(&mut slot_data.active, param_id, allowed_tick, |latest, oldest| {
 				cancels.push(simple_api::CancelArgs { param_id, latest, oldest });
 			});
 		}

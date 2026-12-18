@@ -4,7 +4,7 @@ use bevy::prelude::*;
 use bevy_trait_query::RegisterExt;
 use bile_components::{AddComponentData, ComponentData, Want, WantCommands};
 use bile_data::{
-	BileDataPlugin, BileDataSchedule, BileDataSystemSet, CostArgs, DataType, DirtyState, ParamId, StorageRequestArgs,
+	BileDataPlugin, BileDataSchedule, BileDataSystemSet, CostArgs, DataType, DirtyState, IdMap, ParamId, StorageRequestArgs,
 	cancel_range::in_cancel_range,
 	dyn_system_params::{DynParam, RegisterDynParam},
 	simple::{
@@ -168,8 +168,8 @@ struct LeafNodeBoundsMerger {
 	self_entity: Entity,
 	gathering: FxHashMap<SceneNodeId, PartGathering>,
 	data_param_ids: FxHashMap<SceneNodeId, ParamId>,
-	data_by_param: FxHashMap<ParamId, SceneNodeId>,
-	parts_by_param: FxHashMap<ParamId, SceneNodeId>,
+	data_by_param: IdMap<ParamId, SceneNodeId>,
+	parts_by_param: IdMap<ParamId, SceneNodeId>,
 	wanted: FxHashMap<SceneNodeId, DirtyState>,
 	needs_restart: Vec<SceneNodeId>,
 }
@@ -180,8 +180,8 @@ impl LeafNodeBoundsMerger {
 			self_entity,
 			gathering: FxHashMap::default(),
 			data_param_ids: FxHashMap::default(),
-			data_by_param: FxHashMap::default(),
-			parts_by_param: FxHashMap::default(),
+			data_by_param: IdMap::default(),
+			parts_by_param: IdMap::default(),
 			wanted: FxHashMap::default(),
 			needs_restart: Vec::new(),
 		}
@@ -218,11 +218,11 @@ impl FulfillerAPI<NodeBoundsData> for LeafNodeBoundsMerger {
 		for request in requests {
 			let Some(RequestArgs { param_id: data_param_id, params: id, allowed_tick }) = request.take() else { continue };
 			if let Some(prev) = self.data_param_ids.insert(id, data_param_id) && prev != data_param_id {
-				self.data_by_param.remove(&prev);
+				self.data_by_param.remove(prev);
 			}
 			self.data_by_param.insert(data_param_id, id);
 			if let Some(old) = self.gathering.remove(&id) {
-				self.parts_by_param.remove(&old.parts_param_id);
+				self.parts_by_param.remove(old.parts_param_id);
 				cancelled.push(old.parts_param_id);
 			}
 			self.wanted.insert(id, allowed_tick);
@@ -260,18 +260,18 @@ impl FulfillerAPI<NodeBoundsData> for LeafNodeBoundsMerger {
 	fn cancel(&mut self, fulfiller_params: &mut DynFulfillerParams<NodeBoundsData>, cancels: &[SimpleCancelArgs]) {
 		let mut cancelled: SmallVec<[ParamId; 8]> = SmallVec::new();
 		for &SimpleCancelArgs { param_id: data_param_id, latest, oldest } in cancels {
-			let Some(&id) = self.data_by_param.get(&data_param_id) else { continue; };
+			let Some(&id) = self.data_by_param.get(data_param_id) else { continue; };
 			if self.wanted.get(&id).is_some_and(|&allowed| in_cancel_range(allowed, latest, oldest)) {
 				self.wanted.remove(&id);
 			}
 			if !self.wanted.contains_key(&id) && in_cancel_range(DirtyState::UpToDate, latest, oldest) {
 				if let Some(old) = self.gathering.remove(&id) {
-					self.parts_by_param.remove(&old.parts_param_id);
+					self.parts_by_param.remove(old.parts_param_id);
 					cancelled.push(old.parts_param_id);
 				}
 				self.needs_restart.retain(|&pending| pending != id);
 				self.data_param_ids.remove(&id);
-				self.data_by_param.remove(&data_param_id);
+				self.data_by_param.remove(data_param_id);
 			}
 		}
 		if !cancelled.is_empty() {
@@ -315,7 +315,7 @@ impl RequesterAPI<NodeBoundsParts> for LeafNodeBoundsMerger {
 	) {
 		for push in pushes {
 			let Some(PushArgs { stream_id, param_id: parts_param_id, dirty_state, data: region }) = push.take() else { continue };
-			let Some(&id) = self.parts_by_param.get(&parts_param_id) else { continue };
+			let Some(&id) = self.parts_by_param.get(parts_param_id) else { continue };
 			let Some(gathering) = self.gathering.get_mut(&id).filter(|g| g.stream == stream_id && !g.finished) else { continue };
 			gathering.stale |= dirty_state != DirtyState::UpToDate;
 			gathering.merged = Some(match gathering.merged {
@@ -328,7 +328,7 @@ impl RequesterAPI<NodeBoundsParts> for LeafNodeBoundsMerger {
 	fn finish(&mut self, requester_params: &mut DynRequesterParams<NodeBoundsParts>, finishes: &[FinishArgs]) {
 		let mut finished_data: SmallVec<[(ParamId, Option<NodeBounds>); 8]> = SmallVec::new();
 		for &FinishArgs { stream_id, param_id: parts_param_id } in finishes {
-			let Some(&id) = self.parts_by_param.get(&parts_param_id) else { continue };
+			let Some(&id) = self.parts_by_param.get(parts_param_id) else { continue };
 			let Some(gathering) = self.gathering.get_mut(&id).filter(|g| g.stream == stream_id && !g.finished) else { continue };
 			gathering.finished = true;
 			if gathering.stale {
@@ -363,7 +363,7 @@ impl RequesterAPI<NodeBoundsParts> for LeafNodeBoundsMerger {
 	) {
 		let mut to_dirty: SmallVec<[simple::api::DirtyDataArgs<'_, NodeBoundsData>; 8]> = SmallVec::new();
 		for &StreamingDirtyDataArgs { param_id: parts_param_id, last_clean_tick, diff } in dirtied {
-			let Some(&id) = self.parts_by_param.get(&parts_param_id) else { continue };
+			let Some(&id) = self.parts_by_param.get(parts_param_id) else { continue };
 			let Some(gathering) = self.gathering.get_mut(&id) else { continue };
 			if gathering.delivered {
 				if diff.is_none() {
@@ -394,7 +394,7 @@ fn restart_stale_leaf_bounds(
 	for id in needs_restart {
 		if !merger.wanted.contains_key(&id) { continue; }
 		if let Some(old) = merger.gathering.remove(&id) {
-			merger.parts_by_param.remove(&old.parts_param_id);
+			merger.parts_by_param.remove(old.parts_param_id);
 			cancelled.push(old.parts_param_id);
 		}
 		to_request.push(id);
