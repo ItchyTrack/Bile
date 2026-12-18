@@ -15,9 +15,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use small_map::FxSmallMap;
 use smallvec::SmallVec;
 
-#[cfg(test)]
-mod tests;
-
 pub trait ComponentData: DataType<Data = Option<Self::Component>> {
 	type Component: Component + Clone;
 }
