@@ -10,13 +10,14 @@ use bevy::{
 	tasks::{AsyncComputeTaskPool, Task},
 };
 use bevy_trait_query::RegisterExt;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::{
-	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request,
+	BileDataSchedule, BileDataSystemSet, CostArgs, DataType, DirtyState, ParamId,
 	cancel_range::in_cancel_range,
 	dyn_system_params::DynSystemParams,
+	param_table::{EntryId, SlotArena},
 	streaming::api as streaming_api,
 };
 use super::super::{
@@ -29,18 +30,18 @@ use super::super::{
 
 pub(crate) enum StreamOutputMsg<DT: DataType> {
 	Part {
-		params: DT::Params,
+		entry_id: EntryId,
 		run_id: u64,
 		data: DT::Data,
 	},
 	Finished {
-		params: DT::Params,
+		entry_id: EntryId,
 		run_id: u64,
 	},
 }
 
 struct StreamSenderInner<DT: DataType> {
-	params: DT::Params,
+	entry_id: EntryId,
 	run_id: u64,
 	inbox: Arc<Mutex<Vec<StreamOutputMsg<DT>>>>,
 	cancelled: AtomicBool,
@@ -51,7 +52,7 @@ impl<DT: DataType> StreamSenderInner<DT> {
 	fn release_ref(&self) {
 		if self.refs.fetch_sub(1, Ordering::AcqRel) == 1 && !self.cancelled.load(Ordering::Acquire) {
 			self.inbox.lock().unwrap().push(StreamOutputMsg::Finished {
-				params: self.params.clone(),
+				entry_id: self.entry_id,
 				run_id: self.run_id,
 			});
 		}
@@ -86,7 +87,7 @@ impl<DT: DataType> StreamSender<DT> {
 	pub fn push(&self, data: DT::Data) {
 		if !self.inner.cancelled.load(Ordering::Acquire) {
 			self.inner.inbox.lock().unwrap().push(StreamOutputMsg::Part {
-				params: self.inner.params.clone(),
+				entry_id: self.inner.entry_id,
 				run_id: self.inner.run_id,
 				data,
 			});
@@ -128,10 +129,10 @@ impl<DT: DataType> Clone for StreamContext<DT> {
 }
 
 impl<DT: DataType> StreamContext<DT> {
-	fn new(params: DT::Params, run_id: u64, inbox: Arc<Mutex<Vec<StreamOutputMsg<DT>>>>) -> Self {
+	fn new(entry_id: EntryId, run_id: u64, inbox: Arc<Mutex<Vec<StreamOutputMsg<DT>>>>) -> Self {
 		Self {
 			inner: Arc::new(StreamSenderInner {
-				params,
+				entry_id,
 				run_id,
 				inbox,
 				cancelled: AtomicBool::new(false),
@@ -271,8 +272,8 @@ fn stream_on_stale_abort(
 }
 
 pub(crate) enum StreamEvent<DT: DataType> {
-	Request(streaming_api::StreamId, Request<DT>),
-	Cancel(DT::Params, DirtyState, Option<u64>),
+	Request(streaming_api::StreamId, ParamId, DT::Params, DirtyState),
+	Cancel(ParamId, DirtyState, Option<u64>),
 }
 
 enum StreamRunPhase<Q: NodeQuery, DT: DataType> {
@@ -296,22 +297,31 @@ struct StreamActiveRun<Q: NodeQuery, DT: DataType> {
 }
 
 struct StreamParamEntry<Q: NodeQuery, DT: DataType> {
+	param_id: ParamId,
+	out_params: DT::Params,
 	stream: StreamEntryState,
 	active_run: Option<StreamActiveRun<Q, DT>>,
 	delivered_deps: Option<Q::HeldDeps>,
+	in_evaluate: bool,
+	in_pump: bool,
 }
 
-impl<Q: NodeQuery, DT: DataType> Default for StreamParamEntry<Q, DT> {
-	fn default() -> Self {
+impl<Q: NodeQuery, DT: DataType> StreamParamEntry<Q, DT> {
+	fn new(param_id: ParamId, out_params: DT::Params) -> Self {
 		Self {
+			param_id,
+			out_params,
 			stream: StreamEntryState::default(),
 			active_run: None,
 			delivered_deps: None,
+			in_evaluate: false,
+			in_pump: false,
 		}
 	}
 }
 
 pub(crate) struct StreamPendingSpawn<DT: DataType, Q: NodeQuery> {
+	entry_id: EntryId,
 	params: DT::Params,
 	run_id: u64,
 	input: Q::Output,
@@ -325,14 +335,14 @@ pub(crate) struct StreamCore<DT: DataType, Q: NodeQuery, Map, Func> {
 	func: Option<Func>,
 	slots: Vec<Entity>,
 	pub(crate) events: Vec<StreamEvent<DT>>,
-	entries: FxHashMap<DT::Params, StreamParamEntry<Q, DT>>,
-	dep_tracker: Q::Tracker<DT::Params>,
-	to_evaluate: FxHashSet<DT::Params>,
-	to_pump: FxHashSet<DT::Params>,
-	runs_by_id: FxHashMap<u64, DT::Params>,
+	entries: SlotArena<EntryId, StreamParamEntry<Q, DT>>,
+	by_param: FxHashMap<ParamId, EntryId>,
+	dep_tracker: Q::Tracker<EntryId>,
+	to_evaluate: Vec<EntryId>,
+	to_pump: Vec<EntryId>,
 	next_run_id: u64,
 	pending_spawns: Vec<StreamPendingSpawn<DT, Q>>,
-	pending_finishes: Vec<(DT::Params, streaming_api::StreamId)>,
+	pending_finishes: Vec<streaming_api::StreamId>,
 	to_release: Vec<Q::HeldDeps>,
 	wake_inbox: Arc<Mutex<Vec<u64>>>,
 	output_inbox: Arc<Mutex<Vec<StreamOutputMsg<DT>>>>,
@@ -348,11 +358,11 @@ impl<DT: DataType, Q: NodeQuery, Map, Func> StreamCore<DT, Q, Map, Func> {
 			func: Some(func),
 			slots,
 			events: Vec::new(),
-			entries: FxHashMap::default(),
+			entries: SlotArena::default(),
+			by_param: FxHashMap::default(),
 			dep_tracker: Default::default(),
-			to_evaluate: FxHashSet::default(),
-			to_pump: FxHashSet::default(),
-			runs_by_id: FxHashMap::default(),
+			to_evaluate: Vec::new(),
+			to_pump: Vec::new(),
 			next_run_id: 0,
 			pending_spawns: Vec::new(),
 			pending_finishes: Vec::new(),
@@ -361,48 +371,69 @@ impl<DT: DataType, Q: NodeQuery, Map, Func> StreamCore<DT, Q, Map, Func> {
 			output_inbox: Arc::new(Mutex::new(Vec::new())),
 		}
 	}
+}
 
+#[inline]
+fn queue_evaluate<Q: NodeQuery, DT: DataType>(
+	entry_id: EntryId,
+	entry: &mut StreamParamEntry<Q, DT>,
+	to_evaluate: &mut Vec<EntryId>,
+) {
+	if !entry.in_evaluate {
+		entry.in_evaluate = true;
+		to_evaluate.push(entry_id);
+	}
+}
+
+#[inline]
+fn queue_pump<Q: NodeQuery, DT: DataType>(
+	entry_id: EntryId,
+	entry: &mut StreamParamEntry<Q, DT>,
+	to_pump: &mut Vec<EntryId>,
+) {
+	if !entry.in_pump {
+		entry.in_pump = true;
+		to_pump.push(entry_id);
+	}
 }
 
 fn discard_stream_run<DT: DataType, Q: NodeQuery>(
-	out_params: &DT::Params,
+	entry_id: EntryId,
 	run: StreamActiveRun<Q, DT>,
-	dep_tracker: &mut Q::Tracker<DT::Params>,
-	runs_by_id: &mut FxHashMap<u64, DT::Params>,
+	dep_tracker: &mut Q::Tracker<EntryId>,
 	to_release: &mut Vec<Q::HeldDeps>,
 ) {
 	match &run.phase {
 		StreamRunPhase::Waiting { query } => {
-			Q::untrack_waiting(query, out_params, dep_tracker);
+			Q::untrack_waiting(query, &entry_id, dep_tracker);
 		}
 		StreamRunPhase::Running { query, context, .. } => {
 			context.cancel();
-			runs_by_id.remove(&run.run_id);
-			Q::untrack_waiting(query, out_params, dep_tracker);
+			Q::untrack_waiting(query, &entry_id, dep_tracker);
 		}
 	}
-	Q::untrack_held(&run.deps, out_params, false, dep_tracker);
+	Q::untrack_held(&run.deps, &entry_id, false, dep_tracker);
 	to_release.push(run.deps);
 }
 
 fn discard_stream_delivered<DT: DataType, Q: NodeQuery>(
-	out_params: &DT::Params,
+	entry_id: EntryId,
 	deps: Q::HeldDeps,
-	dep_tracker: &mut Q::Tracker<DT::Params>,
+	dep_tracker: &mut Q::Tracker<EntryId>,
 	to_release: &mut Vec<Q::HeldDeps>,
 ) {
-	Q::untrack_held(&deps, out_params, true, dep_tracker);
+	Q::untrack_held(&deps, &entry_id, true, dep_tracker);
 	to_release.push(deps);
 }
 
-pub(crate) struct StreamPropagateScratch<DT: DataType, Q: NodeQuery> {
+pub(crate) struct StreamPropagateScratch<Q: NodeQuery> {
 	slot_batches: Vec<Vec<Entity>>,
 	dirtied_per_node: Vec<Q::Dirtied>,
-	affected: FxHashMap<DT::Params, (Option<u64>, Option<u64>)>,
-	to_mark_dirty: Vec<(DT::Params, u64)>,
+	affected: FxHashMap<EntryId, (Option<u64>, Option<u64>)>,
+	to_mark_dirty: Vec<(ParamId, u64)>,
 }
 
-impl<DT: DataType, Q: NodeQuery> Default for StreamPropagateScratch<DT, Q> {
+impl<Q: NodeQuery> Default for StreamPropagateScratch<Q> {
 	fn default() -> Self {
 		Self {
 			slot_batches: Vec::new(),
@@ -419,10 +450,10 @@ pub(crate) fn stream_propagate_dirty<C, DT, Q, Map, Func, Dirtier>(
 		DynSystemParams<NodeQueryParams<Q>>,
 		Dirtier,
 	)>,
-	scratch: &mut StreamPropagateScratch<DT, Q>,
+	scratch: &mut StreamPropagateScratch<Q>,
 	core_ref: impl Fn(&C) -> &StreamCore<DT, Q, Map, Func>,
 	mut core_mut: impl FnMut(&mut C) -> &mut StreamCore<DT, Q, Map, Func>,
-	mut mark_dirty: impl FnMut(&mut bevy::ecs::system::SystemParamItem<'_, '_, Dirtier>, &[(DT::Params, u64)]),
+	mut mark_dirty: impl FnMut(&mut bevy::ecs::system::SystemParamItem<'_, '_, Dirtier>, &[(ParamId, u64)]),
 ) where
 	C: Component<Mutability = Mutable>,
 	DT: DataType,
@@ -468,8 +499,8 @@ pub(crate) fn stream_propagate_dirty<C, DT, Q, Map, Func, Dirtier>(
 		for (mut node, dirtied) in nodes.iter_mut().zip(dirtied_per_node.iter()) {
 			let core = core_mut(&mut *node);
 			affected.clear();
-			Q::collect_dirtied(dirtied, &core.dep_tracker, &mut |out_params, tick, active, delivered| {
-				let item = affected.entry(out_params.clone()).or_default();
+			Q::collect_dirtied(dirtied, &core.dep_tracker, &mut |&entry_id, tick, active, delivered| {
+				let item = affected.entry(entry_id).or_default();
 				if active {
 					item.0 = Some(item.0.map_or(tick, |prev| prev.min(tick)));
 				}
@@ -477,16 +508,16 @@ pub(crate) fn stream_propagate_dirty<C, DT, Q, Map, Func, Dirtier>(
 					item.1 = Some(item.1.map_or(tick, |prev| prev.min(tick)));
 				}
 			});
-			for (out_params, (active_tick, delivered_tick)) in affected.drain() {
-				let Some(entry) = core.entries.get_mut(&out_params) else { continue };
+			for (entry_id, (active_tick, delivered_tick)) in affected.drain() {
+				let Some(entry) = core.entries.get_mut(entry_id) else { continue };
 				if let Some(tick) = active_tick && let Some(run) = &mut entry.active_run {
 					run.dirty_state = run.dirty_state.min(DirtyState::Dirty { tick });
 					if !entry.stream.any_waiting_satisfied(run.dirty_state) {
-						core.to_evaluate.insert(out_params.clone());
+						queue_evaluate(entry_id, entry, &mut core.to_evaluate);
 					}
 				}
 				if let Some(tick) = delivered_tick && entry.stream.should_notify_dirty() {
-					to_mark_dirty.push((out_params, tick));
+					to_mark_dirty.push((entry.param_id, tick));
 				}
 			}
 		}
@@ -501,11 +532,11 @@ pub(crate) fn stream_propagate_dirty<C, DT, Q, Map, Func, Dirtier>(
 
 pub(crate) struct StreamRequestBatch<Q: NodeQuery, DT: DataType> {
 	slots: Vec<Entity>,
-	tracker: Q::Tracker<DT::Params>,
+	tracker: Q::Tracker<EntryId>,
 	wake_inbox: Option<Arc<Mutex<Vec<u64>>>>,
 	to_release: Vec<Q::HeldDeps>,
-	running: Vec<(DT::Params, StreamActiveRun<Q, DT>)>,
-	to_begin: Vec<(DT::Params, DirtyState, Q::Params, u64)>,
+	running: Vec<(EntryId, StreamActiveRun<Q, DT>)>,
+	to_begin: Vec<(EntryId, DirtyState, Q::Params, u64)>,
 }
 
 impl<Q: NodeQuery, DT: DataType> Default for StreamRequestBatch<Q, DT> {
@@ -521,8 +552,8 @@ impl<Q: NodeQuery, DT: DataType> Default for StreamRequestBatch<Q, DT> {
 	}
 }
 
-pub(crate) struct StreamBegunRun<Q: NodeQuery, P> {
-	out_params: P,
+pub(crate) struct StreamBegunRun<Q: NodeQuery> {
+	entry_id: EntryId,
 	run_id: u64,
 	target_tick: DirtyState,
 	query: Q::State,
@@ -535,10 +566,11 @@ pub(crate) struct StreamUpdateScratch<DT: DataType, Q: NodeQuery> {
 	completed_per_node: Vec<Q::Completed>,
 	wake_ids: Vec<u64>,
 	events: Vec<StreamEvent<DT>>,
-	to_evaluate: FxHashSet<DT::Params>,
-	to_pump: FxHashSet<DT::Params>,
+	to_evaluate: Vec<EntryId>,
+	to_pump: Vec<EntryId>,
 	batches: Vec<StreamRequestBatch<Q, DT>>,
-	begun_per_node: Vec<Vec<StreamBegunRun<Q, DT::Params>>>,
+	started_buf: Vec<(Q::State, Q::HeldDeps)>,
+	begun_per_node: Vec<Vec<StreamBegunRun<Q>>>,
 }
 
 impl<DT: DataType, Q: NodeQuery> Default for StreamUpdateScratch<DT, Q> {
@@ -549,9 +581,10 @@ impl<DT: DataType, Q: NodeQuery> Default for StreamUpdateScratch<DT, Q> {
 			completed_per_node: Vec::new(),
 			wake_ids: Vec::new(),
 			events: Vec::new(),
-			to_evaluate: FxHashSet::default(),
-			to_pump: FxHashSet::default(),
+			to_evaluate: Vec::new(),
+			to_pump: Vec::new(),
 			batches: Vec::new(),
+			started_buf: Vec::new(),
 			begun_per_node: Vec::new(),
 		}
 	}
@@ -581,6 +614,7 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 		to_evaluate,
 		to_pump,
 		batches,
+		started_buf,
 		begun_per_node,
 	} = scratch;
 
@@ -631,66 +665,68 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 				let mut inbox = core.wake_inbox.lock().unwrap();
 				std::mem::swap(&mut *inbox, wake_ids);
 			}
-			for run_id in wake_ids.drain(..) {
-				if let Some(out_params) = core.runs_by_id.get(&run_id)
-					&& let Some(entry) = core.entries.get(out_params)
+			for raw in wake_ids.drain(..) {
+				if let Some(entry_id) = EntryId::from_raw(raw)
+					&& let Some(entry) = core.entries.get_mut(entry_id)
 					&& let Some(run) = &entry.active_run
 				{
 					match &run.phase {
-						StreamRunPhase::Waiting { .. } => { core.to_evaluate.insert(out_params.clone()); }
-						StreamRunPhase::Running { .. } => { core.to_pump.insert(out_params.clone()); }
+						StreamRunPhase::Waiting { .. } => queue_evaluate(entry_id, entry, &mut core.to_evaluate),
+						StreamRunPhase::Running { .. } => queue_pump(entry_id, entry, &mut core.to_pump),
 					}
 				}
 			}
-			Q::collect_waiting_completed(
-				completed,
-				&core.dep_tracker,
-				&mut |out_params| {
-					if let Some(entry) = core.entries.get(out_params)
-						&& let Some(run) = &entry.active_run
-					{
-						match &run.phase {
-							StreamRunPhase::Waiting { .. } => { core.to_evaluate.insert(out_params.clone()); }
-							StreamRunPhase::Running { .. } => { core.to_pump.insert(out_params.clone()); }
+			{
+				let StreamCore { entries, dep_tracker, to_evaluate: eval_q, to_pump: pump_q, .. } = core;
+				Q::collect_waiting_completed(
+					completed,
+					dep_tracker,
+					&mut |&entry_id| {
+						if let Some(entry) = entries.get_mut(entry_id)
+							&& let Some(run) = &entry.active_run
+						{
+							match &run.phase {
+								StreamRunPhase::Waiting { .. } => queue_evaluate(entry_id, entry, eval_q),
+								StreamRunPhase::Running { .. } => queue_pump(entry_id, entry, pump_q),
+							}
 						}
-					}
-				},
-			);
+					},
+				);
+			}
 
 			events.clear();
 			std::mem::swap(&mut core.events, events);
 			for event in events.drain(..) {
 				match event {
-					StreamEvent::Request(stream_id, request) => {
-						core.entries
-							.entry(request.params.clone())
-							.or_default()
-							.stream
-							.on_request(stream_id, request.allowed_tick);
-						core.to_evaluate.insert(request.params);
+					StreamEvent::Request(stream_id, param_id, params, allowed_tick) => {
+						let entry_id = *core.by_param.entry(param_id).or_insert_with(|| {
+							core.entries.insert(StreamParamEntry::new(param_id, params))
+						});
+						let entry = core.entries.get_mut(entry_id).expect("entry just found/inserted");
+						entry.stream.on_request(stream_id, allowed_tick);
+						queue_evaluate(entry_id, entry, &mut core.to_evaluate);
 					}
-					StreamEvent::Cancel(out_params, latest, oldest) => {
-						let Some(entry) = core.entries.get_mut(&out_params) else { continue };
+					StreamEvent::Cancel(param_id, latest, oldest) => {
+						let Some(&entry_id) = core.by_param.get(&param_id) else { continue };
+						let Some(entry) = core.entries.get_mut(entry_id) else { continue };
 						entry.stream.on_cancel(latest, oldest);
 						if !entry.stream.is_active() {
-							let entry = core.entries.remove(&out_params).expect("just found");
+							core.by_param.remove(&param_id);
+							let entry = core.entries.remove(entry_id).expect("just found");
 							if let Some(run) = entry.active_run {
-								discard_stream_run(&out_params, run, &mut core.dep_tracker, &mut core.runs_by_id, &mut core.to_release);
+								discard_stream_run(entry_id, run, &mut core.dep_tracker, &mut core.to_release);
 							}
 							if let Some(deps) = entry.delivered_deps {
-								discard_stream_delivered::<DT, Q>(&out_params, deps, &mut core.dep_tracker, &mut core.to_release);
+								discard_stream_delivered::<DT, Q>(entry_id, deps, &mut core.dep_tracker, &mut core.to_release);
 							}
-							core.to_evaluate.remove(&out_params);
-							core.to_pump.remove(&out_params);
 						} else if entry.stream.target_tick().is_none()
 							&& let Some(run) = entry.active_run.take()
 						{
-							discard_stream_run(&out_params, run, &mut core.dep_tracker, &mut core.runs_by_id, &mut core.to_release);
-							core.to_pump.remove(&out_params);
+							discard_stream_run(entry_id, run, &mut core.dep_tracker, &mut core.to_release);
 						} else if let Some(run) = &entry.active_run
 							&& !entry.stream.any_waiting_satisfied(run.dirty_state)
 						{
-							core.to_evaluate.insert(out_params);
+							queue_evaluate(entry_id, entry, &mut core.to_evaluate);
 						}
 					}
 				}
@@ -699,19 +735,20 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 			batch.to_begin.clear();
 			to_evaluate.clear();
 			std::mem::swap(&mut core.to_evaluate, to_evaluate);
-			for out_params in to_evaluate.drain() {
-				let Some(entry) = core.entries.get_mut(&out_params) else { continue };
+			for entry_id in to_evaluate.drain(..) {
+				let Some(entry) = core.entries.get_mut(entry_id) else { continue };
+				entry.in_evaluate = false;
 				if let Some(mut run) = entry.active_run.take() {
 					if let StreamRunPhase::Waiting { query } = &mut run.phase {
-						Q::advance(query, run.target_tick, completed, &out_params, &mut core.dep_tracker);
+						Q::advance(query, run.target_tick, completed, &entry_id, &mut core.dep_tracker);
 					}
 					if !entry.stream.any_waiting_satisfied(run.dirty_state) {
 						if entry.stream.should_notify_dirty() {
 							stream_on_stale_abort(&mut entry.stream, |stream_id| {
-								core.pending_finishes.push((out_params.clone(), stream_id));
+								core.pending_finishes.push(stream_id);
 							});
 						}
-						discard_stream_run(&out_params, run, &mut core.dep_tracker, &mut core.runs_by_id, &mut core.to_release);
+						discard_stream_run(entry_id, run, &mut core.dep_tracker, &mut core.to_release);
 					} else {
 						match &mut run.phase {
 							StreamRunPhase::Waiting { query } if Q::is_ready(query) => {
@@ -719,10 +756,10 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 								run.dirty_state = run.dirty_state.min(ready_dirty);
 								if entry.stream.any_waiting_satisfied(run.dirty_state) {
 									let StreamRunPhase::Waiting { query } = run.phase else { unreachable!() };
-									let context = StreamContext::new(out_params.clone(), run.run_id, core.output_inbox.clone());
-									core.runs_by_id.insert(run.run_id, out_params.clone());
+									let context = StreamContext::new(entry_id, run.run_id, core.output_inbox.clone());
 									core.pending_spawns.push(StreamPendingSpawn {
-										params: out_params.clone(),
+										entry_id,
+										params: entry.out_params.clone(),
 										run_id: run.run_id,
 										input,
 										context: context.clone(),
@@ -735,7 +772,7 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 									};
 									entry.active_run = Some(run);
 								} else {
-									discard_stream_run(&out_params, run, &mut core.dep_tracker, &mut core.runs_by_id, &mut core.to_release);
+									discard_stream_run(entry_id, run, &mut core.dep_tracker, &mut core.to_release);
 								}
 							}
 							StreamRunPhase::Waiting { .. } | StreamRunPhase::Running { .. } => {
@@ -747,21 +784,22 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 				if entry.active_run.is_none()
 					&& let Some(target) = entry.stream.target_tick()
 				{
-					let query_params = core.map.map(&out_params);
+					let query_params = core.map.map(&entry.out_params);
 					let run_id = core.next_run_id;
 					core.next_run_id += 1;
-					batch.to_begin.push((out_params, target, query_params, run_id));
+					batch.to_begin.push((entry_id, target, query_params, run_id));
 				}
 			}
 
 			batch.running.clear();
 			to_pump.clear();
 			std::mem::swap(&mut core.to_pump, to_pump);
-			for out_params in to_pump.drain() {
-				let Some(entry) = core.entries.get_mut(&out_params) else { continue };
+			for entry_id in to_pump.drain(..) {
+				let Some(entry) = core.entries.get_mut(entry_id) else { continue };
+				entry.in_pump = false;
 				if let Some(run) = entry.active_run.take() {
 					if matches!(run.phase, StreamRunPhase::Running { .. }) {
-						batch.running.push((out_params, run));
+						batch.running.push((entry_id, run));
 					} else {
 						entry.active_run = Some(run);
 					}
@@ -785,13 +823,13 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 			if !batch.to_release.is_empty() {
 				Q::release_deps(std::mem::take(&mut batch.to_release), &batch.slots, &mut 0, &mut dyn_params);
 			}
-			for (out_params, run) in &mut batch.running {
+			for (entry_id, run) in &mut batch.running {
 				if let StreamRunPhase::Running { query, .. } = &mut run.phase {
 					Q::pump(
 						query,
 						&mut run.deps,
 						completed,
-						out_params,
+						entry_id,
 						&mut batch.tracker,
 						&batch.slots,
 						&mut 0,
@@ -803,15 +841,14 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 			begun.clear();
 			if !batch.to_begin.is_empty() {
 				let wake_inbox = batch.wake_inbox.as_ref().expect("wake_inbox set in step 1");
-				let mut meta = Vec::with_capacity(batch.to_begin.len());
-				let mut begin_reqs = Vec::with_capacity(batch.to_begin.len());
-				for (out_params, target_tick, query_params, run_id) in batch.to_begin.drain(..) {
-					meta.push((out_params, run_id, target_tick));
-					begin_reqs.push((query_params, target_tick, run_id));
-				}
-				let started = Q::begin_runs(begin_reqs, wake_inbox, &batch.slots, &mut 0, &mut dyn_params);
-				for ((out_params, run_id, target_tick), (query, deps)) in meta.into_iter().zip(started) {
-					begun.push(StreamBegunRun { out_params, run_id, target_tick, query, deps });
+				let begin_reqs: SmallVec<[(&Q::Params, DirtyState, u64); 8]> = batch.to_begin.iter()
+					.map(|(entry_id, target_tick, query_params, _)| (query_params, *target_tick, entry_id.to_raw()))
+					.collect();
+				started_buf.clear();
+				Q::begin_runs(&begin_reqs, wake_inbox, &batch.slots, &mut 0, &mut dyn_params, started_buf);
+				drop(begin_reqs);
+				for ((entry_id, target_tick, _, run_id), (query, deps)) in batch.to_begin.drain(..).zip(started_buf.drain(..)) {
+					begun.push(StreamBegunRun { entry_id, run_id, target_tick, query, deps });
 				}
 			}
 		}
@@ -823,9 +860,9 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 		let core = core_mut(&mut *node);
 		std::mem::swap(&mut core.dep_tracker, &mut batch.tracker);
 		batch.wake_inbox = None;
-		for (out_params, run) in batch.running.drain(..) {
-			let Some(entry) = core.entries.get_mut(&out_params) else {
-				discard_stream_run(&out_params, run, &mut core.dep_tracker, &mut core.runs_by_id, &mut core.to_release);
+		for (entry_id, run) in batch.running.drain(..) {
+			let Some(entry) = core.entries.get_mut(entry_id) else {
+				discard_stream_run(entry_id, run, &mut core.dep_tracker, &mut core.to_release);
 				continue;
 			};
 			if entry.stream.any_waiting_satisfied(run.dirty_state) {
@@ -833,29 +870,29 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 			} else {
 				if entry.stream.should_notify_dirty() {
 					stream_on_stale_abort(&mut entry.stream, |stream_id| {
-						core.pending_finishes.push((out_params.clone(), stream_id));
+						core.pending_finishes.push(stream_id);
 					});
 				}
-				discard_stream_run(&out_params, run, &mut core.dep_tracker, &mut core.runs_by_id, &mut core.to_release);
+				discard_stream_run(entry_id, run, &mut core.dep_tracker, &mut core.to_release);
 				if entry.stream.target_tick().is_some() {
-					core.to_evaluate.insert(out_params);
+					queue_evaluate(entry_id, entry, &mut core.to_evaluate);
 				}
 			}
 		}
 
 		for mut begun in begun_list.drain(..) {
-			let Some(entry) = core.entries.get_mut(&begun.out_params) else {
+			let Some(entry) = core.entries.get_mut(begun.entry_id) else {
 				core.to_release.push(begun.deps);
 				continue;
 			};
 			if Q::is_ready(&begun.query) {
 				let (input, ready_dirty) = Q::take_output(&mut begun.query, begun.target_tick);
 				if entry.stream.any_waiting_satisfied(ready_dirty) {
-					Q::track_held(&begun.deps, &begun.out_params, false, &mut core.dep_tracker);
-					let context = StreamContext::new(begun.out_params.clone(), begun.run_id, core.output_inbox.clone());
-					core.runs_by_id.insert(begun.run_id, begun.out_params.clone());
+					Q::track_held(&begun.deps, &begun.entry_id, false, &mut core.dep_tracker);
+					let context = StreamContext::new(begun.entry_id, begun.run_id, core.output_inbox.clone());
 					core.pending_spawns.push(StreamPendingSpawn {
-						params: begun.out_params.clone(),
+						entry_id: begun.entry_id,
+						params: entry.out_params.clone(),
 						run_id: begun.run_id,
 						input,
 						context: context.clone(),
@@ -875,12 +912,12 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 				} else {
 					core.to_release.push(begun.deps);
 					if entry.stream.target_tick().is_some() {
-						core.to_evaluate.insert(begun.out_params);
+						queue_evaluate(begun.entry_id, entry, &mut core.to_evaluate);
 					}
 				}
 			} else {
-				Q::track_held(&begun.deps, &begun.out_params, false, &mut core.dep_tracker);
-				Q::track_waiting(&begun.query, &begun.out_params, &mut core.dep_tracker);
+				Q::track_held(&begun.deps, &begun.entry_id, false, &mut core.dep_tracker);
+				Q::track_waiting(&begun.query, &begun.entry_id, &mut core.dep_tracker);
 				entry.active_run = Some(StreamActiveRun {
 					run_id: begun.run_id,
 					target_tick: begun.target_tick,
@@ -896,8 +933,8 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 pub(crate) struct StreamSpawnScratch<DT: DataType, Q: NodeQuery, Func> {
 	drained: Vec<(Entity, Func, Vec<StreamPendingSpawn<DT, Q>>)>,
 	pending_pool: Vec<Vec<StreamPendingSpawn<DT, Q>>>,
-	results: Vec<(Entity, Func, Vec<(DT::Params, u64, Task<()>)>)>,
-	spawned_pool: Vec<Vec<(DT::Params, u64, Task<()>)>>,
+	results: Vec<(Entity, Func, Vec<(EntryId, u64, Task<()>)>)>,
+	spawned_pool: Vec<Vec<(EntryId, u64, Task<()>)>>,
 }
 
 impl<DT: DataType, Q: NodeQuery, Func> Default for StreamSpawnScratch<DT, Q, Func> {
@@ -965,7 +1002,7 @@ pub(crate) fn stream_spawn_ready_tasks<C, DT, Q, Map, Func, Marker>(
 						fut.await;
 					})
 				});
-				spawned.push((item.params, item.run_id, task));
+				spawned.push((item.entry_id, item.run_id, task));
 			}
 			pending_pool.push(pending);
 			results.push((entity, func, spawned));
@@ -977,8 +1014,8 @@ pub(crate) fn stream_spawn_ready_tasks<C, DT, Q, Map, Func, Marker>(
 		if let Ok((_, mut node)) = nodes.get_mut(entity) {
 			let core = core_mut(&mut *node);
 			core.func = Some(func);
-			for (out_params, run_id, task) in spawned.drain(..) {
-				if let Some(entry) = core.entries.get_mut(&out_params)
+			for (entry_id, run_id, task) in spawned.drain(..) {
+				if let Some(entry) = core.entries.get_mut(entry_id)
 					&& let Some(run) = &mut entry.active_run
 					&& run.run_id == run_id
 					&& let StreamRunPhase::Running { task: slot, .. } = &mut run.phase
@@ -994,7 +1031,7 @@ pub(crate) fn stream_spawn_ready_tasks<C, DT, Q, Map, Func, Marker>(
 }
 
 pub(crate) struct StreamPollScratch<DT: DataType> {
-	finishes: Vec<(DT::Params, streaming_api::StreamId)>,
+	finishes: Vec<streaming_api::StreamId>,
 	messages: Vec<StreamOutputMsg<DT>>,
 }
 
@@ -1011,7 +1048,7 @@ pub(crate) fn stream_poll_outputs<C, DT, Q, Map, Func>(
 	nodes: &mut Query<(Entity, &mut C)>,
 	scratch: &mut StreamPollScratch<DT>,
 	mut core_mut: impl FnMut(&mut C) -> &mut StreamCore<DT, Q, Map, Func>,
-	mut emit: impl FnMut(Entity, &DT::Params, StreamPassOp<DT::Data>),
+	mut emit: impl FnMut(Entity, StreamPassOp<DT::Data>),
 ) where
 	C: Component<Mutability = Mutable>,
 	DT: DataType,
@@ -1024,8 +1061,8 @@ pub(crate) fn stream_poll_outputs<C, DT, Q, Map, Func>(
 		let core = core_mut(&mut *node);
 		finishes.clear();
 		std::mem::swap(&mut core.pending_finishes, finishes);
-		for (out_params, stream_id) in finishes.drain(..) {
-			emit(node_entity, &out_params, StreamPassOp::Finish(stream_id));
+		for stream_id in finishes.drain(..) {
+			emit(node_entity, StreamPassOp::Finish(stream_id));
 		}
 		messages.clear();
 		{
@@ -1034,41 +1071,40 @@ pub(crate) fn stream_poll_outputs<C, DT, Q, Map, Func>(
 		}
 		for msg in messages.drain(..) {
 			match msg {
-				StreamOutputMsg::Part { params: out_params, run_id, data } => {
-					let Some(entry) = core.entries.get_mut(&out_params) else { continue };
+				StreamOutputMsg::Part { entry_id, run_id, data } => {
+					let Some(entry) = core.entries.get_mut(entry_id) else { continue };
 					let Some(run) = &mut entry.active_run else { continue };
 					if run.run_id != run_id { continue; }
 					let StreamRunPhase::Running { delivered_in_flight, .. } = &mut run.phase else { continue };
 					if stream_push_part(&mut entry.stream, data, run.dirty_state, |op| {
-						emit(node_entity, &out_params, op);
+						emit(node_entity, op);
 					}) {
 						*delivered_in_flight = true;
 					}
 				}
-				StreamOutputMsg::Finished { params: out_params, run_id } => {
-					let Some(entry) = core.entries.get_mut(&out_params) else { continue };
+				StreamOutputMsg::Finished { entry_id, run_id } => {
+					let Some(entry) = core.entries.get_mut(entry_id) else { continue };
 					let Some(run) = entry.active_run.take() else { continue };
 					if run.run_id != run_id || !matches!(run.phase, StreamRunPhase::Running { .. }) {
 						entry.active_run = Some(run);
 						continue;
 					}
-					core.runs_by_id.remove(&run_id);
 					let StreamRunPhase::Running { query, delivered_in_flight, .. } = &run.phase else { unreachable!() };
-					Q::untrack_waiting(query, &out_params, &mut core.dep_tracker);
+					Q::untrack_waiting(query, &entry_id, &mut core.dep_tracker);
 					let delivered = stream_on_finish(&mut entry.stream, run.dirty_state, |op| {
-						emit(node_entity, &out_params, op);
+						emit(node_entity, op);
 					}) || *delivered_in_flight;
 					if delivered {
-						Q::promote_held(&run.deps, &out_params, &mut core.dep_tracker);
+						Q::promote_held(&run.deps, &entry_id, &mut core.dep_tracker);
 						if let Some(old_deps) = entry.delivered_deps.replace(run.deps) {
-							discard_stream_delivered::<DT, Q>(&out_params, old_deps, &mut core.dep_tracker, &mut core.to_release);
+							discard_stream_delivered::<DT, Q>(entry_id, old_deps, &mut core.dep_tracker, &mut core.to_release);
 						}
 					} else {
-						Q::untrack_held(&run.deps, &out_params, false, &mut core.dep_tracker);
+						Q::untrack_held(&run.deps, &entry_id, false, &mut core.dep_tracker);
 						core.to_release.push(run.deps);
 					}
 					if entry.active_run.is_none() && entry.stream.target_tick().is_some() {
-						core.to_evaluate.insert(out_params);
+						queue_evaluate(entry_id, entry, &mut core.to_evaluate);
 					}
 				}
 			}
@@ -1091,20 +1127,20 @@ where
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	fn cost(&self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, requests: &[Request<DT>]) -> SmallVec<[Option<f32>; 4]> {
+	fn cost(&self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, requests: &[CostArgs<'_, DT>]) -> SmallVec<[Option<f32>; 4]> {
 		requests.iter().map(|request| self.core.cost.eval(request)).collect()
 	}
 
 	fn request(&mut self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, requests: &mut [Option<streaming_api::StreamRequestArgs<DT>>]) {
 		for req in requests {
-			let Some(streaming_api::StreamRequestArgs { stream_id, request }) = req.take() else { continue };
-			self.core.events.push(StreamEvent::Request(stream_id, request));
+			let Some(streaming_api::StreamRequestArgs { stream_id, param_id, params, allowed_tick }) = req.take() else { continue };
+			self.core.events.push(StreamEvent::Request(stream_id, param_id, params, allowed_tick));
 		}
 	}
 
-	fn cancel(&mut self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, cancels: &[streaming_api::CancelArgs<'_, DT>]) {
+	fn cancel(&mut self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, cancels: &[streaming_api::CancelArgs]) {
 		for cancel in cancels {
-			self.core.events.push(StreamEvent::Cancel(cancel.params.clone(), cancel.latest, cancel.oldest));
+			self.core.events.push(StreamEvent::Cancel(cancel.param_id, cancel.latest, cancel.oldest));
 		}
 	}
 }
@@ -1115,7 +1151,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 		DynSystemParams<NodeQueryParams<Q>>,
 		streaming_api::DataDirtier<'static, 'static, DT>,
 	)>,
-	mut scratch: Local<StreamPropagateScratch<DT, Q>>,
+	mut scratch: Local<StreamPropagateScratch<Q>>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -1130,7 +1166,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 		|node| &mut node.core,
 		|dirtier, entries| {
 			let dirtied: SmallVec<[streaming_api::DirtyDataArgs<'_, DT>; 8]> = entries.iter()
-				.map(|(p, tick)| streaming_api::DirtyDataArgs { params: p, last_clean_tick: *tick, diff: None })
+				.map(|&(param_id, tick)| streaming_api::DirtyDataArgs { param_id, last_clean_tick: tick, diff: None })
 				.collect();
 			dirtier.mark_dirty(&dirtied);
 		},
@@ -1200,7 +1236,7 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 	ops.clear();
 	{
 		let mut nodes = params.p0();
-		stream_poll_outputs(&mut nodes, poll, |node| &mut node.core, |_, _, op| ops.push(op));
+		stream_poll_outputs(&mut nodes, poll, |node| &mut node.core, |_, op| ops.push(op));
 	}
 	if ops.is_empty() { return; }
 

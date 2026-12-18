@@ -2,10 +2,11 @@ use std::{any::TypeId, hash::Hash, marker::PhantomData};
 
 use bevy::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use small_map::FxSmallMap;
 use smallvec::SmallVec;
 
 use crate::{
-	DirtyState,
+	DirtyState, ParamId,
 	cancel_range::{for_each_unheld_range, in_cancel_range},
 	dyn_system_params::DynSystemParams,
 };
@@ -43,32 +44,32 @@ pub trait QuerySource: Send + Sync + 'static {
 	fn register_and_spawn_slot<K: ?Sized + 'static>(app: &mut App) -> Entity;
 
 	/// Acquires holds on `(params, allowed_tick)` for this slot and issues any upstream requests in bulk.
-	/// Returns `Some((output, dirty_state))` per entry where available synchronously.
+	/// Returns `(param_id, Some((output, dirty_state)))` per entry where available synchronously.
 	fn acquire<K: ?Sized + 'static>(
 		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
 		requests: &[(&Self::Params, DirtyState)],
-	) -> SmallVec<[Option<(Self::Output, DirtyState)>; 1]>;
+	) -> SmallVec<[(ParamId, Option<(Self::Output, DirtyState)>); 1]>;
 
-	/// Releases holds on `(params, allowed_tick)` for this slot, cancelling upstream in bulk when unheld.
+	/// Releases holds on `(param_id, allowed_tick)` for this slot, cancelling upstream in bulk when unheld.
 	fn release<K: ?Sized + 'static>(
 		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
-		releases: &[(&Self::Params, DirtyState)],
+		releases: &[(ParamId, DirtyState)],
 	);
 
-	/// Drains newly reported dirty notifications for this slot (minimum clean tick per dependency param).
+	/// Drains newly reported dirty notifications for this slot (minimum clean tick per dependency `ParamId`).
 	fn drain_dirtied<K: ?Sized + 'static>(
 		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
-		out: &mut FxHashMap<Self::Params, u64>,
+		out: &mut FxHashMap<ParamId, u64>,
 	);
 
 	/// Drains completed responses for this slot into `out`.
 	fn drain_completed<K: ?Sized + 'static>(
 		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
-		out: &mut CompletedBatch<Self::Params, Self::Output>,
+		out: &mut CompletedBatch<ParamId, Self::Output>,
 	);
 }
 
@@ -156,44 +157,57 @@ impl<P: Eq + Hash, Out> CompletedBatch<P, Out> {
 	}
 }
 
-/// Reverse-indexed dependency tracker mapping upstream dependency params `P` to downstream node keys `Out`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct DepCounts {
+	waiting: u32,
+	active: u32,
+	delivered: u32,
+}
+
+impl DepCounts {
+	#[inline]
+	fn is_empty(self) -> bool {
+		self.waiting == 0 && self.active == 0 && self.delivered == 0
+	}
+}
+
+/// Reverse-indexed dependency tracker mapping upstream dependency key `P` to downstream node keys `Out`.
 ///
-/// Maintains exact refcounts per `(P, Out)` so overlapping runs/delivered deps and multi-item `Vec` queries
-/// balance in `O(1)` amortized per edge without scanning all node entries.
+/// Maintains exact refcounts per `(P, Out)` in a single table so overlapping runs/delivered deps and multi-item
+/// queries balance in `O(1)` amortized per edge without scanning all node entries.
 pub struct SingleDepTracker<P: Eq + Hash + Clone, Out: Eq + Hash + Clone> {
-	waiting: FxHashMap<P, FxHashMap<Out, usize>>,
-	// Tracks `(active_run_count, delivered_count)` separately so dirty notifications distinguish
-	// dependencies only used by an active run from already-delivered output dependencies.
-	held: FxHashMap<P, FxHashMap<Out, (usize, usize)>>,
+	edges: FxHashMap<P, FxSmallMap<2, Out, DepCounts>>,
 }
 
 impl<P: Eq + Hash + Clone, Out: Eq + Hash + Clone> Default for SingleDepTracker<P, Out> {
 	fn default() -> Self {
 		Self {
-			waiting: FxHashMap::default(),
-			held: FxHashMap::default(),
+			edges: FxHashMap::default(),
 		}
 	}
 }
 
 impl<P: Eq + Hash + Clone, Out: Eq + Hash + Clone> SingleDepTracker<P, Out> {
 	pub fn track_waiting(&mut self, p: &P, out: &Out) {
-		let waiters = self.waiting.entry(p.clone()).or_default();
-		*waiters.entry(out.clone()).or_default() += 1;
+		let map = self.edges.entry(p.clone()).or_default();
+		if let Some(counts) = map.get_mut(out) {
+			counts.waiting += 1;
+		} else {
+			map.insert(out.clone(), DepCounts { waiting: 1, active: 0, delivered: 0 });
+		}
 	}
 
 	pub fn untrack_waiting_n(&mut self, p: &P, out: &Out, n: usize) {
 		if n == 0 { return; }
-		let Some(waiters) = self.waiting.get_mut(p) else { return };
-		if let Some(count) = waiters.get_mut(out) {
-			if *count <= n {
-				waiters.remove(out);
-			} else {
-				*count -= n;
+		let Some(map) = self.edges.get_mut(p) else { return };
+		if let Some(counts) = map.get_mut(out) {
+			counts.waiting = counts.waiting.saturating_sub(n as u32);
+			if counts.is_empty() {
+				map.remove(out);
 			}
 		}
-		if waiters.is_empty() {
-			self.waiting.remove(p);
+		if map.is_empty() {
+			self.edges.remove(p);
 		}
 	}
 
@@ -202,40 +216,50 @@ impl<P: Eq + Hash + Clone, Out: Eq + Hash + Clone> SingleDepTracker<P, Out> {
 	}
 
 	pub fn track_held(&mut self, p: &P, out: &Out, delivered: bool) {
-		let holders = self.held.entry(p.clone()).or_default();
-		let counts = holders.entry(out.clone()).or_default();
-		if delivered {
-			counts.1 += 1;
+		let map = self.edges.entry(p.clone()).or_default();
+		if let Some(counts) = map.get_mut(out) {
+			if delivered {
+				counts.delivered += 1;
+			} else {
+				counts.active += 1;
+			}
 		} else {
-			counts.0 += 1;
+			map.insert(
+				out.clone(),
+				if delivered {
+					DepCounts { waiting: 0, active: 0, delivered: 1 }
+				} else {
+					DepCounts { waiting: 0, active: 1, delivered: 0 }
+				},
+			);
 		}
 	}
 
 	pub fn untrack_held(&mut self, p: &P, out: &Out, delivered: bool) {
-		let Some(holders) = self.held.get_mut(p) else { return };
-		if let Some(counts) = holders.get_mut(out) {
+		let Some(map) = self.edges.get_mut(p) else { return };
+		if let Some(counts) = map.get_mut(out) {
 			if delivered {
-				counts.1 = counts.1.saturating_sub(1);
+				counts.delivered = counts.delivered.saturating_sub(1);
 			} else {
-				counts.0 = counts.0.saturating_sub(1);
+				counts.active = counts.active.saturating_sub(1);
 			}
-			if *counts == (0, 0) {
-				holders.remove(out);
+			if counts.is_empty() {
+				map.remove(out);
 			}
 		}
-		if holders.is_empty() {
-			self.held.remove(p);
+		if map.is_empty() {
+			self.edges.remove(p);
 		}
 	}
 
 	pub fn promote_held(&mut self, p: &P, out: &Out) {
-		let Some(holders) = self.held.get_mut(p) else {
-			self.track_held(p, out, true);
-			return;
-		};
-		let counts = holders.entry(out.clone()).or_default();
-		counts.0 = counts.0.saturating_sub(1);
-		counts.1 += 1;
+		let map = self.edges.entry(p.clone()).or_default();
+		if let Some(counts) = map.get_mut(out) {
+			counts.active = counts.active.saturating_sub(1);
+			counts.delivered += 1;
+		} else {
+			map.insert(out.clone(), DepCounts { waiting: 0, active: 0, delivered: 1 });
+		}
 	}
 
 	pub fn for_each_waiting_completed<V>(
@@ -243,20 +267,24 @@ impl<P: Eq + Hash + Clone, Out: Eq + Hash + Clone> SingleDepTracker<P, Out> {
 		completed: &CompletedBatch<P, V>,
 		mut f: impl FnMut(&Out),
 	) {
-		if self.waiting.is_empty() || completed.is_empty() { return; }
-		if completed.len() <= self.waiting.len() {
+		if self.edges.is_empty() || completed.is_empty() { return; }
+		if completed.len() <= self.edges.len() {
 			for p in completed.keys() {
-				if let Some(waiters) = self.waiting.get(p) {
-					for out in waiters.keys() {
-						f(out);
+				if let Some(map) = self.edges.get(p) {
+					for (out, counts) in map.iter() {
+						if counts.waiting > 0 {
+							f(out);
+						}
 					}
 				}
 			}
 		} else {
-			for (p, waiters) in &self.waiting {
+			for (p, map) in &self.edges {
 				if completed.contains_key(p) {
-					for out in waiters.keys() {
-						f(out);
+					for (out, counts) in map.iter() {
+						if counts.waiting > 0 {
+							f(out);
+						}
 					}
 				}
 			}
@@ -268,20 +296,24 @@ impl<P: Eq + Hash + Clone, Out: Eq + Hash + Clone> SingleDepTracker<P, Out> {
 		dirtied: &FxHashMap<P, u64>,
 		mut f: impl FnMut(&Out, u64, bool, bool),
 	) {
-		if self.held.is_empty() || dirtied.is_empty() { return; }
-		if dirtied.len() <= self.held.len() {
+		if self.edges.is_empty() || dirtied.is_empty() { return; }
+		if dirtied.len() <= self.edges.len() {
 			for (p, &tick) in dirtied {
-				if let Some(holders) = self.held.get(p) {
-					for (out, &(active, delivered)) in holders {
-						f(out, tick, active > 0, delivered > 0);
+				if let Some(map) = self.edges.get(p) {
+					for (out, counts) in map.iter() {
+						if counts.active > 0 || counts.delivered > 0 {
+							f(out, tick, counts.active > 0, counts.delivered > 0);
+						}
 					}
 				}
 			}
 		} else {
-			for (p, holders) in &self.held {
+			for (p, map) in &self.edges {
 				if let Some(&tick) = dirtied.get(p) {
-					for (out, &(active, delivered)) in holders {
-						f(out, tick, active > 0, delivered > 0);
+					for (out, counts) in map.iter() {
+						if counts.active > 0 || counts.delivered > 0 {
+							f(out, tick, counts.active > 0, counts.delivered > 0);
+						}
 					}
 				}
 			}
@@ -302,9 +334,9 @@ pub fn record_dirtied<P: Eq + Hash + Clone>(
 	}
 }
 
-/// Shared refcount helper for releasing `(params, allowed_tick)` holds on a slot.
+/// Shared refcount helper for releasing `(param_id, allowed_tick)` holds on a slot.
 pub fn release_hold<P: Eq + Hash>(
-	active: &mut FxHashMap<P, FxHashMap<DirtyState, usize>>,
+	active: &mut FxHashMap<P, FxSmallMap<2, DirtyState, usize>>,
 	params: &P,
 	allowed_tick: DirtyState,
 	mut cancel: impl FnMut(DirtyState, Option<u64>),
@@ -319,7 +351,7 @@ pub fn release_hold<P: Eq + Hash>(
 		cancel(DirtyState::UpToDate, None);
 		return;
 	}
-	let held = holds.keys().copied();
+	let held = holds.iter().map(|(&tick, _)| tick);
 	for_each_unheld_range(held, DirtyState::UpToDate, None, |latest, oldest| {
 		if in_cancel_range(allowed_tick, latest, oldest) {
 			cancel(latest, oldest);

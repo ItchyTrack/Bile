@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use variadics_please::all_tuples_enumerated;
 
-use crate::{DirtyState, dyn_system_params::DynSystemParams};
+use crate::{DirtyState, ParamId, dyn_system_params::DynSystemParams};
 use super::query_source::{CompletedBatch, QuerySource, SingleDepTracker};
 
 // ============================ QueryBatch (for Before<B>) ============================
@@ -45,11 +45,12 @@ pub trait QueryBatch: Send + Sync + 'static {
 	);
 
 	fn begin<K: ?Sized + 'static>(
-		requests: Vec<(Self::Params, DirtyState)>,
+		requests: &[(&Self::Params, DirtyState)],
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> Vec<(Self::State, Self::HeldDeps)>;
+		out: &mut Vec<(Self::State, Self::HeldDeps)>,
+	);
 
 	fn advance<Out: Eq + Hash + Clone + Send + Sync + 'static>(
 		state: &mut Self::State,
@@ -116,7 +117,7 @@ pub trait QueryBatch: Send + Sync + 'static {
 }
 
 pub struct SingleBatchState<S: QuerySource> {
-	params: S::Params,
+	param_id: ParamId,
 	result: Option<(S::Output, DirtyState)>,
 }
 
@@ -125,10 +126,10 @@ impl<S: QuerySource> QueryBatch for S {
 	type Params = S::Params;
 	type Output = S::Output;
 	type State = SingleBatchState<S>;
-	type HeldDeps = (S::Params, DirtyState);
-	type Completed = CompletedBatch<S::Params, S::Output>;
-	type Dirtied = FxHashMap<S::Params, u64>;
-	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = SingleDepTracker<S::Params, Out>;
+	type HeldDeps = (ParamId, DirtyState);
+	type Completed = CompletedBatch<ParamId, S::Output>;
+	type Dirtied = FxHashMap<ParamId, u64>;
+	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = SingleDepTracker<ParamId, Out>;
 
 	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>) {
 		slots.push(S::register_and_spawn_slot::<K>(app));
@@ -157,22 +158,21 @@ impl<S: QuerySource> QueryBatch for S {
 	}
 
 	fn begin<K: ?Sized + 'static>(
-		requests: Vec<(Self::Params, DirtyState)>,
+		requests: &[(&Self::Params, DirtyState)],
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> Vec<(Self::State, Self::HeldDeps)> {
+		out: &mut Vec<(Self::State, Self::HeldDeps)>,
+	) {
 		let slot = slots[*cursor];
 		*cursor += 1;
-		if requests.is_empty() { return Vec::new(); }
-		let reqs: SmallVec<[(&S::Params, DirtyState); 8]> = requests.iter().map(|(params, allowed_tick)| (params, *allowed_tick)).collect();
-		let immediates = S::acquire(dyn_params, slot, &reqs);
-		drop(reqs);
-		requests.into_iter().zip(immediates).map(|((params, allowed_tick), immediate)| {
+		if requests.is_empty() { return; }
+		let immediates = S::acquire(dyn_params, slot, requests);
+		out.reserve(requests.len());
+		for (&(_, allowed_tick), (param_id, immediate)) in requests.iter().zip(immediates) {
 			let result = immediate.filter(|(_, dirty_state)| dirty_state.satisfies(allowed_tick));
-			let held = (params.clone(), allowed_tick);
-			(SingleBatchState { params, result }, held)
-		}).collect()
+			out.push((SingleBatchState { param_id, result }, (param_id, allowed_tick)));
+		}
 	}
 
 	fn advance<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -183,9 +183,9 @@ impl<S: QuerySource> QueryBatch for S {
 		tracker: &mut Self::Tracker<Out>,
 	) {
 		if state.result.is_some() { return; }
-		if let Some((dirty_state, output)) = completed.find_satisfying(&state.params, allowed_tick) {
+		if let Some((dirty_state, output)) = completed.find_satisfying(&state.param_id, allowed_tick) {
 			state.result = Some((output.clone(), dirty_state));
-			tracker.untrack_waiting(&state.params, out_params);
+			tracker.untrack_waiting(&state.param_id, out_params);
 		}
 	}
 
@@ -203,7 +203,7 @@ impl<S: QuerySource> QueryBatch for S {
 		tracker: &mut Self::Tracker<Out>,
 	) {
 		if state.result.is_none() {
-			tracker.track_waiting(&state.params, out_params);
+			tracker.track_waiting(&state.param_id, out_params);
 		}
 	}
 
@@ -213,34 +213,34 @@ impl<S: QuerySource> QueryBatch for S {
 		tracker: &mut Self::Tracker<Out>,
 	) {
 		if state.result.is_none() {
-			tracker.untrack_waiting(&state.params, out_params);
+			tracker.untrack_waiting(&state.param_id, out_params);
 		}
 	}
 
 	fn track_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
-		(params, _): &Self::HeldDeps,
+		(param_id, _): &Self::HeldDeps,
 		out_params: &Out,
 		delivered: bool,
 		tracker: &mut Self::Tracker<Out>,
 	) {
-		tracker.track_held(params, out_params, delivered);
+		tracker.track_held(param_id, out_params, delivered);
 	}
 
 	fn untrack_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
-		(params, _): &Self::HeldDeps,
+		(param_id, _): &Self::HeldDeps,
 		out_params: &Out,
 		delivered: bool,
 		tracker: &mut Self::Tracker<Out>,
 	) {
-		tracker.untrack_held(params, out_params, delivered);
+		tracker.untrack_held(param_id, out_params, delivered);
 	}
 
 	fn promote_held<Out: Eq + Hash + Clone + Send + Sync + 'static>(
-		(params, _): &Self::HeldDeps,
+		(param_id, _): &Self::HeldDeps,
 		out_params: &Out,
 		tracker: &mut Self::Tracker<Out>,
 	) {
-		tracker.promote_held(params, out_params);
+		tracker.promote_held(param_id, out_params);
 	}
 
 	fn collect_waiting_completed<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -268,8 +268,7 @@ impl<S: QuerySource> QueryBatch for S {
 		let slot = slots[*cursor];
 		*cursor += 1;
 		if deps.is_empty() { return; }
-		let releases: SmallVec<[(&S::Params, DirtyState); 8]> = deps.iter().map(|(params, allowed_tick)| (params, *allowed_tick)).collect();
-		S::release(dyn_params, slot, &releases);
+		S::release(dyn_params, slot, &deps);
 	}
 }
 
@@ -306,17 +305,18 @@ impl<B: QueryBatch> QueryBatch for Option<B> {
 	}
 
 	fn begin<K: ?Sized + 'static>(
-		requests: Vec<(Self::Params, DirtyState)>,
+		requests: &[(&Self::Params, DirtyState)],
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> Vec<(Self::State, Self::HeldDeps)> {
+		out: &mut Vec<(Self::State, Self::HeldDeps)>,
+	) {
 		let start = *cursor;
 		*cursor = start + B::SLOT_COUNT;
-		if requests.is_empty() { return Vec::new(); }
-		let mut inner = Vec::new();
-		let mut flags = Vec::with_capacity(requests.len());
-		for (params, allowed_tick) in requests {
+		if requests.is_empty() { return; }
+		let mut inner: SmallVec<[(&B::Params, DirtyState); 8]> = SmallVec::new();
+		let mut flags: SmallVec<[bool; 8]> = SmallVec::with_capacity(requests.len());
+		for &(params, allowed_tick) in requests {
 			if let Some(p) = params {
 				flags.push(true);
 				inner.push((p, allowed_tick));
@@ -324,16 +324,21 @@ impl<B: QueryBatch> QueryBatch for Option<B> {
 				flags.push(false);
 			}
 		}
-		let mut c = start;
-		let mut results = B::begin(inner, slots, &mut c, dyn_params).into_iter();
-		flags.into_iter().map(|has| {
+		let mut inner_out = Vec::with_capacity(inner.len());
+		if !inner.is_empty() {
+			let mut c = start;
+			B::begin(&inner, slots, &mut c, dyn_params, &mut inner_out);
+		}
+		let mut results = inner_out.into_iter();
+		out.reserve(flags.len());
+		for has in flags {
 			if has {
 				let (state, deps) = results.next().expect("Matched Option::Some count");
-				(Some(state), Some(deps))
+				out.push((Some(state), Some(deps)));
 			} else {
-				(None, None)
+				out.push((None, None));
 			}
-		}).collect()
+		}
 	}
 
 	fn advance<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -479,23 +484,29 @@ impl<B: QueryBatch> QueryBatch for Vec<B> {
 	}
 
 	fn begin<K: ?Sized + 'static>(
-		requests: Vec<(Self::Params, DirtyState)>,
+		requests: &[(&Self::Params, DirtyState)],
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> Vec<(Self::State, Self::HeldDeps)> {
+		out: &mut Vec<(Self::State, Self::HeldDeps)>,
+	) {
 		let start = *cursor;
 		*cursor = start + B::SLOT_COUNT;
-		if requests.is_empty() { return Vec::new(); }
-		let mut flat = Vec::new();
-		let mut counts = Vec::with_capacity(requests.len());
-		for (params, allowed_tick) in requests {
+		if requests.is_empty() { return; }
+		let mut flat: Vec<(&B::Params, DirtyState)> = Vec::new();
+		let mut counts: SmallVec<[usize; 8]> = SmallVec::with_capacity(requests.len());
+		for &(params, allowed_tick) in requests {
 			counts.push(params.len());
-			flat.extend(params.into_iter().map(|p| (p, allowed_tick)));
+			flat.extend(params.iter().map(|p| (p, allowed_tick)));
 		}
-		let mut c = start;
-		let mut flat_res = B::begin(flat, slots, &mut c, dyn_params).into_iter();
-		counts.into_iter().map(|len| {
+		let mut flat_out = Vec::with_capacity(flat.len());
+		if !flat.is_empty() {
+			let mut c = start;
+			B::begin(&flat, slots, &mut c, dyn_params, &mut flat_out);
+		}
+		let mut flat_res = flat_out.into_iter();
+		out.reserve(counts.len());
+		for len in counts {
 			let mut states = Vec::with_capacity(len);
 			let mut deps = Vec::with_capacity(len);
 			for _ in 0..len {
@@ -503,8 +514,8 @@ impl<B: QueryBatch> QueryBatch for Vec<B> {
 				states.push(s);
 				deps.push(d);
 			}
-			(states, deps)
-		}).collect()
+			out.push((states, deps));
+		}
 	}
 
 	fn advance<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -627,8 +638,8 @@ struct PendingDuringCall<S: QuerySource> {
 	waker: Waker,
 }
 
-struct WaitingDuringCall<S: QuerySource> {
-	params: S::Params,
+struct WaitingDuringCall {
+	param_id: ParamId,
 	allowed_tick: DirtyState,
 	waker: Waker,
 }
@@ -753,8 +764,8 @@ impl<S: QuerySource> Drop for DuringFuture<S> {
 
 pub struct DuringRunState<S: QuerySource> {
 	shared: Arc<Mutex<DuringSharedInner<S>>>,
-	waiting: FxHashMap<u64, WaitingDuringCall<S>>,
-	waiting_by_params: FxHashMap<S::Params, Vec<u64>>,
+	waiting: FxHashMap<u64, WaitingDuringCall>,
+	waiting_by_id: FxHashMap<ParamId, SmallVec<[u64; 2]>>,
 	outgoing_buf: Vec<PendingDuringCall<S>>,
 	cancelled_buf: Vec<u64>,
 	ready_buf: Vec<(u64, S::Output, Waker)>,
@@ -762,12 +773,12 @@ pub struct DuringRunState<S: QuerySource> {
 	wake_buf: Vec<Waker>,
 }
 
-fn resolve_during_ids<S: QuerySource>(
-	waiting: &FxHashMap<u64, WaitingDuringCall<S>>,
+fn resolve_during_ids<Out: Clone>(
+	waiting: &FxHashMap<u64, WaitingDuringCall>,
 	ids: &[u64],
-	completed: &CompletedBatch<S::Params, S::Output>,
+	completed: &CompletedBatch<ParamId, Out>,
 	head: usize,
-	resolved: &mut Vec<(u64, S::Output, DirtyState)>,
+	resolved: &mut Vec<(u64, Out, DirtyState)>,
 ) {
 	for &call_id in ids {
 		let wait = &waiting[&call_id];
@@ -777,17 +788,17 @@ fn resolve_during_ids<S: QuerySource>(
 	}
 }
 
-fn remove_waiting_by_param<P: Eq + Hash>(
-	waiting_by_params: &mut FxHashMap<P, Vec<u64>>,
-	params: &P,
+fn remove_waiting_by_id(
+	waiting_by_id: &mut FxHashMap<ParamId, SmallVec<[u64; 2]>>,
+	param_id: ParamId,
 	call_id: u64,
 ) {
-	if let Some(ids) = waiting_by_params.get_mut(params) {
+	if let Some(ids) = waiting_by_id.get_mut(&param_id) {
 		if let Some(pos) = ids.iter().position(|&id| id == call_id) {
 			ids.swap_remove(pos);
 		}
 		if ids.is_empty() {
-			waiting_by_params.remove(params);
+			waiting_by_id.remove(&param_id);
 		}
 	}
 }
@@ -797,7 +808,7 @@ impl<S: QuerySource> DuringRunState<S> {
 		Self {
 			shared: Arc::new(Mutex::new(DuringSharedInner::new(run_id, inbox))),
 			waiting: FxHashMap::default(),
-			waiting_by_params: FxHashMap::default(),
+			waiting_by_id: FxHashMap::default(),
 			outgoing_buf: Vec::new(),
 			cancelled_buf: Vec::new(),
 			ready_buf: Vec::new(),
@@ -857,7 +868,7 @@ pub struct During<S: QuerySource>(PhantomData<fn() -> S>);
 
 /// Composable query specification for async compute nodes.
 ///
-/// Open trait implemented for `()`, [`Before<B>`], [`During<S>`], [`CombinedQuery<B, D>`], and tuples thereof.
+/// Open trait implemented for `()`, [`Before<B>`], [`During<S>`], and tuples thereof.
 pub trait NodeQuery: Send + Sync + 'static {
 	const SLOT_COUNT: usize;
 	type Params: Clone + Send + Sync + 'static;
@@ -885,12 +896,13 @@ pub trait NodeQuery: Send + Sync + 'static {
 	);
 
 	fn begin_runs<K: ?Sized + 'static>(
-		requests: Vec<(Self::Params, DirtyState, u64)>,
+		requests: &[(&Self::Params, DirtyState, u64)],
 		wake_inbox: &Arc<Mutex<Vec<u64>>>,
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> Vec<(Self::State, Self::HeldDeps)>;
+		out: &mut Vec<(Self::State, Self::HeldDeps)>,
+	);
 
 	fn advance<Out: Eq + Hash + Clone + Send + Sync + 'static>(
 		state: &mut Self::State,
@@ -1004,17 +1016,26 @@ impl<B: QueryBatch> NodeQuery for Before<B> {
 	}
 
 	fn begin_runs<K: ?Sized + 'static>(
-		requests: Vec<(Self::Params, DirtyState, u64)>,
+		requests: &[(&Self::Params, DirtyState, u64)],
 		_: &Arc<Mutex<Vec<u64>>>,
 		slots: &[Entity],
 		cursor: &mut usize,
 		dyn_params: &mut DynSystemParams<K>,
-	) -> Vec<(Self::State, Self::HeldDeps)> {
-		let batch = requests.into_iter().map(|(params, allowed_tick, _)| (params, allowed_tick)).collect();
-		B::begin(batch, slots, cursor, dyn_params)
-			.into_iter()
-			.map(|(state, deps)| (Some(state), deps))
-			.collect()
+		out: &mut Vec<(Self::State, Self::HeldDeps)>,
+	) {
+		if requests.is_empty() {
+			*cursor += B::SLOT_COUNT;
+			return;
+		}
+		let batch: SmallVec<[(&B::Params, DirtyState); 8]> = requests.iter()
+			.map(|&(params, allowed_tick, _)| (params, allowed_tick))
+			.collect();
+		let mut begun = Vec::with_capacity(batch.len());
+		B::begin(&batch, slots, cursor, dyn_params, &mut begun);
+		out.reserve(begun.len());
+		for (state, deps) in begun {
+			out.push((Some(state), deps));
+		}
 	}
 
 	fn advance<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -1132,10 +1153,10 @@ impl<S: QuerySource> NodeQuery for During<S> {
 	type Params = ();
 	type Output = DuringQuery<S>;
 	type State = DuringRunState<S>;
-	type HeldDeps = Vec<(S::Params, DirtyState)>;
-	type Completed = CompletedBatch<S::Params, S::Output>;
-	type Dirtied = FxHashMap<S::Params, u64>;
-	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = SingleDepTracker<S::Params, Out>;
+	type HeldDeps = Vec<(ParamId, DirtyState)>;
+	type Completed = CompletedBatch<ParamId, S::Output>;
+	type Dirtied = FxHashMap<ParamId, u64>;
+	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = SingleDepTracker<ParamId, Out>;
 
 	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>) {
 		slots.push(S::register_and_spawn_slot::<K>(app));
@@ -1164,17 +1185,19 @@ impl<S: QuerySource> NodeQuery for During<S> {
 	}
 
 	fn begin_runs<K: ?Sized + 'static>(
-		requests: Vec<(Self::Params, DirtyState, u64)>,
+		requests: &[(&Self::Params, DirtyState, u64)],
 		wake_inbox: &Arc<Mutex<Vec<u64>>>,
 		slots: &[Entity],
 		cursor: &mut usize,
 		_: &mut DynSystemParams<K>,
-	) -> Vec<(Self::State, Self::HeldDeps)> {
+		out: &mut Vec<(Self::State, Self::HeldDeps)>,
+	) {
 		let _ = slots[*cursor];
 		*cursor += 1;
-		requests.into_iter()
-			.map(|((), _, run_id)| (DuringRunState::new(run_id, wake_inbox.clone()), Vec::new()))
-			.collect()
+		out.reserve(requests.len());
+		for &(_, _, run_id) in requests {
+			out.push((DuringRunState::new(run_id, wake_inbox.clone()), Vec::new()));
+		}
 	}
 
 	fn advance<Out: Eq + Hash + Clone + Send + Sync + 'static>(_: &mut Self::State, _: DirtyState, _: &Self::Completed, _: &Out, _: &mut Self::Tracker<Out>) {}
@@ -1204,7 +1227,7 @@ impl<S: QuerySource> NodeQuery for During<S> {
 		let DuringRunState {
 			shared,
 			waiting,
-			waiting_by_params,
+			waiting_by_id,
 			outgoing_buf,
 			cancelled_buf,
 			ready_buf,
@@ -1223,8 +1246,8 @@ impl<S: QuerySource> NodeQuery for During<S> {
 
 		for call_id in cancelled_buf.drain(..) {
 			if let Some(wait) = waiting.remove(&call_id) {
-				remove_waiting_by_param(waiting_by_params, &wait.params, call_id);
-				tracker.untrack_waiting(&wait.params, out_params);
+				remove_waiting_by_id(waiting_by_id, wait.param_id, call_id);
+				tracker.untrack_waiting(&wait.param_id, out_params);
 			}
 		}
 
@@ -1235,19 +1258,19 @@ impl<S: QuerySource> NodeQuery for During<S> {
 				.collect();
 			let immediates = S::acquire(dyn_params, slot, &reqs);
 			drop(reqs);
-			for (call, immediate) in outgoing_buf.drain(..).zip(immediates) {
-				deps.push((call.params.clone(), call.allowed_tick));
-				tracker.track_held(&call.params, out_params, false);
+			for (call, (param_id, immediate)) in outgoing_buf.drain(..).zip(immediates) {
+				deps.push((param_id, call.allowed_tick));
+				tracker.track_held(&param_id, out_params, false);
 				if let Some((output, dirty_state)) = immediate
 					&& dirty_state.satisfies(call.allowed_tick)
 				{
 					*run_dirty = (*run_dirty).min(dirty_state);
 					ready_buf.push((call.call_id, output, call.waker));
 				} else {
-					waiting_by_params.entry(call.params.clone()).or_default().push(call.call_id);
-					tracker.track_waiting(&call.params, out_params);
+					waiting_by_id.entry(param_id).or_default().push(call.call_id);
+					tracker.track_waiting(&param_id, out_params);
 					waiting.insert(call.call_id, WaitingDuringCall {
-						params: call.params,
+						param_id,
 						allowed_tick: call.allowed_tick,
 						waker: call.waker,
 					});
@@ -1255,17 +1278,17 @@ impl<S: QuerySource> NodeQuery for During<S> {
 			}
 		}
 
-		if !waiting_by_params.is_empty() && !completed.is_empty() {
+		if !waiting_by_id.is_empty() && !completed.is_empty() {
 			resolved_buf.clear();
-			if waiting_by_params.len() <= completed.len() {
-				for (params, ids) in waiting_by_params.iter() {
-					if let Some(head) = completed.head(params) {
+			if waiting_by_id.len() <= completed.len() {
+				for (param_id, ids) in waiting_by_id.iter() {
+					if let Some(head) = completed.head(param_id) {
 						resolve_during_ids(waiting, ids, completed, head, resolved_buf);
 					}
 				}
 			} else {
-				for (params, head) in completed.iter_heads() {
-					if let Some(ids) = waiting_by_params.get(params) {
+				for (param_id, head) in completed.iter_heads() {
+					if let Some(ids) = waiting_by_id.get(param_id) {
 						resolve_during_ids(waiting, ids, completed, head, resolved_buf);
 					}
 				}
@@ -1273,8 +1296,8 @@ impl<S: QuerySource> NodeQuery for During<S> {
 			for (call_id, output, dirty_state) in resolved_buf.drain(..) {
 				*run_dirty = (*run_dirty).min(dirty_state);
 				if let Some(wait) = waiting.remove(&call_id) {
-					remove_waiting_by_param(waiting_by_params, &wait.params, call_id);
-					tracker.untrack_waiting(&wait.params, out_params);
+					remove_waiting_by_id(waiting_by_id, wait.param_id, call_id);
+					tracker.untrack_waiting(&wait.param_id, out_params);
 					ready_buf.push((call_id, output, wait.waker));
 				}
 			}
@@ -1302,8 +1325,8 @@ impl<S: QuerySource> NodeQuery for During<S> {
 		out_params: &Out,
 		tracker: &mut Self::Tracker<Out>,
 	) {
-		for (params, ids) in &state.waiting_by_params {
-			tracker.untrack_waiting_n(params, out_params, ids.len());
+		for (param_id, ids) in &state.waiting_by_id {
+			tracker.untrack_waiting_n(param_id, out_params, ids.len());
 		}
 	}
 
@@ -1313,8 +1336,8 @@ impl<S: QuerySource> NodeQuery for During<S> {
 		delivered: bool,
 		tracker: &mut Self::Tracker<Out>,
 	) {
-		for (params, _) in deps {
-			tracker.track_held(params, out_params, delivered);
+		for (param_id, _) in deps {
+			tracker.track_held(param_id, out_params, delivered);
 		}
 	}
 
@@ -1324,8 +1347,8 @@ impl<S: QuerySource> NodeQuery for During<S> {
 		delivered: bool,
 		tracker: &mut Self::Tracker<Out>,
 	) {
-		for (params, _) in deps {
-			tracker.untrack_held(params, out_params, delivered);
+		for (param_id, _) in deps {
+			tracker.untrack_held(param_id, out_params, delivered);
 		}
 	}
 
@@ -1334,8 +1357,8 @@ impl<S: QuerySource> NodeQuery for During<S> {
 		out_params: &Out,
 		tracker: &mut Self::Tracker<Out>,
 	) {
-		for (params, _) in deps {
-			tracker.promote_held(params, out_params);
+		for (param_id, _) in deps {
+			tracker.promote_held(param_id, out_params);
 		}
 	}
 
@@ -1365,11 +1388,9 @@ impl<S: QuerySource> NodeQuery for During<S> {
 		*cursor += 1;
 		let total: usize = deps.iter().map(|d| d.len()).sum();
 		if total == 0 { return; }
-		let mut releases: SmallVec<[(&S::Params, DirtyState); 8]> = SmallVec::with_capacity(total);
+		let mut releases: SmallVec<[(ParamId, DirtyState); 8]> = SmallVec::with_capacity(total);
 		for vec in &deps {
-			for (params, allowed_tick) in vec {
-				releases.push((params, *allowed_tick));
-			}
+			releases.extend_from_slice(vec);
 		}
 		S::release(dyn_params, slot, &releases);
 	}
@@ -1411,28 +1432,32 @@ macro_rules! impl_node_query_tuple {
 			}
 
 			fn begin_runs<K: ?Sized + 'static>(
-				requests: Vec<(Self::Params, DirtyState, u64)>,
+				requests: &[(&Self::Params, DirtyState, u64)],
 				wake_inbox: &Arc<Mutex<Vec<u64>>>,
 				slots: &[Entity],
 				cursor: &mut usize,
 				dyn_params: &mut DynSystemParams<K>,
-			) -> Vec<(Self::State, Self::HeldDeps)> {
+				out: &mut Vec<(Self::State, Self::HeldDeps)>,
+			) {
 				if requests.is_empty() {
 					*cursor += Self::SLOT_COUNT;
-					return Vec::new();
+					return;
 				}
 				let count = requests.len();
-				let ($(mut $query,)*) = ($(Vec::<($query::Params, DirtyState, u64)>::with_capacity(count),)*);
-				for (params, allowed_tick, run_id) in requests {
-					$($query.push((params.$index, allowed_tick, run_id));)*
+				let ($(mut $query,)*) = ($(Vec::<(&$query::Params, DirtyState, u64)>::with_capacity(count),)*);
+				for &(params, allowed_tick, run_id) in requests {
+					$($query.push((&params.$index, allowed_tick, run_id));)*
 				}
-				let ($(mut $query,)*) = ($($query::begin_runs($query, wake_inbox, slots, cursor, dyn_params).into_iter(),)*);
-				let mut out = Vec::with_capacity(count);
+				let ($(mut $query,)*) = ($({
+					let mut tmp = Vec::with_capacity(count);
+					$query::begin_runs(&$query, wake_inbox, slots, cursor, dyn_params, &mut tmp);
+					tmp.into_iter()
+				},)*);
+				out.reserve(count);
 				for _ in 0..count {
 					let items = ($($query.next().expect("Matched run count"),)*);
 					out.push((($(items.$index.0,)*), ($(items.$index.1,)*)));
 				}
-				out
 			}
 
 			fn advance<Out: Eq + Hash + Clone + Send + Sync + 'static>(

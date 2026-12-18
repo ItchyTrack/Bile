@@ -3,10 +3,11 @@ use std::marker::PhantomData;
 use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
 use bevy_trait_query::{One, RegisterExt};
 use rustc_hash::FxHashMap;
+use small_map::FxSmallMap;
 use smallvec::SmallVec;
 use tracy_client::span;
 
-use crate::{DirtyState, cancel_range::in_cancel_range, dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam}, setup::{DataType, Request}};
+use crate::{DirtyState, ParamId, cancel_range::in_cancel_range, dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam}, setup::DataType};
 use super::api::{CancelArgs, DynStorageFulfillerParams, StorageFulfillerAPI, StoragePassDataArgs};
 
 // ============================ Diff Fulfiller API ============================
@@ -20,12 +21,16 @@ impl<DT: DataType> Default for DiffFulfillerParams<DT> {
 pub type DynDiffFulfillerParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, DiffFulfillerParams<DT>>;
 
 pub struct DiffCostArgs<'a, DT: DataType> {
-	pub request: &'a Request<DT>,
+	pub param_id: ParamId,
+	pub params: &'a DT::Params,
+	pub allowed_tick: DirtyState,
 	pub diffs: &'a [DT::Diff],
 }
 
 pub struct DiffRequestArgs<DT: DataType> {
-	pub request: Request<DT>,
+	pub param_id: ParamId,
+	pub params: DT::Params,
+	pub allowed_tick: DirtyState,
 	pub data: DT::Data,
 	pub diffs: SmallVec<[DT::Diff; 1]>,
 }
@@ -48,13 +53,14 @@ pub trait DiffFulfillerAPI<DT: DataType> {
 	fn cancel(
 		&mut self,
 		fulfiller_params: &mut DynDiffFulfillerParams<DT>,
-		cancels: &[CancelArgs<'_, DT>],
+		cancels: &[CancelArgs],
 	);
 }
 
 // ============================ Diff Applying API ============================
 
 pub struct DiffApplyArgs<'a, DT: DataType> {
+	pub param_id: ParamId,
 	pub params: &'a DT::Params,
 	pub data: &'a mut DT::Data,
 	pub diffs: SmallVec<[DT::Diff; 1]>,
@@ -80,7 +86,8 @@ impl<DT: DataType> DynParam<DiffFulfillerParams<DT>> for DiffFulfillerSystemPara
 #[derive(Resource)]
 pub struct DiffFulfiller<DT: DataType> {
 	this_entity: Entity,
-	applying: FxHashMap<DT::Params, FxHashMap<Entity, Option<DirtyState>>>, // Params -> Diff applying node -> The requested dirty state, None if that was cancelled
+	applying: FxHashMap<ParamId, FxSmallMap<2, Entity, Option<DirtyState>>>, // ParamId -> Diff applying node -> The requested dirty state, None if that was cancelled
+	_marker: PhantomData<fn() -> DT>,
 }
 
 impl<DT: DataType> DiffFulfiller<DT> {
@@ -99,10 +106,10 @@ impl<DT: DataType> DiffFulfiller<DT> {
 			node_reqs.clear();
 			node_indices.clear();
 			for (i, req) in requests.iter().enumerate() {
-				if self.applying.get(&req.request.params).is_some_and(|applying| applying.contains_key(&entity)) {
+				if self.applying.get(&req.param_id).is_some_and(|applying| applying.contains_key(&entity)) {
 					continue;
 				}
-				node_reqs.push(DiffCostArgs { request: req.request, diffs: req.diffs });
+				node_reqs.push(DiffCostArgs { param_id: req.param_id, params: req.params, allowed_tick: req.allowed_tick, diffs: req.diffs });
 				node_indices.push(i);
 			}
 			if node_reqs.is_empty() { continue; }
@@ -120,10 +127,10 @@ impl<DT: DataType> DiffFulfiller<DT> {
 		best
 	}
 	// If the node was asked for the data and that was not cancelled
-	fn applied(&mut self, source_entity: Entity, params: &DT::Params) -> bool {
-		let Some(applying) = self.applying.get_mut(params) else { return false; };
+	fn applied(&mut self, source_entity: Entity, param_id: ParamId) -> bool {
+		let Some(applying) = self.applying.get_mut(&param_id) else { return false; };
 		let wanted = applying.remove(&source_entity).flatten();
-		if applying.is_empty() { self.applying.remove(params); }
+		if applying.is_empty() { self.applying.remove(&param_id); }
 		wanted.is_some()
 	}
 }
@@ -152,7 +159,7 @@ impl<DT: DataType> DiffFulfillerAPI<DT> for DiffFulfiller<DT> {
 			let mut orig_indices: SmallVec<[usize; 8]> = SmallVec::with_capacity(requests.len());
 			for (i, req) in requests.iter().enumerate() {
 				if let Some(req) = req.as_ref() {
-					cost_reqs.push(DiffCostArgs { request: &req.request, diffs: &req.diffs });
+					cost_reqs.push(DiffCostArgs { param_id: req.param_id, params: &req.params, allowed_tick: req.allowed_tick, diffs: &req.diffs });
 					orig_indices.push(i);
 				}
 			}
@@ -164,7 +171,7 @@ impl<DT: DataType> DiffFulfillerAPI<DT> for DiffFulfiller<DT> {
 			winners
 		};
 
-		let mut work: Vec<(Entity, usize, Option<DiffRequestArgs<DT>>)> = Vec::new();
+		let mut work: SmallVec<[(Entity, usize, Option<DiffRequestArgs<DT>>); 8]> = SmallVec::new();
 		for (i, winner) in winners.into_iter().enumerate() {
 			let Some((_, entity)) = winner else { continue; };
 			if let Some(req) = requests[i].take() {
@@ -180,7 +187,8 @@ impl<DT: DataType> DiffFulfillerAPI<DT> for DiffFulfiller<DT> {
 			for (_, _, item) in group.iter_mut() {
 				let req = item.as_mut().expect("Work entry is populated");
 				apply_args.push(Some(DiffApplyArgs {
-					params: &req.request.params,
+					param_id: req.param_id,
+					params: &req.params,
 					data: &mut req.data,
 					diffs: std::mem::take(&mut req.diffs),
 				}));
@@ -192,7 +200,7 @@ impl<DT: DataType> DiffFulfillerAPI<DT> for DiffFulfiller<DT> {
 				if applied {
 					out[*orig_idx] = Some(req.data);
 				} else {
-					self.applying.entry(req.request.params).or_default().insert(entity, Some(req.request.allowed_tick));
+					self.applying.entry(req.param_id).or_default().insert(entity, Some(req.allowed_tick));
 				}
 			}
 		}
@@ -202,12 +210,17 @@ impl<DT: DataType> DiffFulfillerAPI<DT> for DiffFulfiller<DT> {
 	fn cancel(
 		&mut self,
 		_fulfiller_params: &mut DynDiffFulfillerParams<DT>,
-		cancels: &[CancelArgs<'_, DT>],
+		cancels: &[CancelArgs],
 	) {
 		for cancel in cancels {
 			// A node can not be told to stop. So it is not asked again until it passes its data, which is dropped then.
-			for wanted in self.applying.get_mut(cancel.params).into_iter().flat_map(FxHashMap::values_mut) {
-				if wanted.is_some_and(|wanted| in_cancel_range(wanted, cancel.latest, cancel.oldest)) { *wanted = None; }
+			if let Some(map) = self.applying.get_mut(&cancel.param_id) {
+				map.retain(|_, wanted| {
+					if wanted.is_some_and(|wanted| in_cancel_range(wanted, cancel.latest, cancel.oldest)) {
+						*wanted = None;
+					}
+					true
+				});
 			}
 		}
 	}
@@ -215,9 +228,9 @@ impl<DT: DataType> DiffFulfillerAPI<DT> for DiffFulfiller<DT> {
 
 // ============================ Data Passer ============================
 
-pub struct DiffPassDataArgs<'a, DT: DataType> {
+pub struct DiffPassDataArgs<DT: DataType> {
 	pub source_entity: Entity,
-	pub params: &'a DT::Params,
+	pub param_id: ParamId,
 	pub data: DT::Data,
 }
 
@@ -230,15 +243,15 @@ pub struct DataPasser<'w, 's, DT: DataType> {
 
 impl<DT: DataType> DataPasser<'_, '_, DT> {
 	// A diff applying node passes the data it did not apply the diffs to right away
-	pub fn pass_data(&mut self, passes: &mut [Option<DiffPassDataArgs<'_, DT>>]) {
-		let mut batch: SmallVec<[Option<StoragePassDataArgs<'_, DT>>; 8]> = SmallVec::with_capacity(passes.len());
+	pub fn pass_data(&mut self, passes: &mut [Option<DiffPassDataArgs<DT>>]) {
+		let mut batch: SmallVec<[Option<StoragePassDataArgs<DT>>; 8]> = SmallVec::with_capacity(passes.len());
 		for pass in passes {
 			let Some(pass) = pass.take() else { continue; };
-			if !self.diff_fulfiller.applied(pass.source_entity, pass.params) { continue; }
+			if !self.diff_fulfiller.applied(pass.source_entity, pass.param_id) { continue; }
 			// The storage knows the state from the dirties it gave, this one means nothing
 			batch.push(Some(StoragePassDataArgs {
 				fulfiller: self.diff_fulfiller.this_entity,
-				params: pass.params,
+				param_id: pass.param_id,
 				dirty_state: DirtyState::Dirty { tick: 0 },
 				data: pass.data,
 			}));
@@ -259,7 +272,7 @@ impl BileRegisterDiff for App {
 	where DT: DataType, C: Component + DiffApplyingNode<DT>,
 	{
 		if !self.world().contains_resource::<DiffFulfiller<DT>>() {
-			self.insert_resource(DiffFulfiller::<DT> { this_entity: Entity::PLACEHOLDER, applying: FxHashMap::default() });
+			self.insert_resource(DiffFulfiller::<DT> { this_entity: Entity::PLACEHOLDER, applying: FxHashMap::default(), _marker: PhantomData });
 			self.world_mut().resource_mut::<DiffFulfiller<DT>>().this_entity = self.world().resource_entity::<DiffFulfiller<DT>>().expect("It was just inserted");
 		}
 		self.register_component_as::<dyn DiffApplyingNode<DT>, C>()

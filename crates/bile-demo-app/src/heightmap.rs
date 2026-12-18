@@ -2,7 +2,7 @@ use std::{collections::{BTreeSet, HashMap}, sync::Arc};
 
 use bevy::{prelude::*, tasks::{block_on, AsyncComputeTaskPool, Task}};
 use bevy_trait_query::RegisterExt;
-use bile_data::{DataType, DirtyState, Request, btree_drain, cancel_range::in_cancel_range, simple::{self, api::{CancelArgs, DataDirtier, DataPasser, DirtyDataArgs, FulfillerAPI, SimpleFulfillerAPI, StoragePassDataArgs}, diff::{BileRegisterDiff, DiffApplyArgs, DiffCostArgs}, storage::BileAddSimpleStorage}};
+use bile_data::{DataType, DirtyState, ParamId, btree_drain, cancel_range::in_cancel_range, simple::{self, api::{CancelArgs, CostArgs, DataDirtier, DataPasser, DirtyDataArgs, FulfillerAPI, RequestArgs, SimpleFulfillerAPI, StoragePassDataArgs}, diff::{BileRegisterDiff, DiffApplyArgs, DiffCostArgs}, storage::BileAddSimpleStorage}};
 use bile_tiles::TileKey;
 use fastnoise_lite::{FastNoiseLite, FractalType, NoiseType};
 use smallvec::SmallVec;
@@ -115,7 +115,8 @@ impl DataType for Heightmap {
 #[derive(Component)]
 struct HeightmapSource {
 	sampler: HeightSampler,
-	live: HashMap<TileKey, (BTreeSet<DirtyState>, Option<DirtyState>)>, // the requests it still works on, and the freshest request its last heights were for
+	live: HashMap<TileKey, (ParamId, BTreeSet<DirtyState>, Option<DirtyState>)>, // the requests it still works on, and the freshest request its last heights were for
+	by_param: HashMap<ParamId, TileKey>,
 	tasks: Vec<(TileKey, Task<Heights>, DirtyState)>, // and the state of the heights, older if the tile was edited since
 }
 
@@ -127,29 +128,34 @@ impl HeightmapSource {
 }
 
 impl SimpleFulfillerAPI<Heightmap> for HeightmapSource {
-	fn cost(&self, requests: &[Request<Heightmap>]) -> SmallVec<[Option<f32>; 4]> {
+	fn cost(&self, requests: &[CostArgs<'_, Heightmap>]) -> SmallVec<[Option<f32>; 4]> {
 		smallvec::smallvec![Some(1.0); requests.len()]
 	}
 
-	fn request(&mut self, requests: &mut [Option<Request<Heightmap>>]) {
+	fn request(&mut self, requests: &mut [Option<RequestArgs<Heightmap>>]) {
 		for request in requests {
-			let Some(request) = request.take() else { continue; };
-			self.live.entry(request.params).or_default().0.insert(request.allowed_tick);
+			let Some(RequestArgs { param_id, params, allowed_tick }) = request.take() else { continue; };
+			self.by_param.insert(param_id, params);
+			let entry = self.live.entry(params).or_insert_with(|| (param_id, BTreeSet::new(), None));
+			entry.0 = param_id;
+			entry.1.insert(allowed_tick);
 			// A running task is not restarted, if it is too old for the request another one starts when it is done
-			if !self.tasks.iter().any(|(task_tile_key, ..)| *task_tile_key == request.params) {
-				self.spawn(request.params);
+			if !self.tasks.iter().any(|(task_tile_key, ..)| *task_tile_key == params) {
+				self.spawn(params);
 			}
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[CancelArgs<'_, Heightmap>]) {
-		for &CancelArgs { params: tile_key, latest, oldest } in cancels {
-			let Some((waiting, used)) = self.live.get_mut(tile_key) else { continue; };
+	fn cancel(&mut self, cancels: &[CancelArgs]) {
+		for &CancelArgs { param_id, latest, oldest } in cancels {
+			let Some(&tile_key) = self.by_param.get(&param_id) else { continue; };
+			let Some((_, waiting, used)) = self.live.get_mut(&tile_key) else { continue; };
 			waiting.retain(|&dirty_state| !in_cancel_range(dirty_state, latest, oldest));
 			if used.is_some_and(|used| in_cancel_range(used, latest, oldest)) { *used = None; }
 			if waiting.is_empty() && used.is_none() {
-				self.live.remove(tile_key);
-				self.tasks.retain(|(task_tile_key, ..)| task_tile_key != tile_key);
+				self.live.remove(&tile_key);
+				self.by_param.remove(&param_id);
+				self.tasks.retain(|(task_tile_key, ..)| *task_tile_key != tile_key);
 			}
 		}
 	}
@@ -200,9 +206,9 @@ fn apply_height_edits(
 	for (_, _, dirty_state) in source.tasks.iter_mut().filter(|(tile_key, ..)| touched(tile_key)) {
 		*dirty_state = (*dirty_state).min(DirtyState::Dirty { tick });
 	}
-	let dirtied: SmallVec<[DirtyDataArgs<'_, Heightmap>; 8]> = source.live.keys()
-		.filter(|tile_key| touched(tile_key))
-		.map(|tile_key| DirtyDataArgs { params: tile_key, last_clean_tick: tick, diff: Some(&raised) })
+	let dirtied: SmallVec<[DirtyDataArgs<'_, Heightmap>; 8]> = source.live.iter()
+		.filter(|(tile_key, _)| touched(tile_key))
+		.map(|(_, &(param_id, ..))| DirtyDataArgs { param_id, last_clean_tick: tick, diff: Some(&raised) })
 		.collect();
 	if !dirtied.is_empty() {
 		dirtier.mark_dirty(&dirtied);
@@ -213,30 +219,25 @@ fn finish_heightmaps(source: Single<(Entity, &mut HeightmapSource)>, mut passer:
 	let (entity, mut source) = source.into_inner();
 	let finished: Vec<_> = source.tasks.extract_if(.., |(_, task, _)| task.is_finished()).collect();
 	if finished.is_empty() { return; }
-	let mut keys: SmallVec<[TileKey; 8]> = SmallVec::with_capacity(finished.len());
-	let mut dirty_states: SmallVec<[DirtyState; 8]> = SmallVec::with_capacity(finished.len());
-	let mut datas: SmallVec<[Option<Arc<Heights>>; 8]> = SmallVec::with_capacity(finished.len());
+	let mut passes: SmallVec<[Option<StoragePassDataArgs<Heightmap>>; 8]> = SmallVec::with_capacity(finished.len());
+	let mut keys_states: SmallVec<[(TileKey, DirtyState); 8]> = SmallVec::with_capacity(finished.len());
 	for (tile_key, task, dirty_state) in finished {
-		keys.push(tile_key);
-		dirty_states.push(dirty_state);
-		datas.push(Some(Arc::new(block_on(task))));
-	}
-	let mut passes: SmallVec<[Option<StoragePassDataArgs<'_, Heightmap>>; 8]> = keys.iter()
-		.zip(&dirty_states)
-		.zip(datas.iter_mut())
-		.map(|((tile_key, &dirty_state), data)| Some(StoragePassDataArgs {
+		let Some(&(param_id, ..)) = source.live.get(&tile_key) else { continue; };
+		passes.push(Some(StoragePassDataArgs {
 			fulfiller: entity,
-			params: tile_key,
+			param_id,
 			dirty_state,
-			data: data.take().expect("Matched finished heightmap"),
-		}))
-		.collect();
+			data: Arc::new(block_on(task)),
+		}));
+		keys_states.push((tile_key, dirty_state));
+	}
+	if passes.is_empty() { return; }
 	passer.pass_data(&mut passes);
-	for (tile_key, dirty_state) in keys.iter().zip(dirty_states) {
-		let Some((waiting, used)) = source.live.get_mut(&tile_key) else { continue; };
+	for (tile_key, dirty_state) in keys_states {
+		let Some((_, waiting, used)) = source.live.get_mut(&tile_key) else { continue; };
 		if let Some(&wanted) = btree_drain::set_drain_range(waiting, ..=dirty_state).last() { *used = Some(wanted); }
 		if !waiting.is_empty() {
-			source.spawn(*tile_key);
+			source.spawn(tile_key);
 		}
 	}
 }
@@ -254,7 +255,7 @@ impl Plugin for HeightmapPlugin {
 		noise.set_fractal_type(Some(FractalType::FBm));
 		noise.set_fractal_octaves(Some(5));
 		let sampler = HeightSampler { noise: Arc::new(noise), overrides: Arc::default() };
-		app.world_mut().spawn(HeightmapSource { sampler: sampler.clone(), live: HashMap::new(), tasks: Vec::new() });
+		app.world_mut().spawn(HeightmapSource { sampler: sampler.clone(), live: HashMap::new(), by_param: HashMap::new(), tasks: Vec::new() });
 		app.insert_resource(HeightField { sampler, edited: Vec::new(), raised: HashMap::new() });
 		app.add_simple_storage::<Heightmap>()
 			.register_component_as::<dyn FulfillerAPI<Heightmap>, HeightmapSource>()

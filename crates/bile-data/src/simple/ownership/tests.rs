@@ -1,10 +1,10 @@
 use bevy::{ecs::system::RunSystemOnce, prelude::*};
 use bevy_trait_query::RegisterExt;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use crate::{BileDataPlugin, DataType, DirtyState, Request};
-use super::super::api::{CancelArgs, DataDirtier, DataPasser, DirtyDataArgs, PassDataArgs, Requester, RequesterAPI, SimpleFulfillerAPI, SimpleRequesterAPI, StoragePassDataArgs};
+use crate::{BileDataPlugin, DataType, DirtyState, ParamId};
+use super::super::api::{CancelArgs, CostArgs, DataDirtier, DataPasser, DirtyDataArgs, PassDataArgs, RequestArgs, Requester, RequesterAPI, SimpleFulfillerAPI, SimpleRequesterAPI, StoragePassDataArgs, StorageRequestArgs};
 use super::api::{DataTransferer, GainOwnershipArgs, SimpleOwnershipFulfillerAPI, TransferArgs};
 use super::storage::{BileAddOwnershipStorage, BileRegisterOwnershipFulfiller};
 
@@ -26,6 +26,8 @@ struct Owner {
 	owned: FxHashSet<u32>,
 	disowned: FxHashSet<u32>,
 	gain_immediately: bool,
+	param_ids: FxHashMap<ParamId, u32>,
+	by_param: FxHashMap<u32, ParamId>,
 	requests: Vec<(u32, DirtyState)>,
 	cancels: Vec<(u32, DirtyState, Option<u64>)>,
 	events: Vec<String>,
@@ -38,6 +40,8 @@ impl Owner {
 			owned: FxHashSet::default(),
 			disowned: FxHashSet::default(),
 			gain_immediately: false,
+			param_ids: FxHashMap::default(),
+			by_param: FxHashMap::default(),
 			requests: Vec::new(),
 			cancels: Vec::new(),
 			events: Vec::new(),
@@ -50,6 +54,8 @@ impl Owner {
 			owned: FxHashSet::default(),
 			disowned: FxHashSet::default(),
 			gain_immediately,
+			param_ids: FxHashMap::default(),
+			by_param: FxHashMap::default(),
 			requests: Vec::new(),
 			cancels: Vec::new(),
 			events: Vec::new(),
@@ -70,18 +76,21 @@ impl Owner {
 }
 
 impl SimpleFulfillerAPI<Chunk> for Owner {
-	fn cost(&self, requests: &[Request<Chunk>]) -> SmallVec<[Option<f32>; 4]> {
+	fn cost(&self, requests: &[CostArgs<'_, Chunk>]) -> SmallVec<[Option<f32>; 4]> {
 		requests.iter().map(|request| self.owns(request.params).then_some(1.0)).collect()
 	}
-	fn request(&mut self, requests: &mut [Option<Request<Chunk>>]) {
-		for request in requests {
-			let Some(request) = request.take() else { continue; };
-			self.requests.push((request.params, request.allowed_tick));
+	fn request(&mut self, requests: &mut [Option<RequestArgs<Chunk>>]) {
+		for req in requests {
+			let Some(RequestArgs { param_id, params, allowed_tick }) = req.take() else { continue; };
+			self.param_ids.insert(param_id, params);
+			self.by_param.insert(params, param_id);
+			self.requests.push((params, allowed_tick));
 		}
 	}
-	fn cancel(&mut self, cancels: &[CancelArgs<'_, Chunk>]) {
+	fn cancel(&mut self, cancels: &[CancelArgs]) {
 		for cancel in cancels {
-			self.cancels.push((*cancel.params, cancel.latest, cancel.oldest));
+			let params = self.param_ids[&cancel.param_id];
+			self.cancels.push((params, cancel.latest, cancel.oldest));
 		}
 	}
 }
@@ -106,16 +115,22 @@ impl SimpleOwnershipFulfillerAPI<Chunk> for Owner {
 }
 
 #[derive(Component, Default)]
-struct Consumer(Vec<String>);
+struct Consumer {
+	param_ids: FxHashMap<ParamId, u32>,
+	by_param: FxHashMap<u32, ParamId>,
+	events: Vec<String>,
+}
 impl SimpleRequesterAPI<Chunk> for Consumer {
 	fn pass_data(&mut self, passed: &[PassDataArgs<'_, Chunk>]) {
 		for pass in passed {
-			self.0.push(format!("pass {} {:?} {}", pass.params, pass.dirty_state, pass.data));
+			let params = self.param_ids[&pass.param_id];
+			self.events.push(format!("pass {} {:?} {}", params, pass.dirty_state, pass.data));
 		}
 	}
 	fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<'_, Chunk>]) {
 		for dirty in dirtied {
-			self.0.push(format!("dirty {} {} {:?}", dirty.params, dirty.last_clean_tick, dirty.diff));
+			let params = self.param_ids[&dirty.param_id];
+			self.events.push(format!("dirty {} {} {:?}", params, dirty.last_clean_tick, dirty.diff));
 		}
 	}
 }
@@ -130,26 +145,33 @@ fn chunk_app() -> App {
 }
 
 fn request(app: &mut App, node: Entity, params: u32, allowed_tick: DirtyState) -> Option<(u32, DirtyState)> {
-	app.world_mut().run_system_once(move |mut requester: Requester<Chunk>| requester.request(node, &[Request::new(params, allowed_tick)])[0]).unwrap()
+	let (param_id, data) = app.world_mut().run_system_once(move |mut requester: Requester<Chunk>| requester.request(node, &[StorageRequestArgs { params: &params, allowed_tick }])[0]).unwrap();
+	let mut consumer = app.world_mut().get_mut::<Consumer>(node).unwrap();
+	consumer.param_ids.insert(param_id, params);
+	consumer.by_param.insert(params, param_id);
+	data
 }
 fn cancel(app: &mut App, node: Entity, params: u32, latest: DirtyState, oldest: Option<u64>) {
-	app.world_mut().run_system_once(move |mut requester: Requester<Chunk>| requester.cancel(node, &[CancelArgs { params: &params, latest, oldest }])).unwrap()
+	let param_id = app.world().get::<Consumer>(node).unwrap().by_param[&params];
+	app.world_mut().run_system_once(move |mut requester: Requester<Chunk>| requester.cancel(node, &[CancelArgs { param_id, latest, oldest }])).unwrap();
 }
 fn pass(app: &mut App, source: Entity, params: u32, dirty_state: DirtyState, data: u32) {
-	app.world_mut().run_system_once(move |mut passer: DataPasser<Chunk>| passer.pass_data(&mut [Some(StoragePassDataArgs { fulfiller: source, params: &params, dirty_state, data })])).unwrap();
+	let param_id = app.world().get::<Owner>(source).unwrap().by_param[&params];
+	app.world_mut().run_system_once(move |mut passer: DataPasser<Chunk>| passer.pass_data(&mut [Some(StoragePassDataArgs { fulfiller: source, param_id, dirty_state, data })])).unwrap();
 	app.world_mut().run_system_once(super::storage::finish_transfers::<Chunk>).unwrap();
 }
 fn transfer(app: &mut App, to: Entity, params: u32) {
 	app.world_mut().run_system_once(move |mut transferer: DataTransferer<Chunk>| transferer.transfer(&mut [Some(TransferArgs { to, params })])).unwrap()
 }
-fn mark_dirty(app: &mut App, params: u32, last_clean_tick: u64, diff: Option<u32>) {
-	app.world_mut().run_system_once(move |mut dirtier: DataDirtier<Chunk>| dirtier.mark_dirty(&[DirtyDataArgs { params: &params, last_clean_tick, diff: diff.as_ref() }])).unwrap()
+fn mark_dirty(app: &mut App, source: Entity, params: u32, last_clean_tick: u64, diff: Option<u32>) {
+	let param_id = app.world().get::<Owner>(source).unwrap().by_param[&params];
+	app.world_mut().run_system_once(move |mut dirtier: DataDirtier<Chunk>| dirtier.mark_dirty(&[DirtyDataArgs { param_id, last_clean_tick, diff: diff.as_ref() }])).unwrap()
 }
 fn owner(app: &App, node: Entity) -> &Owner {
 	app.world().get::<Owner>(node).unwrap()
 }
 fn consumer_events(app: &App, node: Entity) -> Vec<&str> {
-	app.world().get::<Consumer>(node).unwrap().0.iter().map(String::as_str).collect()
+	app.world().get::<Consumer>(node).unwrap().events.iter().map(String::as_str).collect()
 }
 fn owner_events(app: &App, node: Entity) -> Vec<&str> {
 	app.world().get::<Owner>(node).unwrap().events.iter().map(String::as_str).collect()
@@ -289,7 +311,7 @@ fn cached_data_is_invalidated_on_transfer_and_dirty_works_after_gain() {
 
 	app.world_mut().get_mut::<Owner>(store).unwrap().begin_acquiring(2);
 	transfer(&mut app, store, 2);
-	mark_dirty(&mut app, 2, 1, Some(1));
+	mark_dirty(&mut app, gen_node, 2, 1, Some(1));
 	assert_eq!(consumer_events(&app, a), vec!["pass 2 UpToDate 100", "dirty 2 1 Some(1)"]);
 
 	// New requester does not receive stale cached 100 from `gen_node`.

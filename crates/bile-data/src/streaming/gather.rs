@@ -7,7 +7,7 @@ use small_map::FxSmallSet;
 use smallvec::SmallVec;
 use tracy_client::span;
 
-use crate::{DataType, DirtyState, Request, StateTick, cancel_range::in_cancel_range, dyn_system_params::{DynParam, RegisterDynParam}};
+use crate::{CostArgs, DataType, DirtyState, ParamId, StateTick, cancel_range::in_cancel_range, dyn_system_params::{DynParam, RegisterDynParam}};
 use super::api::{CancelArgs, DirtyDataArgs, DynFulfillerParams, DynStorageFulfillerParams, FulfillerAPI, FulfillerParams, StorageFulfillerAPI, StoragePushArgs, StreamId, StreamRequestArgs};
 
 // ============================ Producing API ============================
@@ -16,7 +16,7 @@ use super::api::{CancelArgs, DirtyDataArgs, DynFulfillerParams, DynStorageFulfil
 #[bevy_trait_query::queryable]
 pub trait ProducingNodeAPI<DT: DataType> {
 	fn request(&mut self, requests: &[StreamRequestArgs<DT>]);
-	fn cancel(&mut self, cancels: &[CancelArgs<'_, DT>]);
+	fn cancel(&mut self, cancels: &[CancelArgs]);
 }
 
 // ============================ Gather Fulfiller ============================
@@ -27,32 +27,41 @@ impl<DT: DataType> DynParam<FulfillerParams<DT>> for GatherSystemParams<DT> {
 	type Param = Query<'static, 'static, (Entity, One<&'static mut dyn ProducingNodeAPI<DT>>)>;
 }
 
+struct GatherStream {
+	allowed_tick: DirtyState,
+	nodes: SmallVec<[(Entity, bool); 4]>,
+}
+
 // Every node that can is asked and streams its part into the same stream, which is finished when all of them finished
 #[derive(Resource)]
 pub struct GatherFulfiller<DT: DataType> {
-	streams: FxHashMap<DT::Params, FxHashMap<StreamId, (DirtyState, FxHashMap<Entity, bool>)>>, // Params -> Stream -> The allowed tick it was requested with, and its nodes with if they still stream
-	free_node_maps: Vec<FxHashMap<Entity, bool>>,
+	streams: FxHashMap<StreamId, GatherStream>,
+	by_param: FxHashMap<ParamId, SmallVec<[StreamId; 1]>>,
+	_marker: PhantomData<fn() -> DT>,
 }
 
 impl<DT: DataType> Default for GatherFulfiller<DT> {
 	fn default() -> Self {
 		Self {
 			streams: FxHashMap::default(),
-			free_node_maps: Vec::new(),
+			by_param: FxHashMap::default(),
+			_marker: PhantomData,
 		}
 	}
 }
 
 impl<DT: DataType> GatherFulfiller<DT> {
-	fn is_streaming(&self, source_entity: Entity, stream_id: StreamId, params: &DT::Params) -> bool {
-		self.streams.get(params).and_then(|streams| streams.get(&stream_id)?.1.get(&source_entity)).is_some_and(|&streaming| streaming)
+	fn is_streaming(&self, source_entity: Entity, stream_id: StreamId) -> bool {
+		self.streams.get(&stream_id).is_some_and(|stream| {
+			stream.nodes.iter().any(|&(entity, streaming)| entity == source_entity && streaming)
+		})
 	}
 	// Returns if the node finished the last part of the stream, or None if it does not stream a part of it
-	fn finish(&mut self, source_entity: Entity, stream_id: StreamId, params: &DT::Params) -> Option<bool> {
-		let (_, nodes) = self.streams.get_mut(params)?.get_mut(&stream_id)?;
-		let streaming = nodes.get_mut(&source_entity).filter(|streaming| **streaming)?;
+	fn finish(&mut self, source_entity: Entity, stream_id: StreamId) -> Option<bool> {
+		let stream = self.streams.get_mut(&stream_id)?;
+		let (_, streaming) = stream.nodes.iter_mut().find(|(entity, streaming)| *entity == source_entity && *streaming)?;
 		*streaming = false;
-		Some(!nodes.values().any(|&streaming| streaming))
+		Some(stream.nodes.iter().all(|&(_, streaming)| !streaming))
 	}
 }
 
@@ -60,7 +69,7 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 	fn cost(
 		&self,
 		fulfiller_params: &mut DynFulfillerParams<DT>,
-		requests: &[Request<DT>],
+		requests: &[CostArgs<'_, DT>],
 	) -> SmallVec<[Option<f32>; 4]> {
 		let _zone = span!("streaming::GatherFulfiller::cost");
 		let cost = (!fulfiller_params.get::<GatherSystemParams<DT>>().is_empty()).then_some(1.0);
@@ -84,51 +93,51 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 			node.request(&batch);
 			entities.push(entity);
 		}
-		for StreamRequestArgs { stream_id, request } in batch {
-			let mut nodes = self.free_node_maps.pop().unwrap_or_default();
-			nodes.clear();
-			nodes.extend(entities.iter().map(|&entity| (entity, true)));
-			self.streams.entry(request.params).or_default().insert(stream_id, (request.allowed_tick, nodes));
+		for StreamRequestArgs { stream_id, param_id, allowed_tick, .. } in batch {
+			let nodes = entities.iter().map(|&entity| (entity, true)).collect();
+			self.streams.insert(stream_id, GatherStream {
+				allowed_tick,
+				nodes,
+			});
+			self.by_param.entry(param_id).or_default().push(stream_id);
 		}
 	}
 	fn cancel(
 		&mut self,
 		fulfiller_params: &mut DynFulfillerParams<DT>,
-		cancels: &[CancelArgs<'_, DT>],
+		cancels: &[CancelArgs],
 	) {
 		let _zone = span!("streaming::GatherFulfiller::cancel");
-		let Self { streams: all_streams, free_node_maps } = self;
+		let Self { streams, by_param, .. } = self;
 		let mut deliveries: SmallVec<[(Entity, usize); 8]> = SmallVec::new();
 		let mut cancel_nodes: FxSmallSet<8, Entity> = FxSmallSet::default();
-		for (cancel_idx, &CancelArgs { params, latest, oldest }) in cancels.iter().enumerate() {
-			let Some(streams) = all_streams.get_mut(params) else { continue; };
+		for (cancel_idx, &CancelArgs { param_id, latest, oldest }) in cancels.iter().enumerate() {
+			let Some(param_streams) = by_param.get_mut(&param_id) else { continue; };
 			cancel_nodes.clear();
-			streams.retain(|_, (allowed_tick, stream_nodes)| {
-				if !in_cancel_range(*allowed_tick, latest, oldest) { return true; }
-				for &entity in stream_nodes.keys() {
+			param_streams.retain(|&mut stream_id| {
+				let Some(stream) = streams.get(&stream_id) else { return false; };
+				if !in_cancel_range(stream.allowed_tick, latest, oldest) { return true; }
+				let stream = streams.remove(&stream_id).expect("stream just checked");
+				for (entity, _) in stream.nodes {
 					if cancel_nodes.insert(entity) {
 						deliveries.push((entity, cancel_idx));
 					}
 				}
-				let mut recycled = std::mem::take(stream_nodes);
-				recycled.clear();
-				free_node_maps.push(recycled);
 				false
 			});
-			if streams.is_empty() { all_streams.remove(params); }
+			if param_streams.is_empty() {
+				by_param.remove(&param_id);
+			}
 		}
 		if deliveries.is_empty() { return; }
 		deliveries.sort_unstable_by_key(|&(entity, idx)| (entity, idx));
 		let mut producing_nodes = fulfiller_params.get::<GatherSystemParams<DT>>();
-		let mut node_cancels: SmallVec<[CancelArgs<'_, DT>; 8]> = SmallVec::new();
+		let mut node_cancels: SmallVec<[CancelArgs; 8]> = SmallVec::new();
 		for group in deliveries.chunk_by(|a, b| a.0 == b.0) {
 			let entity = group[0].0;
 			let Ok((_, mut node)) = producing_nodes.get_mut(entity) else { continue; };
 			node_cancels.clear();
-			node_cancels.extend(group.iter().map(|&(_, idx)| {
-				let c = &cancels[idx];
-				CancelArgs { params: c.params, latest: c.latest, oldest: c.oldest }
-			}));
+			node_cancels.extend(group.iter().map(|&(_, idx)| cancels[idx]));
 			node.cancel(&node_cancels);
 		}
 	}
@@ -136,18 +145,17 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 
 // ============================ Data Passer ============================
 
-pub struct GatherPushArgs<'a, DT: DataType> {
+pub struct GatherPushArgs<DT: DataType> {
 	pub source_entity: Entity,
 	pub stream_id: StreamId,
-	pub params: &'a DT::Params,
 	pub dirty_state: DirtyState,
 	pub data: DT::Data,
 }
 
-pub struct GatherFinishArgs<'a, DT: DataType> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatherFinishArgs {
 	pub source_entity: Entity,
 	pub stream_id: StreamId,
-	pub params: &'a DT::Params,
 }
 
 #[derive(SystemParam)]
@@ -159,12 +167,12 @@ pub struct DataPasser<'w, 's, DT: DataType> {
 
 impl<DT: DataType> DataPasser<'_, '_, DT> {
 	// Only from a node that was asked for a part of the stream, until it finished its part
-	pub fn push(&mut self, pushes: &mut [Option<GatherPushArgs<'_, DT>>]) {
+	pub fn push(&mut self, pushes: &mut [Option<GatherPushArgs<DT>>]) {
 		let _zone = span!("streaming::GatherDataPasser::push");
 		let mut batch: SmallVec<[Option<StoragePushArgs<DT>>; 8]> = SmallVec::with_capacity(pushes.len());
 		for push in pushes {
 			let Some(push) = push.take() else { continue; };
-			if !self.gather.is_streaming(push.source_entity, push.stream_id, push.params) { continue; }
+			if !self.gather.is_streaming(push.source_entity, push.stream_id) { continue; }
 			batch.push(Some(StoragePushArgs {
 				stream_id: push.stream_id,
 				dirty_state: push.dirty_state,
@@ -176,11 +184,11 @@ impl<DT: DataType> DataPasser<'_, '_, DT> {
 		}
 	}
 	// The stream is finished when every node finished its part
-	pub fn finish(&mut self, finishes: &[GatherFinishArgs<'_, DT>]) {
+	pub fn finish(&mut self, finishes: &[GatherFinishArgs]) {
 		let _zone = span!("streaming::GatherDataPasser::finish");
 		let mut stream_ids: SmallVec<[StreamId; 8]> = SmallVec::with_capacity(finishes.len());
 		for finish in finishes {
-			if self.gather.finish(finish.source_entity, finish.stream_id, finish.params) == Some(true) {
+			if self.gather.finish(finish.source_entity, finish.stream_id) == Some(true) {
 				stream_ids.push(finish.stream_id);
 			}
 		}

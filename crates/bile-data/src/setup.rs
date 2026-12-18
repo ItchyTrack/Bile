@@ -65,22 +65,34 @@ pub trait DataType: 'static {
 	type Diff: Clone + Send + Sync + 'static;
 }
 
-pub struct Request<DT: DataType> {
-	pub params: DT::Params,
+pub struct StorageRequestArgs<'a, DT: DataType> {
+	pub params: &'a DT::Params,
 	pub allowed_tick: DirtyState, // UpToDate -> Only up to date data; Dirty(tick) -> Reject data before tick
 }
 
-impl<DT: DataType> Request<DT> {
-	pub fn new(params: DT::Params, allowed_tick: DirtyState) -> Self {
+impl<'a, DT: DataType> StorageRequestArgs<'a, DT> {
+	pub fn new(params: &'a DT::Params, allowed_tick: DirtyState) -> Self {
 		Self { params, allowed_tick }
 	}
 }
 
-impl<DT: DataType> Clone for Request<DT> {
-	fn clone(&self) -> Self {
-		Self { params: self.params.clone(), allowed_tick: self.allowed_tick }
-	}
+impl<DT: DataType> Clone for StorageRequestArgs<'_, DT> {
+	fn clone(&self) -> Self { *self }
 }
+
+impl<DT: DataType> Copy for StorageRequestArgs<'_, DT> {}
+
+pub struct CostArgs<'a, DT: DataType> {
+	pub param_id: crate::ParamId,
+	pub params: &'a DT::Params,
+	pub allowed_tick: DirtyState,
+}
+
+impl<DT: DataType> Clone for CostArgs<'_, DT> {
+	fn clone(&self) -> Self { *self }
+}
+
+impl<DT: DataType> Copy for CostArgs<'_, DT> {}
 
 #[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BileDataSchedule;
