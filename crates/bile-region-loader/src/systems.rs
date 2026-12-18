@@ -1,4 +1,5 @@
 use bevy::{ecs::component::ComponentId, prelude::*};
+use bile_math::NonZeroRegion;
 use bile_scene::NodeBounds;
 use bile_tiles::{TileClassReady, TileInstances, TileKey};
 use smallvec::SmallVec;
@@ -53,9 +54,20 @@ pub(crate) fn receive_region_updates<M: Component + Default>(
 	mut region_updates: MessageReader<RegionUpdated>,
 	mut loaders: Query<(&mut RegionLoaderComponent<M>, &mut TileInstances, &NodeBounds)>,
 ) {
-	for update in region_updates.read() {
-		let Ok((mut loader, mut tile_instances, node_bounds)) = loaders.get_mut(update.entity) else { continue };
-		loader.region_updated(&mut tile_instances, node_bounds, update.region);
+	let mut by_loader: SmallVec<[(Entity, NonZeroRegion); 8]> = region_updates.read()
+		.map(|update| (update.entity, update.region))
+		.collect();
+	if by_loader.is_empty() {
+		return;
+	}
+	by_loader.sort_by_key(|item| item.0);
+	let mut regions = SmallVec::<[NonZeroRegion; 8]>::new();
+	for group in by_loader.chunk_by(|a, b| a.0 == b.0) {
+		let entity = group[0].0;
+		let Ok((mut loader, mut tile_instances, node_bounds)) = loaders.get_mut(entity) else { continue };
+		regions.clear();
+		regions.extend(group.iter().map(|&(_, region)| region));
+		loader.regions_updated(&mut tile_instances, node_bounds, &regions);
 		apply_marker_updates::<M>(&mut commands, &mut loader);
 	}
 }

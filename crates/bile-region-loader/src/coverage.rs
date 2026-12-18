@@ -1,6 +1,6 @@
 use std::collections::hash_map::Entry;
 
-use bile_tiles::TileKeySet;
+use bile_tiles::{TileKeyMap, TileKeySet};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -10,7 +10,7 @@ use crate::TileClassKey;
 #[derive(Debug, Default)]
 pub(crate) struct Coverage {
 	pending: TileKeySet<TileClassKey>,
-	replacements_by_source: FxHashMap<TileClassKey, FxHashSet<TileClassKey>>,
+	replacements_by_source: TileKeyMap<FxHashSet<TileClassKey>, TileClassKey>,
 	sources_by_replacement: FxHashMap<TileClassKey, FxHashSet<TileClassKey>>,
 	satisfied_queue: Vec<TileClassKey>,
 }
@@ -37,12 +37,12 @@ impl Coverage {
 		}
 		if !self.replacements_by_source.is_empty() {
 			self.satisfied_queue.clear();
-			self.satisfied_queue.extend(self.replacements_by_source.keys().copied());
-			for source in self.satisfied_queue.drain(..) {
-				for &key in &newly_pending {
-					if source.tile_key.region.intersects(key.tile_key.region) {
-						add_dependency(&mut self.replacements_by_source, &mut self.sources_by_replacement, source, key);
-					}
+			for &key in &newly_pending {
+				self.replacements_by_source.for_each_overlapping(key.tile_key.region, |source| {
+					self.satisfied_queue.push(source);
+				});
+				while let Some(source) = self.satisfied_queue.pop() {
+					add_dependency(&mut self.replacements_by_source, &mut self.sources_by_replacement, source, key);
 				}
 			}
 		}
@@ -76,14 +76,23 @@ impl Coverage {
 			self.pending.remove_batch(removed_pending.iter().copied());
 			self.apply_satisfied(removed_pending.iter().copied(), &mut on_removable);
 			for &key in &removed_pending {
-				if !self.replacements_by_source.contains_key(&key) {
+				if !self.replacements_by_source.contains(key) {
 					on_removable(key);
 				}
 			}
 		}
 
+		if self.pending.is_empty() {
+			for &key in &non_pending {
+				if !self.replacements_by_source.contains(key) {
+					on_removable(key);
+				}
+			}
+			return;
+		}
+
 		for &key in &non_pending {
-			if self.replacements_by_source.contains_key(&key) {
+			if self.replacements_by_source.contains(key) {
 				continue;
 			}
 			let mut has_replacement = false;
@@ -115,10 +124,14 @@ impl Coverage {
 		while let Some(replacement) = self.satisfied_queue.pop() {
 			let Some(sources) = self.sources_by_replacement.remove(&replacement) else { continue };
 			for source in sources {
-				let Entry::Occupied(mut entry) = self.replacements_by_source.entry(source) else { continue };
-				entry.get_mut().remove(&replacement);
-				if entry.get().is_empty() {
-					entry.remove();
+				let empty = if let Some(set) = self.replacements_by_source.get_mut(source) {
+					set.remove(&replacement);
+					set.is_empty()
+				} else {
+					continue;
+				};
+				if empty {
+					self.replacements_by_source.remove(source);
 					self.satisfied_queue.push(source);
 					if !self.pending.contains(source) {
 						on_removable(source);
@@ -129,7 +142,7 @@ impl Coverage {
 	}
 
 	fn detach_source(&mut self, source: TileClassKey) -> Option<FxHashSet<TileClassKey>> {
-		let replacements = self.replacements_by_source.remove(&source)?;
+		let replacements = self.replacements_by_source.remove(source)?;
 		for replacement in &replacements {
 			let Some(sources) = self.sources_by_replacement.get_mut(replacement) else { continue };
 			sources.remove(&source);
@@ -142,7 +155,7 @@ impl Coverage {
 }
 
 fn add_dependency(
-	replacements_by_source: &mut FxHashMap<TileClassKey, FxHashSet<TileClassKey>>,
+	replacements_by_source: &mut TileKeyMap<FxHashSet<TileClassKey>, TileClassKey>,
 	sources_by_replacement: &mut FxHashMap<TileClassKey, FxHashSet<TileClassKey>>,
 	source: TileClassKey,
 	replacement: TileClassKey,
@@ -150,7 +163,16 @@ fn add_dependency(
 	if source == replacement {
 		return;
 	}
-	if replacements_by_source.entry(source).or_default().insert(replacement) {
+	let inserted = match replacements_by_source.get_mut(source) {
+		Some(set) => set.insert(replacement),
+		None => {
+			let mut set = FxHashSet::default();
+			set.insert(replacement);
+			replacements_by_source.insert(source, set);
+			true
+		}
+	};
+	if inserted {
 		sources_by_replacement.entry(replacement).or_default().insert(source);
 	}
 }

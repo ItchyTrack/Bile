@@ -2,8 +2,8 @@ use std::collections::hash_map::Entry;
 
 use bevy::prelude::*;
 use bile_math::NonZeroRegion;
-use bile_tiles::TileIndex;
-use rustc_hash::{FxHashMap, FxHashSet};
+use bile_tiles::TileKeySet;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::{coverage::Coverage, TileClassKey};
@@ -20,8 +20,7 @@ impl TileResolution {
 
 #[derive(Debug, Default)]
 pub(crate) struct TileLifecycle {
-	desired: FxHashSet<TileClassKey>,
-	desired_index: TileIndex<TileClassKey>,
+	desired: TileKeySet<TileClassKey>,
 	entries: FxHashMap<TileClassKey, TileResolution>,
 	loaded_entity_counts: FxHashMap<Entity, u32>,
 	marker_updates: FxHashMap<Entity, bool>,
@@ -42,17 +41,16 @@ impl TileLifecycle {
 		acquire.clear();
 		release.clear();
 
+		let mut newly_desired = SmallVec::<[TileClassKey; 16]>::new();
+		self.desired.insert_batch_into(added.iter().copied(), &mut newly_desired);
+		if newly_desired.len() != added.len() {
+			panic!("Dont add already desired tiles.");
+		}
 		for &key in added {
-			if !self.desired.insert(key) {
-				panic!("Dont add already desired tiles.");
-			}
 			if let Entry::Vacant(entry) = self.entries.entry(key) {
 				entry.insert(TileResolution::Requested);
 				acquire.push(key);
 			}
-		}
-		if !added.is_empty() {
-			self.desired_index.insert_batch(added.iter().copied());
 		}
 
 		// Establish all pending coverage before resolved reactivations satisfy dependencies. This
@@ -71,18 +69,12 @@ impl TileLifecycle {
 		}
 
 		let mut removed_desired = SmallVec::<[TileClassKey; 16]>::new();
+		self.desired.remove_batch_into(removed.iter().copied(), &mut removed_desired);
 		let mut unwanted = SmallVec::<[TileClassKey; 16]>::new();
-		for &key in removed {
-			if !self.desired.remove(&key) {
-				continue;
-			}
-			removed_desired.push(key);
+		for &key in &removed_desired {
 			if self.entries.contains_key(&key) {
 				unwanted.push(key);
 			}
-		}
-		if !removed_desired.is_empty() {
-			self.desired_index.remove_batch(removed_desired);
 		}
 		if !unwanted.is_empty() {
 			self.coverage.set_unwanted(&unwanted, |released| release.push(released));
@@ -115,7 +107,7 @@ impl TileLifecycle {
 		let loaded_entity_counts = &mut self.loaded_entity_counts;
 		let marker_updates = &mut self.marker_updates;
 		let mut release = |candidate: TileClassKey| {
-			if !desired.contains(&candidate) {
+			if !desired.contains(candidate) {
 				if let Some(removed) = entries.remove(&candidate) {
 					if let TileResolution::Loaded(entity) = removed {
 						Self::update_loaded_entity(loaded_entity_counts, marker_updates, entity, false);
@@ -127,7 +119,7 @@ impl TileLifecycle {
 		self.coverage.set_resolved(&newly_resolved, &mut release);
 		let mut unwanted = SmallVec::<[TileClassKey; 8]>::new();
 		for &key in &newly_resolved {
-			if !desired.contains(&key) {
+			if !desired.contains(key) {
 				unwanted.push(key);
 			}
 		}
@@ -136,24 +128,23 @@ impl TileLifecycle {
 		}
 	}
 
-	pub(crate) fn contains_desired(&self, key: TileClassKey) -> bool { self.desired.contains(&key) }
+	pub(crate) fn contains_desired(&self, key: TileClassKey) -> bool { self.desired.contains(key) }
 	pub(crate) fn desired_len(&self) -> usize { self.desired.len() }
 	pub(crate) fn entries(&self) -> impl Iterator<Item = (TileClassKey, TileResolution)> + '_ {
 		self.entries.iter().map(|(&key, &resolution)| (key, resolution))
 	}
 	pub(crate) fn resolution(&self, key: TileClassKey) -> Option<TileResolution> { self.entries.get(&key).copied() }
 
-	pub(crate) fn desired_in_area(&self, region: NonZeroRegion, out: &mut Vec<TileClassKey>) {
+	pub(crate) fn desired_in_areas(&self, regions: &[NonZeroRegion], out: &mut Vec<TileClassKey>) {
 		out.clear();
-		self.desired_index.for_each_overlapping(region, |key| out.push(key));
+		self.desired.for_each_overlapping_any(regions, |key| out.push(key));
 	}
 
 	pub(crate) fn clear(&mut self) {
 		for (entity, _) in self.loaded_entity_counts.drain() {
 			self.marker_updates.insert(entity, false);
 		}
-		self.desired.clear();
-		self.desired_index = default();
+		self.desired = default();
 		self.entries.clear();
 		self.coverage = default();
 	}
@@ -169,7 +160,7 @@ impl TileLifecycle {
 		});
 		tile_keys.dedup();
 		tile_keys.retain(|key| {
-			if self.desired.contains(key) {
+			if self.desired.contains(*key) {
 				return false;
 			}
 			let Some(removed) = self.entries.remove(key) else {

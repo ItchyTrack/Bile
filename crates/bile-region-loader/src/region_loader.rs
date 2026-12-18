@@ -67,13 +67,31 @@ impl RegionLoader {
 	}
 
 	pub fn region_updated(&mut self, tile_instances: &mut TileInstances, node_bounds: &NodeBounds, region: NonZeroRegion) {
+		self.regions_updated(tile_instances, node_bounds, &[region]);
+	}
+
+	pub fn regions_updated(&mut self, tile_instances: &mut TileInstances, node_bounds: &NodeBounds, regions: &[NonZeroRegion]) {
+		if regions.is_empty() {
+			return;
+		}
 		self.update(tile_instances, node_bounds);
 		let mut added = Vec::new();
-		for_each_tile_in_bands(&self.bands, self.tile_size, region, node_bounds, |key| {
-			if !self.tiles.contains_desired(key) { added.push(key); }
-		});
+		for &region in regions {
+			for_each_tile_in_bands(&self.bands, self.tile_size, region, node_bounds, |key| {
+				if !self.tiles.contains_desired(key) {
+					added.push(key);
+				}
+			});
+		}
+		if regions.len() > 1 && added.len() > 1 {
+			added.sort_by_key(|key| {
+				let min = key.tile_key.region.min();
+				(key.tile_key.lod, min.x, min.y, min.z, key.class.index())
+			});
+			added.dedup();
+		}
 		let mut removed = Vec::new();
-		self.tiles.desired_in_area(region, &mut removed);
+		self.tiles.desired_in_areas(regions, &mut removed);
 		removed.retain(|key| !node_bounds.overlapping(key.tile_key.region));
 		self.apply_delta(tile_instances, &added, &removed);
 	}
