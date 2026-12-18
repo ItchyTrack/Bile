@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
 
-use rustc_hash::FxHashMap;
 use small_map::{FxSmallMap, FxSmallSet};
 use smallvec::SmallVec;
 use tracy_client::span;
@@ -10,7 +9,8 @@ use bevy::{ecs::system::SystemParam, prelude::*};
 use bevy_trait_query::{One, RegisterExt};
 
 use crate::dyn_system_params::{DynParam, RegisterDynParam};
-use crate::param_table::ParamTable;
+use crate::id::IdMap;
+use crate::params::ParamIdAllocator;
 use crate::{cancel_range::{for_each_unheld_range, in_cancel_range}, BileDataSchedule, BileDataSystemSet, CostArgs, DataType, DirtyState, ParamId, StorageRequestArgs};
 use super::api::{CancelArgs, DirtyDataArgs, DynFulfillerParams, DynRequesterParams, DynStorageFulfillerParams, DynStorageRequesterParams, FulfillerAPI, PassDataArgs, RequestArgs, RequesterAPI, StorageFulfillerAPI, StorageFulfillerParams, StoragePassDataArgs, StorageRequesterAPI, StorageRequesterParams};
 use super::diff::{DiffCostArgs, DiffFulfillerAPI, DiffRequestArgs, DynDiffFulfillerParams};
@@ -19,7 +19,8 @@ use super::diff::{DiffCostArgs, DiffFulfillerAPI, DiffRequestArgs, DynDiffFulfil
 
 // The bookkeeping of the requests a storage got, for any storage to use
 pub struct StorageRequests<DT: DataType> {
-	requests: ParamTable<DT::Params, Requests<DT>>,
+	params: ParamIdAllocator<DT::Params>,
+	requests: IdMap<ParamId, Requests<DT>>,
 	applied: Vec<ParamId>, // The diffs were applied right away, the requesters that wait get the data in the PassData stage
 	fell_short: Vec<(ParamId, DirtyState)>, // What the data of a diff applier is too old for, they are requested again in the Request stage
 }
@@ -37,7 +38,8 @@ struct Requests<DT: DataType> {
 impl<DT: DataType> Default for StorageRequests<DT> {
 	fn default() -> Self {
 		Self {
-			requests: ParamTable::default(),
+			params: ParamIdAllocator::default(),
+			requests: IdMap::default(),
 			applied: Vec::new(),
 			fell_short: Vec::new(),
 		}
@@ -60,15 +62,20 @@ impl<DT: DataType> Default for Requests<DT> {
 
 impl<DT: DataType> StorageRequests<DT> {
 	pub fn intern(&mut self, params: &DT::Params) -> ParamId {
-		self.requests.get_or_insert(params, Requests::default).0
+		let (id, inserted) = self.params.intern(params);
+		if inserted {
+			self.requests.insert(id, Requests::default());
+		}
+		id
 	}
 	pub fn id(&self, params: &DT::Params) -> Option<ParamId> {
-		self.requests.id(params)
+		self.params.id(params)
 	}
 	pub fn params(&self, param_id: ParamId) -> Option<&DT::Params> {
-		self.requests.params(param_id)
+		self.params.get(param_id)
 	}
 	pub fn remove_entry(&mut self, param_id: ParamId) {
+		self.params.remove(param_id);
 		self.requests.remove(param_id);
 	}
 	pub fn is_requested(&self, param_id: ParamId) -> bool {
@@ -687,14 +694,14 @@ impl<DT: DataType> DynParam<StorageFulfillerParams<DT>> for StorageFulfillerSyst
 
 #[derive(Resource)]
 pub struct Storage<DT: DataType> {
-	data: FxHashMap<ParamId, (DirtyState, Option<DT::Data>)>,
+	data: IdMap<ParamId, (DirtyState, Option<DT::Data>)>,
 	requests: StorageRequests<DT>,
 }
 
 impl<DT: DataType> Default for Storage<DT> {
 	fn default() -> Self {
 		Self {
-			data: FxHashMap::default(),
+			data: IdMap::default(),
 			requests: StorageRequests::default(),
 		}
 	}
@@ -703,7 +710,7 @@ impl<DT: DataType> Default for Storage<DT> {
 impl<DT: DataType> Storage<DT> {
 	pub fn get(&self, params: &DT::Params) -> Option<(DirtyState, DT::Data)> {
 		let param_id = self.requests.id(params)?;
-		let (dirty_state, data) = self.data.get(&param_id)?;
+		let (dirty_state, data) = self.data.get(param_id)?;
 		Some((*dirty_state, data.clone()?))
 	}
 }
@@ -723,7 +730,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		for (idx, request) in requests.iter().enumerate() {
 			let param_id = self.requests.intern(request.params);
 			param_ids.push(param_id);
-			let stored = self.data.get(&param_id).and_then(|(dirty_state, data)| Some((*dirty_state, data.as_ref()?)));
+			let stored = self.data.get(param_id).and_then(|(dirty_state, data)| Some((*dirty_state, data.as_ref()?)));
 			if let Some((dirty_state, data)) = stored && dirty_state >= request.allowed_tick {
 				self.requests.request(requester, param_id, request.allowed_tick, Some(dirty_state));
 				out.push((param_id, Some((data.clone(), dirty_state))));
@@ -737,7 +744,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 			let data = &self.data;
 			let storage_requests = &self.requests;
 			misses.push(idx, param_id, request.allowed_tick, || {
-				let stored = data.get(&param_id).and_then(|(_, data)| data.as_ref())?;
+				let stored = data.get(param_id).and_then(|(_, data)| data.as_ref())?;
 				Some((stored.clone(), storage_requests.diffs(param_id, request.allowed_tick)?))
 			});
 		}
@@ -777,7 +784,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		for (idx, request) in requests.iter().enumerate() {
 			if out[idx].1.is_some() { continue; }
 			let param_id = param_ids[idx];
-			let stored = self.data.get(&param_id).and_then(|(dirty_state, data)| Some((*dirty_state, data.as_ref()?)));
+			let stored = self.data.get(param_id).and_then(|(dirty_state, data)| Some((*dirty_state, data.as_ref()?)));
 			if let Some((dirty_state, data)) = stored && dirty_state >= request.allowed_tick {
 				self.requests.request(requester, param_id, request.allowed_tick, Some(dirty_state));
 				out[idx].1 = Some((data.clone(), dirty_state));
@@ -800,7 +807,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 			self.requests.cancel_into(requester, param_id, latest, oldest, &mut cancel_raw);
 			if !self.requests.is_requested(param_id) {
 				self.requests.remove_entry(param_id);
-				self.data.remove(&param_id);
+				self.data.remove(param_id);
 			}
 			for (fulfiller, latest, oldest) in cancel_raw.drain(..) {
 				cancel_grouped.push((fulfiller, param_id, latest, oldest));
@@ -827,7 +834,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 				*pass_slot = None;
 				continue;
 			};
-			if self.data.get(&pass.param_id).is_some_and(|(stored, _)| *stored > dirty_state) {
+			if self.data.get(pass.param_id).is_some_and(|(stored, _)| *stored > dirty_state) {
 				*pass_slot = None;
 				continue;
 			}
@@ -858,7 +865,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		let _zone = span!("simple::Storage::dirty_data");
 		let mut deliveries: SmallVec<[(Entity, usize); 8]> = SmallVec::new();
 		for (idx, &DirtyDataArgs { param_id, last_clean_tick, diff }) in dirtied.iter().enumerate() {
-			if !self.requests.has_dirty(param_id, last_clean_tick) && let Some((dirty_state, _)) = self.data.get_mut(&param_id) {
+			if !self.requests.has_dirty(param_id, last_clean_tick) && let Some((dirty_state, _)) = self.data.get_mut(param_id) {
 				*dirty_state = (*dirty_state).min(DirtyState::Dirty { tick: last_clean_tick });
 			}
 			let Some(requesters) = self.requests.dirty_data(param_id, last_clean_tick, diff) else { continue; };
@@ -880,7 +887,7 @@ fn pass_applied<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut requesters: 
 	let mut stored_items: SmallVec<[(ParamId, DirtyState); 8]> = SmallVec::new();
 	let mut deliveries: SmallVec<[(Entity, usize, DirtyState); 8]> = SmallVec::new();
 	for param_id in applied {
-		let Some((dirty_state, Some(_))) = storage.data.get(&param_id) else { continue; };
+		let Some((dirty_state, Some(_))) = storage.data.get(param_id) else { continue; };
 		let dirty_state = *dirty_state;
 		let Some(satisfied_requesters) = storage.requests.satisfied(param_id, dirty_state) else { continue; };
 		let item_idx = stored_items.len();
@@ -891,7 +898,7 @@ fn pass_applied<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut requesters: 
 	}
 	if deliveries.is_empty() { return; }
 	let stored_refs: SmallVec<[(ParamId, &DT::Data); 8]> = stored_items.iter().map(|&(param_id, _)| {
-		let (_, data) = storage.data.get(&param_id).expect("just found");
+		let (_, data) = storage.data.get(param_id).expect("just found");
 		(param_id, data.as_ref().expect("just found"))
 	}).collect();
 	requesters.pass_stored(&mut deliveries, &stored_refs);
@@ -905,13 +912,13 @@ fn request_again<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut storage_par
 
 	for (param_id, allowed_tick) in storage.requests.take_fell_short() {
 		// Not if the stored data is enough by now, the requesters that wait get that in the PassData stage
-		if storage.data.get(&param_id).is_some_and(|(stored, _)| *stored >= allowed_tick) { continue; }
+		if storage.data.get(param_id).is_some_and(|(stored, _)| *stored >= allowed_tick) { continue; }
 		if !storage.requests.is_waited(param_id, allowed_tick) || storage.requests.is_in_flight(param_id, allowed_tick) { continue; }
 		let idx = misses.param_ids.len();
 		let data = &storage.data;
 		let storage_requests = &storage.requests;
 		misses.push(idx, param_id, allowed_tick, || {
-			let stored = data.get(&param_id).and_then(|(_, data)| data.as_ref())?;
+			let stored = data.get(param_id).and_then(|(_, data)| data.as_ref())?;
 			Some((stored.clone(), storage_requests.diffs(param_id, allowed_tick)?))
 		});
 	}

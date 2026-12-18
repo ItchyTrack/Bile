@@ -2,12 +2,11 @@ use std::marker::PhantomData;
 
 use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
 use bevy_trait_query::{One, RegisterExt};
-use rustc_hash::FxHashMap;
 use small_map::FxSmallMap;
 use smallvec::SmallVec;
 use tracy_client::span;
 
-use crate::{DirtyState, ParamId, cancel_range::in_cancel_range, dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam}, setup::DataType};
+use crate::{DirtyState, ParamId, cancel_range::in_cancel_range, dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam}, id::IdMap, setup::DataType};
 use super::api::{CancelArgs, DynStorageFulfillerParams, StorageFulfillerAPI, StoragePassDataArgs};
 
 // ============================ Diff Fulfiller API ============================
@@ -86,7 +85,7 @@ impl<DT: DataType> DynParam<DiffFulfillerParams<DT>> for DiffFulfillerSystemPara
 #[derive(Resource)]
 pub struct DiffFulfiller<DT: DataType> {
 	this_entity: Entity,
-	applying: FxHashMap<ParamId, FxSmallMap<2, Entity, Option<DirtyState>>>, // ParamId -> Diff applying node -> The requested dirty state, None if that was cancelled
+	applying: IdMap<ParamId, FxSmallMap<2, Entity, Option<DirtyState>>>, // ParamId -> Diff applying node -> The requested dirty state, None if that was cancelled
 	_marker: PhantomData<fn() -> DT>,
 }
 
@@ -106,7 +105,7 @@ impl<DT: DataType> DiffFulfiller<DT> {
 			node_reqs.clear();
 			node_indices.clear();
 			for (i, req) in requests.iter().enumerate() {
-				if self.applying.get(&req.param_id).is_some_and(|applying| applying.contains_key(&entity)) {
+				if self.applying.get(req.param_id).is_some_and(|applying| applying.contains_key(&entity)) {
 					continue;
 				}
 				node_reqs.push(DiffCostArgs { param_id: req.param_id, params: req.params, allowed_tick: req.allowed_tick, diffs: req.diffs });
@@ -128,9 +127,9 @@ impl<DT: DataType> DiffFulfiller<DT> {
 	}
 	// If the node was asked for the data and that was not cancelled
 	fn applied(&mut self, source_entity: Entity, param_id: ParamId) -> bool {
-		let Some(applying) = self.applying.get_mut(&param_id) else { return false; };
+		let Some(applying) = self.applying.get_mut(param_id) else { return false; };
 		let wanted = applying.remove(&source_entity).flatten();
-		if applying.is_empty() { self.applying.remove(&param_id); }
+		if applying.is_empty() { self.applying.remove(param_id); }
 		wanted.is_some()
 	}
 }
@@ -200,7 +199,7 @@ impl<DT: DataType> DiffFulfillerAPI<DT> for DiffFulfiller<DT> {
 				if applied {
 					out[*orig_idx] = Some(req.data);
 				} else {
-					self.applying.entry(req.param_id).or_default().insert(entity, Some(req.allowed_tick));
+					self.applying.get_or_default(req.param_id).insert(entity, Some(req.allowed_tick));
 				}
 			}
 		}
@@ -214,7 +213,7 @@ impl<DT: DataType> DiffFulfillerAPI<DT> for DiffFulfiller<DT> {
 	) {
 		for cancel in cancels {
 			// A node can not be told to stop. So it is not asked again until it passes its data, which is dropped then.
-			if let Some(map) = self.applying.get_mut(&cancel.param_id) {
+			if let Some(map) = self.applying.get_mut(cancel.param_id) {
 				map.retain(|_, wanted| {
 					if wanted.is_some_and(|wanted| in_cancel_range(wanted, cancel.latest, cancel.oldest)) {
 						*wanted = None;
@@ -272,7 +271,7 @@ impl BileRegisterDiff for App {
 	where DT: DataType, C: Component + DiffApplyingNode<DT>,
 	{
 		if !self.world().contains_resource::<DiffFulfiller<DT>>() {
-			self.insert_resource(DiffFulfiller::<DT> { this_entity: Entity::PLACEHOLDER, applying: FxHashMap::default(), _marker: PhantomData });
+			self.insert_resource(DiffFulfiller::<DT> { this_entity: Entity::PLACEHOLDER, applying: IdMap::default(), _marker: PhantomData });
 			self.world_mut().resource_mut::<DiffFulfiller<DT>>().this_entity = self.world().resource_entity::<DiffFulfiller<DT>>().expect("It was just inserted");
 		}
 		self.register_component_as::<dyn DiffApplyingNode<DT>, C>()

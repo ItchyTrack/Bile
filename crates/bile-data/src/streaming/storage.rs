@@ -10,7 +10,8 @@ use crate::{
 	CostArgs, DataType, DirtyState, ParamId, StorageRequestArgs,
 	cancel_range::{for_each_unheld_range, in_cancel_range},
 	dyn_system_params::{DynParam, RegisterDynParam},
-	param_table::{ParamTable, SlotArena},
+	id::{IdAllocator, IdMap},
+	params::ParamIdAllocator,
 };
 use super::api::{CancelArgs, DirtyDataArgs, DynFulfillerParams, DynRequesterParams, DynStorageFulfillerParams, DynStorageRequesterParams, FinishArgs, FulfillerAPI, PushArgs, RequesterAPI, StorageFulfillerAPI, StorageFulfillerParams, StoragePushArgs, StorageRequesterAPI, StorageRequesterParams, StreamId, StreamRequestArgs};
 
@@ -39,15 +40,19 @@ struct StreamSlot {
 // new stream that is requested from the fulfillers again.
 #[derive(Resource)]
 pub struct Storage<DT: DataType> {
-	streams: SlotArena<StreamId, StreamSlot>,
-	by_param: ParamTable<DT::Params, SmallVec<[StreamId; 1]>>,
+	stream_ids: IdAllocator<StreamId>,
+	streams: IdMap<StreamId, StreamSlot>,
+	params: ParamIdAllocator<DT::Params>,
+	streams_by_param: IdMap<ParamId, SmallVec<[StreamId; 1]>>,
 }
 
 impl<DT: DataType> Default for Storage<DT> {
 	fn default() -> Self {
 		Self {
-			streams: SlotArena::default(),
-			by_param: ParamTable::default(),
+			stream_ids: IdAllocator::default(),
+			streams: IdMap::default(),
+			params: ParamIdAllocator::default(),
+			streams_by_param: IdMap::default(),
 		}
 	}
 }
@@ -63,9 +68,13 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		let mut out = SmallVec::with_capacity(requests.len());
 		let mut misses: SmallVec<[(StreamId, ParamId, DirtyState); 8]> = SmallVec::new();
 		{
-			let Self { streams, by_param } = self;
+			let Self { stream_ids, streams, params, streams_by_param } = self;
 			for request in requests {
-				let (param_id, param_streams) = by_param.get_or_insert(request.params, SmallVec::new);
+				let (param_id, inserted) = params.intern(request.params);
+				if inserted {
+					streams_by_param.insert(param_id, SmallVec::new());
+				}
+				let param_streams = streams_by_param.get_mut(param_id).expect("param_id just interned");
 				if let Some(&stream_id) = param_streams.iter().find(|&&stream_id| {
 					streams.get(stream_id).is_some_and(|slot| !slot.passed && slot.allowed_tick == request.allowed_tick)
 				}) {
@@ -76,7 +85,8 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 				}
 				let mut requesters = FxSmallSet::default();
 				requesters.insert(requester);
-				let stream_id = streams.insert(StreamSlot {
+				let stream_id = stream_ids.alloc();
+				streams.insert(stream_id, StreamSlot {
 					param_id,
 					allowed_tick: request.allowed_tick,
 					requesters,
@@ -92,7 +102,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		let cost_args: SmallVec<[CostArgs<'_, DT>; 8]> = misses.iter()
 			.map(|&( _, param_id, allowed_tick)| CostArgs {
 				param_id,
-				params: self.by_param.params(param_id).expect("param_id just interned"),
+				params: self.params.get(param_id).expect("param_id just interned"),
 				allowed_tick,
 			})
 			.collect();
@@ -139,11 +149,11 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		cancels: &[CancelArgs],
 	) {
 		let _zone = span!("streaming::Storage::cancel");
-		let Self { streams, by_param } = self;
+		let Self { stream_ids, streams, params, streams_by_param } = self;
 		let mut cancelled: SmallVec<[DirtyState; 8]> = SmallVec::new();
 		let mut cancel_ranges: SmallVec<[CancelArgs; 8]> = SmallVec::new();
 		for &CancelArgs { param_id, latest, oldest } in cancels {
-			let Some(param_streams) = by_param.get_mut(param_id) else { continue; };
+			let Some(param_streams) = streams_by_param.get_mut(param_id) else { continue; };
 			cancelled.clear();
 			param_streams.retain(|&mut stream_id| {
 				let Some(slot) = streams.get_mut(stream_id) else { return false; };
@@ -155,17 +165,20 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 				}
 				cancelled.push(slot.allowed_tick);
 				streams.remove(stream_id);
+				stream_ids.free(stream_id);
 				false
 			});
 			if cancelled.is_empty() {
 				if param_streams.is_empty() {
-					by_param.remove(param_id);
+					streams_by_param.remove(param_id);
+					params.remove(param_id);
 				}
 				continue;
 			}
 			// Only what no other stream still holds, the fulfillers are not told which stream it was
 			if param_streams.is_empty() {
-				by_param.remove(param_id);
+				streams_by_param.remove(param_id);
+				params.remove(param_id);
 				for_each_unheld_range(std::iter::empty(), latest, oldest, |latest, oldest| {
 					cancel_ranges.push(CancelArgs { param_id, latest, oldest });
 				});
@@ -269,7 +282,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		let mut deliveries: SmallVec<[(Entity, usize); 8]> = SmallVec::new();
 		let mut dirty_seen: FxSmallSet<8, Entity> = FxSmallSet::default();
 		for (dirty_idx, &DirtyDataArgs { param_id, .. }) in dirtied.iter().enumerate() {
-			let Some(param_streams) = self.by_param.get(param_id) else { continue; };
+			let Some(param_streams) = self.streams_by_param.get(param_id) else { continue; };
 			// Only the requesters that got something, once per dirty entry
 			dirty_seen.clear();
 			for &stream_id in param_streams {

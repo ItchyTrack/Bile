@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use variadics_please::all_tuples_enumerated;
 
-use crate::{DirtyState, ParamId, dyn_system_params::DynSystemParams};
+use crate::{DirtyState, ParamId, dyn_system_params::DynSystemParams, id::IdMap};
 use super::query_source::{CompletedBatch, QuerySource, SingleDepTracker};
 
 // ============================ QueryBatch (for Before<B>) ============================
@@ -765,7 +765,7 @@ impl<S: QuerySource> Drop for DuringFuture<S> {
 pub struct DuringRunState<S: QuerySource> {
 	shared: Arc<Mutex<DuringSharedInner<S>>>,
 	waiting: FxHashMap<u64, WaitingDuringCall>,
-	waiting_by_id: FxHashMap<ParamId, SmallVec<[u64; 2]>>,
+	waiting_by_id: IdMap<ParamId, SmallVec<[u64; 2]>>,
 	outgoing_buf: Vec<PendingDuringCall<S>>,
 	cancelled_buf: Vec<u64>,
 	ready_buf: Vec<(u64, S::Output, Waker)>,
@@ -789,16 +789,16 @@ fn resolve_during_ids<Out: Clone>(
 }
 
 fn remove_waiting_by_id(
-	waiting_by_id: &mut FxHashMap<ParamId, SmallVec<[u64; 2]>>,
+	waiting_by_id: &mut IdMap<ParamId, SmallVec<[u64; 2]>>,
 	param_id: ParamId,
 	call_id: u64,
 ) {
-	if let Some(ids) = waiting_by_id.get_mut(&param_id) {
+	if let Some(ids) = waiting_by_id.get_mut(param_id) {
 		if let Some(pos) = ids.iter().position(|&id| id == call_id) {
 			ids.swap_remove(pos);
 		}
 		if ids.is_empty() {
-			waiting_by_id.remove(&param_id);
+			waiting_by_id.remove(param_id);
 		}
 	}
 }
@@ -808,7 +808,7 @@ impl<S: QuerySource> DuringRunState<S> {
 		Self {
 			shared: Arc::new(Mutex::new(DuringSharedInner::new(run_id, inbox))),
 			waiting: FxHashMap::default(),
-			waiting_by_id: FxHashMap::default(),
+			waiting_by_id: IdMap::default(),
 			outgoing_buf: Vec::new(),
 			cancelled_buf: Vec::new(),
 			ready_buf: Vec::new(),
@@ -1267,7 +1267,7 @@ impl<S: QuerySource> NodeQuery for During<S> {
 					*run_dirty = (*run_dirty).min(dirty_state);
 					ready_buf.push((call.call_id, output, call.waker));
 				} else {
-					waiting_by_id.entry(param_id).or_default().push(call.call_id);
+					waiting_by_id.get_or_default(param_id).push(call.call_id);
 					tracker.track_waiting(&param_id, out_params);
 					waiting.insert(call.call_id, WaitingDuringCall {
 						param_id,
@@ -1282,12 +1282,12 @@ impl<S: QuerySource> NodeQuery for During<S> {
 			resolved_buf.clear();
 			if waiting_by_id.len() <= completed.len() {
 				for (param_id, ids) in waiting_by_id.iter() {
-					if let Some(head) = completed.head(param_id) {
+					if let Some(head) = completed.head(&param_id) {
 						resolve_during_ids(waiting, ids, completed, head, resolved_buf);
 					}
 				}
 			} else {
-				for (param_id, head) in completed.iter_heads() {
+				for (&param_id, head) in completed.iter_heads() {
 					if let Some(ids) = waiting_by_id.get(param_id) {
 						resolve_during_ids(waiting, ids, completed, head, resolved_buf);
 					}
@@ -1325,8 +1325,8 @@ impl<S: QuerySource> NodeQuery for During<S> {
 		out_params: &Out,
 		tracker: &mut Self::Tracker<Out>,
 	) {
-		for (param_id, ids) in &state.waiting_by_id {
-			tracker.untrack_waiting_n(param_id, out_params, ids.len());
+		for (param_id, ids) in state.waiting_by_id.iter() {
+			tracker.untrack_waiting_n(&param_id, out_params, ids.len());
 		}
 	}
 

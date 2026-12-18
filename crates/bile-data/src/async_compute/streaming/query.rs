@@ -10,6 +10,7 @@ use crate::{
 	DataType, DirtyState, ParamId,
 	cancel_range::{for_each_unheld_range, in_cancel_range},
 	dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam},
+	id::IdMap,
 	streaming::api as streaming_api,
 };
 use super::super::query_source::{CompletedBatch, QuerySource, mark_query_source_registered, record_dirtied};
@@ -38,10 +39,10 @@ struct ParamHoldEntry<DT: DataType> {
 
 #[derive(Component)]
 pub struct StreamQuerySlot<DT: DataType> {
-	holds: FxHashMap<ParamId, ParamHoldEntry<DT>>,
+	holds: IdMap<ParamId, ParamHoldEntry<DT>>,
 	param_ids: FxHashMap<DT::Params, ParamId>,
 	in_flight: FxHashMap<streaming_api::StreamId, StreamGathering<DT>>,
-	in_flight_by_param: FxHashMap<ParamId, SmallVec<[streaming_api::StreamId; 1]>>,
+	in_flight_by_param: IdMap<ParamId, SmallVec<[streaming_api::StreamId; 1]>>,
 	finished: Vec<streaming_api::StreamId>,
 	finished_scratch: Vec<streaming_api::StreamId>,
 	dirtied: FxHashMap<ParamId, u64>,
@@ -50,10 +51,10 @@ pub struct StreamQuerySlot<DT: DataType> {
 impl<DT: DataType> Default for StreamQuerySlot<DT> {
 	fn default() -> Self {
 		Self {
-			holds: FxHashMap::default(),
+			holds: IdMap::default(),
 			param_ids: FxHashMap::default(),
 			in_flight: FxHashMap::default(),
-			in_flight_by_param: FxHashMap::default(),
+			in_flight_by_param: IdMap::default(),
 			finished: Vec::new(),
 			finished_scratch: Vec::new(),
 			dirtied: FxHashMap::default(),
@@ -62,16 +63,16 @@ impl<DT: DataType> Default for StreamQuerySlot<DT> {
 }
 
 fn remove_in_flight_param(
-	in_flight_by_param: &mut FxHashMap<ParamId, SmallVec<[streaming_api::StreamId; 1]>>,
+	in_flight_by_param: &mut IdMap<ParamId, SmallVec<[streaming_api::StreamId; 1]>>,
 	param_id: ParamId,
 	stream_id: streaming_api::StreamId,
 ) {
-	if let Some(streams) = in_flight_by_param.get_mut(&param_id) {
+	if let Some(streams) = in_flight_by_param.get_mut(param_id) {
 		if let Some(pos) = streams.iter().position(|&id| id == stream_id) {
 			streams.swap_remove(pos);
 		}
 		if streams.is_empty() {
-			in_flight_by_param.remove(&param_id);
+			in_flight_by_param.remove(param_id);
 		}
 	}
 }
@@ -96,7 +97,7 @@ impl<DT: DataType> streaming_api::SimpleRequesterAPI<DT> for StreamQuerySlot<DT>
 
 	fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<'_, DT>]) {
 		for dirty in dirtied {
-			if let Some(streams) = self.in_flight_by_param.get(&dirty.param_id) {
+			if let Some(streams) = self.in_flight_by_param.get(dirty.param_id) {
 				for &stream_id in streams {
 					if let Some(gathering) = self.in_flight.get_mut(&stream_id) {
 						gathering.min_dirty = gathering.min_dirty.min(DirtyState::Dirty { tick: dirty.last_clean_tick });
@@ -146,7 +147,7 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 
 		for &(params, allowed_tick) in requests {
 			if let Some(&param_id) = slot_data.param_ids.get(params)
-				&& let Some(entry) = slot_data.holds.get_mut(&param_id)
+				&& let Some(entry) = slot_data.holds.get_mut(param_id)
 				&& let Some(hold) = entry.ticks.get_mut(&allowed_tick)
 			{
 				hold.refcount += 1;
@@ -174,7 +175,7 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 			for ((req, count), (stream_id, param_id)) in miss_reqs.into_iter().zip(miss_counts).zip(requested) {
 				miss_ids.push(param_id);
 				slot_data.param_ids.entry(req.params.clone()).or_insert(param_id);
-				let entry = slot_data.holds.entry(param_id).or_insert_with(|| ParamHoldEntry {
+				let entry = slot_data.holds.get_or_insert_with(param_id, || ParamHoldEntry {
 					params: req.params.clone(),
 					ticks: FxSmallMap::default(),
 				});
@@ -194,7 +195,7 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 					parts: Vec::new(),
 					finished: false,
 				});
-				slot_data.in_flight_by_param.entry(param_id).or_default().push(stream_id);
+				slot_data.in_flight_by_param.get_or_default(param_id).push(stream_id);
 			}
 		}
 
@@ -218,7 +219,7 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 		let slot_data = &mut *slot_data;
 		let mut cancels: SmallVec<[streaming_api::CancelArgs; 8]> = SmallVec::new();
 		for &(param_id, allowed_tick) in releases {
-			let Some(entry) = slot_data.holds.get_mut(&param_id) else { continue };
+			let Some(entry) = slot_data.holds.get_mut(param_id) else { continue };
 			let Some(hold) = entry.ticks.get_mut(&allowed_tick) else { continue };
 			hold.refcount -= 1;
 			if hold.refcount > 0 { continue; }
@@ -228,7 +229,7 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 				remove_in_flight_param(&mut slot_data.in_flight_by_param, param_id, stream_id);
 			}
 			if entry.ticks.is_empty() {
-				let removed_entry = slot_data.holds.remove(&param_id).expect("just found");
+				let removed_entry = slot_data.holds.remove(param_id).expect("just found");
 				slot_data.param_ids.remove(&removed_entry.params);
 				cancels.push(streaming_api::CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None });
 			} else {
@@ -274,13 +275,13 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 			let Some(gathering) = slot_data.in_flight.remove(&stream_id) else { continue };
 			remove_in_flight_param(&mut slot_data.in_flight_by_param, gathering.param_id, stream_id);
 			if gathering.min_dirty.satisfies(gathering.allowed_tick) {
-				if let Some(hold) = slot_data.holds.get_mut(&gathering.param_id).and_then(|e| e.ticks.get_mut(&gathering.allowed_tick))
+				if let Some(hold) = slot_data.holds.get_mut(gathering.param_id).and_then(|e| e.ticks.get_mut(&gathering.allowed_tick))
 					&& hold.stream_id == Some(stream_id)
 				{
 					hold.stream_id = None;
 				}
 				out.push(gathering.param_id, gathering.min_dirty, gathering.parts);
-			} else if let Some(entry) = slot_data.holds.get(&gathering.param_id)
+			} else if let Some(entry) = slot_data.holds.get(gathering.param_id)
 				&& entry.ticks.contains_key(&gathering.allowed_tick)
 			{
 				retry_items.push((gathering.param_id, gathering.allowed_tick));
@@ -290,14 +291,14 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 			let new_ids = {
 				let retry_reqs: SmallVec<[streaming_api::StorageRequestArgs<'_, DT>; 4]> = retry_items.iter()
 					.map(|&(param_id, allowed_tick)| streaming_api::StorageRequestArgs {
-						params: &slot_data.holds[&param_id].params,
+						params: &slot_data.holds[param_id].params,
 						allowed_tick,
 					})
 					.collect();
 				requester.request(slot, &retry_reqs)
 			};
 			for ((_, allowed_tick), (new_id, param_id)) in retry_items.into_iter().zip(new_ids) {
-				if let Some(hold) = slot_data.holds.get_mut(&param_id).and_then(|e| e.ticks.get_mut(&allowed_tick)) {
+				if let Some(hold) = slot_data.holds.get_mut(param_id).and_then(|e| e.ticks.get_mut(&allowed_tick)) {
 					hold.stream_id = Some(new_id);
 				}
 				slot_data.in_flight.insert(new_id, StreamGathering {
@@ -307,7 +308,7 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 					parts: Vec::new(),
 					finished: false,
 				});
-				slot_data.in_flight_by_param.entry(param_id).or_default().push(new_id);
+				slot_data.in_flight_by_param.get_or_default(param_id).push(new_id);
 			}
 		}
 		slot_data.finished_scratch = finished;

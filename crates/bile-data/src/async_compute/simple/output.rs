@@ -17,7 +17,7 @@ use crate::{
 	BileDataSchedule, BileDataSystemSet, CostArgs, DataType, DirtyState, ParamId,
 	cancel_range::in_cancel_range,
 	dyn_system_params::DynSystemParams,
-	param_table::{EntryId, SlotArena},
+	id::{EntryId, IdAllocator, IdMap},
 	simple::api as simple_api,
 };
 use super::super::{
@@ -271,8 +271,9 @@ pub struct SimpleAsyncNode<DT: DataType, Q: NodeQuery, Map, Func, Marker> {
 	func: Option<Func>,
 	slots: Vec<Entity>,
 	events: Vec<SimpleEvent<DT>>,
-	entries: SlotArena<EntryId, SimpleParamEntry<Q, DT>>,
-	by_param: FxHashMap<ParamId, EntryId>,
+	entry_ids: IdAllocator<EntryId>,
+	entries: IdMap<EntryId, SimpleParamEntry<Q, DT>>,
+	by_param: IdMap<ParamId, EntryId>,
 	dep_tracker: Q::Tracker<EntryId>,
 	to_evaluate: Vec<EntryId>,
 	to_pump: Vec<EntryId>,
@@ -636,20 +637,23 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 			for event in events.drain(..) {
 				match event {
 					SimpleEvent::Request(param_id, params, allowed_tick) => {
-						let entry_id = *node.by_param.entry(param_id).or_insert_with(|| {
-							node.entries.insert(SimpleParamEntry::new(param_id, params))
+						let entry_id = *node.by_param.get_or_insert_with(param_id, || {
+							let id = node.entry_ids.alloc();
+							node.entries.insert(id, SimpleParamEntry::new(param_id, params));
+							id
 						});
 						let entry = node.entries.get_mut(entry_id).expect("entry just found/inserted");
 						entry.waiting.insert(allowed_tick);
 						queue_evaluate(entry_id, entry, &mut node.to_evaluate);
 					}
 					SimpleEvent::Cancel(param_id, latest, oldest) => {
-						let Some(&entry_id) = node.by_param.get(&param_id) else { continue };
+						let Some(&entry_id) = node.by_param.get(param_id) else { continue };
 						let Some(entry) = node.entries.get_mut(entry_id) else { continue };
 						entry.cancel(latest, oldest);
 						if !entry.is_active() {
-							node.by_param.remove(&param_id);
+							node.by_param.remove(param_id);
 							let entry = node.entries.remove(entry_id).expect("just found");
+							node.entry_ids.free(entry_id);
 							if let Some(run) = entry.active_run {
 								discard_simple_run(entry_id, run, &mut node.dep_tracker, &mut node.to_release);
 							}
@@ -1083,8 +1087,9 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 				func: Some(func),
 				slots,
 				events: Vec::new(),
-				entries: SlotArena::default(),
-				by_param: FxHashMap::default(),
+				entry_ids: IdAllocator::default(),
+				entries: IdMap::default(),
+				by_param: IdMap::default(),
 				dep_tracker: Default::default(),
 				to_evaluate: Vec::new(),
 				to_pump: Vec::new(),

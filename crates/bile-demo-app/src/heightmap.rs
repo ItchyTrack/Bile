@@ -2,7 +2,7 @@ use std::{collections::{BTreeSet, HashMap}, sync::Arc};
 
 use bevy::{prelude::*, tasks::{block_on, AsyncComputeTaskPool, Task}};
 use bevy_trait_query::RegisterExt;
-use bile_data::{DataType, DirtyState, ParamId, btree_drain, cancel_range::in_cancel_range, simple::{self, api::{CancelArgs, CostArgs, DataDirtier, DataPasser, DirtyDataArgs, FulfillerAPI, RequestArgs, SimpleFulfillerAPI, StoragePassDataArgs}, diff::{BileRegisterDiff, DiffApplyArgs, DiffCostArgs}, storage::BileAddSimpleStorage}};
+use bile_data::{DataType, DirtyState, IdMap, ParamId, btree_drain, cancel_range::in_cancel_range, simple::{self, api::{CancelArgs, CostArgs, DataDirtier, DataPasser, DirtyDataArgs, FulfillerAPI, RequestArgs, SimpleFulfillerAPI, StoragePassDataArgs}, diff::{BileRegisterDiff, DiffApplyArgs, DiffCostArgs}, storage::BileAddSimpleStorage}};
 use bile_tiles::TileKey;
 use fastnoise_lite::{FastNoiseLite, FractalType, NoiseType};
 use smallvec::SmallVec;
@@ -116,7 +116,7 @@ impl DataType for Heightmap {
 struct HeightmapSource {
 	sampler: HeightSampler,
 	live: HashMap<TileKey, (ParamId, BTreeSet<DirtyState>, Option<DirtyState>)>, // the requests it still works on, and the freshest request its last heights were for
-	by_param: HashMap<ParamId, TileKey>,
+	by_param: IdMap<ParamId, TileKey>,
 	tasks: Vec<(TileKey, Task<Heights>, DirtyState)>, // and the state of the heights, older if the tile was edited since
 }
 
@@ -148,13 +148,13 @@ impl SimpleFulfillerAPI<Heightmap> for HeightmapSource {
 
 	fn cancel(&mut self, cancels: &[CancelArgs]) {
 		for &CancelArgs { param_id, latest, oldest } in cancels {
-			let Some(&tile_key) = self.by_param.get(&param_id) else { continue; };
+			let Some(&tile_key) = self.by_param.get(param_id) else { continue; };
 			let Some((_, waiting, used)) = self.live.get_mut(&tile_key) else { continue; };
 			waiting.retain(|&dirty_state| !in_cancel_range(dirty_state, latest, oldest));
 			if used.is_some_and(|used| in_cancel_range(used, latest, oldest)) { *used = None; }
 			if waiting.is_empty() && used.is_none() {
 				self.live.remove(&tile_key);
-				self.by_param.remove(&param_id);
+				self.by_param.remove(param_id);
 				self.tasks.retain(|(task_tile_key, ..)| *task_tile_key != tile_key);
 			}
 		}
@@ -255,7 +255,7 @@ impl Plugin for HeightmapPlugin {
 		noise.set_fractal_type(Some(FractalType::FBm));
 		noise.set_fractal_octaves(Some(5));
 		let sampler = HeightSampler { noise: Arc::new(noise), overrides: Arc::default() };
-		app.world_mut().spawn(HeightmapSource { sampler: sampler.clone(), live: HashMap::new(), by_param: HashMap::new(), tasks: Vec::new() });
+		app.world_mut().spawn(HeightmapSource { sampler: sampler.clone(), live: HashMap::new(), by_param: IdMap::default(), tasks: Vec::new() });
 		app.insert_resource(HeightField { sampler, edited: Vec::new(), raised: HashMap::new() });
 		app.add_simple_storage::<Heightmap>()
 			.register_component_as::<dyn FulfillerAPI<Heightmap>, HeightmapSource>()

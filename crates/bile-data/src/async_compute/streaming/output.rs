@@ -17,7 +17,7 @@ use crate::{
 	BileDataSchedule, BileDataSystemSet, CostArgs, DataType, DirtyState, ParamId,
 	cancel_range::in_cancel_range,
 	dyn_system_params::DynSystemParams,
-	param_table::{EntryId, SlotArena},
+	id::{EntryId, IdAllocator, IdMap},
 	streaming::api as streaming_api,
 };
 use super::super::{
@@ -335,8 +335,9 @@ pub(crate) struct StreamCore<DT: DataType, Q: NodeQuery, Map, Func> {
 	func: Option<Func>,
 	slots: Vec<Entity>,
 	pub(crate) events: Vec<StreamEvent<DT>>,
-	entries: SlotArena<EntryId, StreamParamEntry<Q, DT>>,
-	by_param: FxHashMap<ParamId, EntryId>,
+	entry_ids: IdAllocator<EntryId>,
+	entries: IdMap<EntryId, StreamParamEntry<Q, DT>>,
+	by_param: IdMap<ParamId, EntryId>,
 	dep_tracker: Q::Tracker<EntryId>,
 	to_evaluate: Vec<EntryId>,
 	to_pump: Vec<EntryId>,
@@ -358,8 +359,9 @@ impl<DT: DataType, Q: NodeQuery, Map, Func> StreamCore<DT, Q, Map, Func> {
 			func: Some(func),
 			slots,
 			events: Vec::new(),
-			entries: SlotArena::default(),
-			by_param: FxHashMap::default(),
+			entry_ids: IdAllocator::default(),
+			entries: IdMap::default(),
+			by_param: IdMap::default(),
 			dep_tracker: Default::default(),
 			to_evaluate: Vec::new(),
 			to_pump: Vec::new(),
@@ -699,20 +701,23 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 			for event in events.drain(..) {
 				match event {
 					StreamEvent::Request(stream_id, param_id, params, allowed_tick) => {
-						let entry_id = *core.by_param.entry(param_id).or_insert_with(|| {
-							core.entries.insert(StreamParamEntry::new(param_id, params))
+						let entry_id = *core.by_param.get_or_insert_with(param_id, || {
+							let id = core.entry_ids.alloc();
+							core.entries.insert(id, StreamParamEntry::new(param_id, params));
+							id
 						});
 						let entry = core.entries.get_mut(entry_id).expect("entry just found/inserted");
 						entry.stream.on_request(stream_id, allowed_tick);
 						queue_evaluate(entry_id, entry, &mut core.to_evaluate);
 					}
 					StreamEvent::Cancel(param_id, latest, oldest) => {
-						let Some(&entry_id) = core.by_param.get(&param_id) else { continue };
+						let Some(&entry_id) = core.by_param.get(param_id) else { continue };
 						let Some(entry) = core.entries.get_mut(entry_id) else { continue };
 						entry.stream.on_cancel(latest, oldest);
 						if !entry.stream.is_active() {
-							core.by_param.remove(&param_id);
+							core.by_param.remove(param_id);
 							let entry = core.entries.remove(entry_id).expect("just found");
+							core.entry_ids.free(entry_id);
 							if let Some(run) = entry.active_run {
 								discard_stream_run(entry_id, run, &mut core.dep_tracker, &mut core.to_release);
 							}

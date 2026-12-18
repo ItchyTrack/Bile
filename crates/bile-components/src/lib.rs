@@ -6,7 +6,7 @@ use bevy::{
 };
 use bevy_trait_query::RegisterExt;
 use bile_data::{
-	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId,
+	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, IdMap, ParamId,
 	dyn_system_params::{DynParam, RegisterDynParam},
 	simple::api::{CancelArgs, DirtyDataArgs, DynStorageFulfillerParams, DynStorageRequesterParams, StorageFulfillerAPI, StorageFulfillerParams, StoragePassDataArgs, StorageRequestArgs, StorageRequesterAPI, StorageRequesterParams},
 	simple::storage::{Fulfillers, Fulfilling, MissBatch, Requesters, StorageRequests},
@@ -129,7 +129,7 @@ impl WantCommands for EntityCommands<'_> {
 #[derive(Resource)]
 pub struct ComponentStorage<DT: ComponentData> {
 	entity: Entity, // The resource entity, the storage knows the wants by it
-	entries: FxHashMap<ParamId, Entry<DT>>,
+	entries: IdMap<ParamId, Entry<DT>>,
 	requests: StorageRequests<DT>,
 	moved: FxHashSet<ParamId>,       // the components are updated at the end of the bile update
 	unsatisfied: FxHashSet<ParamId>, // they may want data that is not up to date
@@ -153,7 +153,7 @@ impl<DT: ComponentData> Default for Entry<DT> {
 
 impl<DT: ComponentData> ComponentStorage<DT> {
 	fn get(&self, components: &Query<&DT::Component>, param_id: ParamId) -> Option<(DirtyState, DT::Data)> {
-		let entry = self.entries.get(&param_id)?;
+		let entry = self.entries.get(param_id)?;
 		let (dirty_state, location) = entry.stored.as_ref()?;
 		let data = match location {
 			Location::Column(data) => data.clone(),
@@ -163,13 +163,13 @@ impl<DT: ComponentData> ComponentStorage<DT> {
 	}
 	// The components keep the older data until the new data is up to date
 	fn store(&mut self, param_id: ParamId, dirty_state: DirtyState, data: DT::Data) {
-		self.entries.entry(param_id).or_default().stored = Some((dirty_state, Location::Column(data)));
+		self.entries.get_or_default(param_id).stored = Some((dirty_state, Location::Column(data)));
 		self.moved.insert(param_id);
 		self.unsatisfied.insert(param_id);
 	}
 	fn want(&mut self, params: &DT::Params, entity: Entity) {
 		let param_id = self.requests.intern(params);
-		let entry = self.entries.entry(param_id).or_default();
+		let entry = self.entries.get_or_default(param_id);
 		entry.wanting.insert(entity);
 		// Its request counts right away, so the data is kept if every requester cancels before the Request stage
 		let served = matches!(entry.stored, Some((DirtyState::UpToDate, _))).then_some(DirtyState::UpToDate);
@@ -180,7 +180,7 @@ impl<DT: ComponentData> ComponentStorage<DT> {
 	// `data` is what the component of the entity was
 	fn unwant(&mut self, params: &DT::Params, entity: Entity, data: DT::Data) {
 		let Some(param_id) = self.requests.id(params) else { return; };
-		let Some(entry) = self.entries.get_mut(&param_id) else { return; };
+		let Some(entry) = self.entries.get_mut(param_id) else { return; };
 		entry.wanting.remove(&entity);
 		// The last holder takes the data with it, so it is moved back to the column.
 		if entry.holders.remove(&entity) && entry.holders.is_empty() && let Some((_, location @ Location::Components)) = &mut entry.stored {
@@ -192,8 +192,8 @@ impl<DT: ComponentData> ComponentStorage<DT> {
 	}
 	// Drops the entry if nothing wants or requests it anymore
 	fn release_unused(&mut self, param_id: ParamId) {
-		if self.entries.get(&param_id).is_some_and(|entry| entry.wanting.is_empty()) && !self.requests.is_requested(param_id) {
-			self.entries.remove(&param_id);
+		if self.entries.get(param_id).is_some_and(|entry| entry.wanting.is_empty()) && !self.requests.is_requested(param_id) {
+			self.entries.remove(param_id);
 			self.requests.remove_entry(param_id);
 		}
 	}
@@ -237,7 +237,7 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 			let entries = &self.entries;
 			let storage_requests = &self.requests;
 			misses.push(idx, param_id, request.allowed_tick, || {
-				let entry = entries.get(&param_id)?;
+				let entry = entries.get(param_id)?;
 				let (_, location) = entry.stored.as_ref()?;
 				let data = match location {
 					Location::Column(data) => data.clone(),
@@ -327,7 +327,7 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 				continue;
 			};
 			let existing_tick = batch_ticks.get(&pass.param_id).copied()
-				.or_else(|| self.entries.get(&pass.param_id).and_then(|entry| entry.stored.as_ref()).map(|(stored, _)| *stored));
+				.or_else(|| self.entries.get(pass.param_id).and_then(|entry| entry.stored.as_ref()).map(|(stored, _)| *stored));
 			if existing_tick.is_some_and(|stored| stored > dirty_state) {
 				*pass_slot = None;
 				continue;
@@ -359,7 +359,7 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 	) {
 		let mut deliveries: SmallVec<[(Entity, usize); 8]> = SmallVec::new();
 		for (idx, &DirtyDataArgs { param_id, last_clean_tick, diff }) in dirtied.iter().enumerate() {
-			if !self.requests.has_dirty(param_id, last_clean_tick) && let Some((dirty_state, _)) = self.entries.get_mut(&param_id).and_then(|entry| entry.stored.as_mut()) {
+			if !self.requests.has_dirty(param_id, last_clean_tick) && let Some((dirty_state, _)) = self.entries.get_mut(param_id).and_then(|entry| entry.stored.as_mut()) {
 				*dirty_state = (*dirty_state).min(DirtyState::Dirty { tick: last_clean_tick });
 				self.unsatisfied.insert(param_id);
 			}
@@ -379,7 +379,7 @@ fn cancel_unwanted<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>,
 	let cancels: SmallVec<[CancelArgs; 8]> = std::mem::take(&mut storage.released)
 		.into_iter()
 		// wanted again
-		.filter(|param_id| !storage.entries.get(param_id).is_some_and(|entry| !entry.wanting.is_empty()))
+		.filter(|&param_id| !storage.entries.get(param_id).is_some_and(|entry| !entry.wanting.is_empty()))
 		.map(|param_id| CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None })
 		.collect();
 	if !cancels.is_empty() {
@@ -416,13 +416,13 @@ fn request_again<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, m
 	let mut misses = MissBatch::default();
 	for (param_id, allowed_tick) in storage.requests.take_fell_short() {
 		// Not if the stored data is enough by now, the requesters that wait get that in the PassData stage
-		if storage.entries.get(&param_id).and_then(|entry| entry.stored.as_ref()).is_some_and(|(stored, _)| *stored >= allowed_tick) { continue; }
+		if storage.entries.get(param_id).and_then(|entry| entry.stored.as_ref()).is_some_and(|(stored, _)| *stored >= allowed_tick) { continue; }
 		if !storage.requests.is_waited(param_id, allowed_tick) || storage.requests.is_in_flight(param_id, allowed_tick) { continue; }
 		let idx = misses.param_ids.len();
 		let entries = &storage.entries;
 		let storage_requests = &storage.requests;
 		misses.push(idx, param_id, allowed_tick, || {
-			let entry = entries.get(&param_id)?;
+			let entry = entries.get(param_id)?;
 			let (_, location) = entry.stored.as_ref()?;
 			let data = match location {
 				Location::Column(data) => data.clone(),
@@ -454,7 +454,7 @@ fn request_wanted<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, 
 	let storage = &mut *storage;
 	let params_list: SmallVec<[DT::Params; 8]> = std::mem::take(&mut storage.unsatisfied)
 		.into_iter()
-		.filter(|param_id| storage.entries.get(param_id).is_some_and(|entry| !entry.wanting.is_empty()))
+		.filter(|&param_id| storage.entries.get(param_id).is_some_and(|entry| !entry.wanting.is_empty()))
 		.filter_map(|param_id| storage.requests.params(param_id).cloned())
 		.collect();
 	if params_list.is_empty() { return; }
@@ -490,7 +490,7 @@ fn update_components<DT: ComponentData>(
 ) {
 	let storage = &mut *storage;
 	for param_id in std::mem::take(&mut storage.moved) {
-		let Some(entry) = storage.entries.get_mut(&param_id) else { continue; };
+		let Some(entry) = storage.entries.get_mut(param_id) else { continue; };
 		if entry.wanting.is_empty() { continue; }
 		let (data, entities): (DT::Data, Vec<Entity>) = match &mut entry.stored {
 			Some((DirtyState::UpToDate, location @ Location::Column(_))) => {
@@ -533,7 +533,7 @@ impl AddComponentData for App {
 		self.world_mut().get_resource_or_init::<ComponentDataRegistry>().wants_by_component.entry(component).or_default().push((want, unwant::<DT>));
 		self.insert_resource(ComponentStorage::<DT> {
 			entity: Entity::PLACEHOLDER,
-			entries: FxHashMap::default(),
+			entries: IdMap::default(),
 			requests: StorageRequests::default(),
 			moved: FxHashSet::default(),
 			unsatisfied: FxHashSet::default(),

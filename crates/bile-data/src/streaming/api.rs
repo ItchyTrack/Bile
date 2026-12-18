@@ -5,7 +5,7 @@ use bevy_trait_query::One;
 use smallvec::SmallVec;
 use tracy_client::span;
 
-use crate::{DataType, DirtyState, ParamId, StateTick, dyn_system_params::DynSystemParams, param_table::ArenaId};
+use crate::{ArenaId, DataType, DirtyState, ParamId, StateTick, dyn_system_params::DynSystemParams};
 pub use crate::{CostArgs, StorageRequestArgs};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
