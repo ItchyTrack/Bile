@@ -1,5 +1,3 @@
-use std::collections::hash_map::Entry;
-
 use bile_tiles::{TileKeyMap, TileKeySet};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
