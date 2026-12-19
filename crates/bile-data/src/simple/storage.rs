@@ -11,12 +11,12 @@ use bevy_trait_query::{One, RegisterExt};
 use crate::dyn_system_params::{DynParam, RegisterDynParam};
 use crate::id::IdMap;
 use crate::params::ParamIdAllocator;
-use crate::{cancel_range::{for_each_unheld_range, in_cancel_range}, BileDataSchedule, BileDataSystemSet, CostArgs, DataType, DirtyState, ParamId};
+use crate::{cancel_range::{for_each_unheld_range, in_cancel_range}, BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId};
 use super::api::{
 	StorageRequestArgs, CancelArgs, DirtyDataArgs, DynFulfillerParams, DynRequesterParams, DynStorageFulfillerParams, DynStorageRequesterParams, FulfillerAPI,
-	PassDataArgs, RequestArgs, RequesterAPI, StorageFulfillerAPI, StorageFulfillerParams, StoragePassDataArgs, StorageRequesterAPI, StorageRequesterParams
+	PassDataArgs, CostArgs, RequestArgs, RequesterAPI, StorageFulfillerAPI, StorageFulfillerParams, StoragePassDataArgs, StorageRequesterAPI, StorageRequesterParams
 };
-use super::diff::{DiffCostArgs, DiffFulfillerAPI, DiffRequestArgs, DynDiffFulfillerParams};
+use super::diff as diff_api;
 
 // ============================ Storage Requests ============================
 
@@ -416,7 +416,7 @@ impl<DT: DataType> MissBatch<DT> {
 pub struct Fulfillers<'w, 's, DT: DataType> {
 	params: ParamSet<'w, 's, (
 		(Query<'static, 'static, (Entity, One<&'static mut dyn FulfillerAPI<DT>>)>, DynFulfillerParams<'static, 'static, DT>),
-		(Query<'static, 'static, (Entity, One<&'static mut dyn DiffFulfillerAPI<DT>>)>, DynDiffFulfillerParams<'static, 'static, DT>),
+		(Query<'static, 'static, (Entity, One<&'static mut dyn diff_api::FulfillerAPI<DT>>)>, diff_api::DynFulfillerParams<'static, 'static, DT>),
 	)>,
 }
 
@@ -471,7 +471,7 @@ impl<DT: DataType> Fulfillers<'_, '_, DT> {
 			.collect();
 		let mut best_diff: SmallVec<[Option<(f32, Entity)>; 8]> = smallvec::smallvec![None; stale_indices.len()];
 		if !stale_indices.is_empty() {
-			let diff_cost_args: SmallVec<[DiffCostArgs<'_, DT>; 8]> = stale_indices.iter().map(|&idx| DiffCostArgs {
+			let diff_cost_args: SmallVec<[diff_api::CostArgs<'_, DT>; 8]> = stale_indices.iter().map(|&idx| diff_api::CostArgs {
 				param_id: cost_args[idx].param_id,
 				params: cost_args[idx].params,
 				allowed_tick: cost_args[idx].allowed_tick,
@@ -515,14 +515,14 @@ impl<DT: DataType> Fulfillers<'_, '_, DT> {
 		if !diff_winners.is_empty() {
 			diff_winners.sort_by_key(|(entity, _)| *entity);
 			let (mut diff_fulfillers, mut diff_fulfiller_params) = self.params.p1();
-			let mut diff_requests: SmallVec<[Option<DiffRequestArgs<DT>>; 4]> = SmallVec::new();
+			let mut diff_requests: SmallVec<[Option<diff_api::RequestArgs<DT>>; 4]> = SmallVec::new();
 			for chunk in diff_winners.chunk_by(|a, b| a.0 == b.0) {
 				let entity = chunk[0].0;
 				diff_requests.clear();
 				for &(_, idx) in chunk {
-					let arg = cost_args[idx];
+					let arg = &cost_args[idx];
 					let (data, diffs) = misses.stales[idx].take().expect("diff winner has stale");
-					diff_requests.push(Some(DiffRequestArgs {
+					diff_requests.push(Some(diff_api::RequestArgs {
 						param_id: arg.param_id,
 						params: arg.params.clone(),
 						allowed_tick: arg.allowed_tick,
@@ -546,7 +546,7 @@ impl<DT: DataType> Fulfillers<'_, '_, DT> {
 				let entity = chunk[0].0;
 				reg_requests.clear();
 				reg_requests.extend(chunk.iter().map(|&(_, idx)| {
-					let arg = cost_args[idx];
+					let arg = &cost_args[idx];
 					Some(RequestArgs {
 						param_id: arg.param_id,
 						params: arg.params.clone(),

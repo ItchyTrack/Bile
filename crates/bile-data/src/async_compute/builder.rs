@@ -3,28 +3,12 @@ use std::{any::TypeId, marker::PhantomData};
 use bevy::prelude::*;
 use rustc_hash::FxHashSet;
 
-use crate::{CostArgs, DataType};
+use crate::DataType;
 use super::{
 	param::NodeFunction,
 	query::{Before, During, NodeQuery, QueryBatch, QueryMapper},
 	query_source::QuerySource,
 };
-
-/// Optional cost evaluator for async compute nodes. Defaults to `Some(1.0)`.
-pub struct CostFn<DT: DataType>(Option<Box<dyn Fn(&CostArgs<'_, DT>) -> Option<f32> + Send + Sync>>);
-
-impl<DT: DataType> CostFn<DT> {
-	pub(crate) fn default_cost() -> Self {
-		Self(None)
-	}
-
-	pub(crate) fn eval(&self, request: &CostArgs<'_, DT>) -> Option<f32> {
-		match &self.0 {
-			None => Some(1.0),
-			Some(f) => f(request),
-		}
-	}
-}
 
 /// Boxed parameter mapper created by [`AsyncComputeBuilder::before`].
 pub struct BeforeMap<Params, B: QueryBatch>(Box<dyn Fn(&Params) -> B::Params + Send + Sync>);
@@ -148,7 +132,6 @@ pub trait ComputeTarget: Sized + 'static {
 	fn install<Q, Map, Func, Marker>(
 		app: &mut App,
 		map: Map,
-		cost: CostFn<Self::Data>,
 		func: Func,
 	) where
 		Q: NodeQuery,
@@ -161,7 +144,6 @@ pub trait ComputeTarget: Sized + 'static {
 pub struct AsyncComputeBuilder<'a, Target: ComputeTarget, Map = ()> {
 	app: &'a mut App,
 	map: Map,
-	cost: CostFn<Target::Data>,
 	_marker: PhantomData<fn() -> Target>,
 }
 
@@ -170,7 +152,6 @@ impl<'a, Target: ComputeTarget> AsyncComputeBuilder<'a, Target, ()> {
 		Self {
 			app,
 			map: (),
-			cost: CostFn::default_cost(),
 			_marker: PhantomData,
 		}
 	}
@@ -189,18 +170,8 @@ impl<'a, Target: ComputeTarget, Map> AsyncComputeBuilder<'a, Target, Map> {
 		AsyncComputeBuilder {
 			app: self.app,
 			map: self.map.append(next_map),
-			cost: self.cost,
 			_marker: PhantomData,
 		}
-	}
-
-	/// Sets a custom cost function for fulfilling requests. Defaults to `Some(1.0)`.
-	pub fn cost(
-		mut self,
-		cost: impl Fn(&CostArgs<'_, Target::Data>) -> Option<f32> + Send + Sync + 'static,
-	) -> Self {
-		self.cost = CostFn(Some(Box::new(cost)));
-		self
 	}
 
 	/// Registers the compute function for this node on the [`App`].
@@ -216,7 +187,7 @@ impl<'a, Target: ComputeTarget, Map> AsyncComputeBuilder<'a, Target, Map> {
 			<F::Query as TakeMapper<<Target::Data as DataType>::Params, Map>>::Mapper,
 			F,
 			Marker,
-		>(self.app, mapper, self.cost, func);
+		>(self.app, mapper, func);
 		self.app
 	}
 }

@@ -6,7 +6,7 @@ pub mod query_source;
 pub mod simple;
 pub mod streaming;
 
-pub use builder::{AppendMap, AsyncComputeBuilder, BeforeMap, ComputeTarget, CostFn, TakeMapper};
+pub use builder::{AppendMap, AsyncComputeBuilder, BeforeMap, ComputeTarget, TakeMapper};
 pub use main_thread::{BatchParam, MainThread, MainThreadFuture};
 pub use param::{NodeCtx, NodeFunction, NodeParam, Params};
 pub use query::{Before, During, DuringFuture, DuringQuery, NodeQuery, QueryBatch, QueryMapper};

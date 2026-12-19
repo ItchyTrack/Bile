@@ -4,13 +4,13 @@ use bevy::prelude::*;
 use bevy_trait_query::RegisterExt;
 use bile_components::{AddComponentData, ComponentData, Want, WantCommands};
 use bile_data::{
-	BileDataPlugin, BileDataSchedule, BileDataSystemSet, CostArgs, DataType, DirtyState, IdMap, ParamId,
+	BileDataPlugin, BileDataSchedule, BileDataSystemSet, DataType, DirtyState, IdMap, ParamId,
 	cancel_range::in_cancel_range,
 	dyn_system_params::{DynParam, RegisterDynParam},
 	simple::{
 		self,
 		api as simple_api,
-		diff::{BileRegisterDiff, DiffApplyingNode, DiffApplyArgs, DiffCostArgs},
+		diff::{self as diff_api, BileRegisterDiff, DiffApplyingNode, DiffApplyArgs},
 	},
 	streaming::{
 		api as streaming_api,
@@ -208,7 +208,7 @@ impl DynParam<streaming_api::RequesterParams<NodeBoundsParts>> for MergerRequest
 }
 
 impl simple_api::FulfillerAPI<NodeBoundsData> for LeafNodeBoundsMerger {
-	fn cost(&self, _fulfiller_params: &mut simple_api::DynFulfillerParams<NodeBoundsData>, requests: &[CostArgs<'_, NodeBoundsData>]) -> SmallVec<[Option<f32>; 4]> {
+	fn cost(&self, _fulfiller_params: &mut simple_api::DynFulfillerParams<NodeBoundsData>, requests: &[simple_api::CostArgs<'_, NodeBoundsData>]) -> SmallVec<[Option<f32>; 4]> {
 		smallvec::smallvec![Some(1.0); requests.len()]
 	}
 
@@ -284,7 +284,7 @@ impl simple_api::FulfillerAPI<NodeBoundsData> for LeafNodeBoundsMerger {
 }
 
 impl DiffApplyingNode<NodeBoundsData> for LeafNodeBoundsMerger {
-	fn diff_cost(&self, requests: &[DiffCostArgs<'_, NodeBoundsData>]) -> SmallVec<[Option<f32>; 4]> {
+	fn diff_cost(&self, requests: &[diff_api::CostArgs<'_, NodeBoundsData>]) -> SmallVec<[Option<f32>; 4]> {
 		smallvec::smallvec![Some(0.5); requests.len()]
 	}
 

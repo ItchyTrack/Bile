@@ -6,7 +6,6 @@ use smallvec::SmallVec;
 use tracy_client::span;
 
 use crate::{DataType, DirtyState, ParamId, StateTick, dyn_system_params::DynSystemParams};
-pub use crate::CostArgs;
 
 // ============================ Requester ============================
 
@@ -181,6 +180,12 @@ impl<DT: DataType> Default for FulfillerParams<DT> {
 }
 
 pub type DynFulfillerParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, FulfillerParams<DT>>;
+
+pub struct CostArgs<'a, DT: DataType> {
+	pub param_id: crate::ParamId,
+	pub params: &'a DT::Params,
+	pub allowed_tick: DirtyState,
+}
 
 pub struct RequestArgs<DT: DataType> {
 	pub param_id: ParamId,

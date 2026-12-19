@@ -6,7 +6,6 @@ use smallvec::SmallVec;
 use tracy_client::span;
 
 use crate::{ArenaId, DataType, DirtyState, ParamId, StateTick, dyn_system_params::DynSystemParams};
-pub use crate::CostArgs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StreamId(pub u64);
@@ -225,6 +224,12 @@ pub struct RequestArgs<DT: DataType> {
 	pub stream_id: StreamId,
 	pub param_id: ParamId,
 	pub params: DT::Params,
+	pub allowed_tick: DirtyState,
+}
+
+pub struct CostArgs<'a, DT: DataType> {
+	pub param_id: crate::ParamId,
+	pub params: &'a DT::Params,
 	pub allowed_tick: DirtyState,
 }
 

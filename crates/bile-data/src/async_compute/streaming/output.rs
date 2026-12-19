@@ -14,14 +14,14 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::{
-	BileDataSchedule, BileDataSystemSet, CostArgs, DataType, DirtyState, ParamId,
+	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId,
 	cancel_range::in_cancel_range,
 	dyn_system_params::DynSystemParams,
 	id::{EntryId, IdAllocator, IdMap},
 	streaming::api as streaming_api,
 };
 use super::super::{
-	builder::{AsyncComputeBuilder, ComputeTarget, CostFn, register_node_once},
+	builder::{AsyncComputeBuilder, ComputeTarget, register_node_once},
 	main_thread::BatchParam,
 	param::{NodeCtx, NodeFunction, NodeParam},
 	query::{NodeQuery, QueryMapper},
@@ -330,7 +330,6 @@ pub(crate) struct StreamPendingSpawn<DT: DataType, Q: NodeQuery> {
 
 /// Shared state composed by [`StreamAsyncNode`] and [`GatherAsyncNode`](super::GatherAsyncNode).
 pub(crate) struct StreamCore<DT: DataType, Q: NodeQuery, Map, Func> {
-	pub(crate) cost: CostFn<DT>,
 	map: Map,
 	func: Option<Func>,
 	slots: Vec<Entity>,
@@ -350,11 +349,10 @@ pub(crate) struct StreamCore<DT: DataType, Q: NodeQuery, Map, Func> {
 }
 
 impl<DT: DataType, Q: NodeQuery, Map, Func> StreamCore<DT, Q, Map, Func> {
-	pub(crate) fn new(app: &mut App, map: Map, cost: CostFn<DT>, func: Func) -> Self {
+	pub(crate) fn new(app: &mut App, map: Map, func: Func) -> Self {
 		let mut slots = Vec::new();
 		Q::register_and_spawn_slots::<NodeQueryParams<Q>>(app, &mut slots);
 		Self {
-			cost,
 			map,
 			func: Some(func),
 			slots,
@@ -1123,8 +1121,7 @@ pub struct StreamAsyncNode<DT: DataType, Q: NodeQuery, Map, Func, Marker> {
 	_marker: PhantomData<fn() -> Marker>,
 }
 
-impl<DT, Q, Map, Func, Marker> streaming_api::FulfillerAPI<DT>
-	for StreamAsyncNode<DT, Q, Map, Func, Marker>
+impl<DT, Q, Map, Func, Marker> streaming_api::FulfillerAPI<DT> for StreamAsyncNode<DT, Q, Map, Func, Marker>
 where
 	DT: DataType,
 	Q: NodeQuery,
@@ -1132,9 +1129,10 @@ where
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	fn cost(&self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, requests: &[CostArgs<'_, DT>]) -> SmallVec<[Option<f32>; 4]> {
-		requests.iter().map(|request| self.core.cost.eval(request)).collect()
+	fn cost(&self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, requests: &[streaming_api::CostArgs<'_, DT>]) -> SmallVec<[Option<f32>; 4]> {
+		requests.iter().map(|_| Some(1.0)).collect()
 	}
+
 
 	fn request(&mut self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, requests: &mut [Option<streaming_api::RequestArgs<DT>>]) {
 		for req in requests {
@@ -1272,7 +1270,6 @@ impl<DT: DataType> ComputeTarget for StreamTarget<DT> {
 	fn install<Q, Map, Func, Marker>(
 		app: &mut App,
 		map: Map,
-		cost: CostFn<DT>,
 		func: Func,
 	) where
 		Q: NodeQuery,
@@ -1280,7 +1277,7 @@ impl<DT: DataType> ComputeTarget for StreamTarget<DT> {
 		Marker: 'static,
 		Func: NodeFunction<DT::Params, StreamSender<DT>, Marker, Query = Q>,
 	{
-		let core = StreamCore::<DT, Q, Map, Func>::new(app, map, cost, func);
+		let core = StreamCore::<DT, Q, Map, Func>::new(app, map, func);
 		let _ = Func::SysParam::init_state(app.world_mut());
 		app.world_mut().spawn((
 			Name::new(std::any::type_name::<DT>()),

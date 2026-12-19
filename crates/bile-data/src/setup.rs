@@ -65,18 +65,6 @@ pub trait DataType: 'static {
 	type Diff: Clone + Send + Sync + 'static;
 }
 
-pub struct CostArgs<'a, DT: DataType> {
-	pub param_id: crate::ParamId,
-	pub params: &'a DT::Params,
-	pub allowed_tick: DirtyState,
-}
-
-impl<DT: DataType> Clone for CostArgs<'_, DT> {
-	fn clone(&self) -> Self { *self }
-}
-
-impl<DT: DataType> Copy for CostArgs<'_, DT> {}
-
 #[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BileDataSchedule;
 
