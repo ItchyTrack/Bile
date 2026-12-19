@@ -1,3 +1,5 @@
+// #![warn(missing_docs)]
+
 use std::marker::PhantomData;
 
 use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
@@ -9,24 +11,33 @@ use crate::{DataType, DirtyState, ParamId, StateTick, dyn_system_params::DynSyst
 
 // ============================ Requester ============================
 
+/// The tag struct used to define [`DynStorageRequesterParams`]
 pub struct StorageRequesterParams<DT: DataType>(PhantomData<DT>);
 
 impl<DT: DataType> Default for StorageRequesterParams<DT> {
 	fn default() -> Self { Self(Default::default()) }
 }
 
+/// The [`DynSystemParams`] that the [`StorageRequesterAPI`] impl needs.
 pub type DynStorageRequesterParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, StorageRequesterParams<DT>>;
 
+/// The args passed to [`StorageRequesterAPI`] to make requests for data.
 pub struct StorageRequestArgs<'a, DT: DataType> {
+	/// Identifies which data is wanted.
 	pub params: &'a DT::Params,
+	/// Oldest allowed dirty state that would satisfy the request.
 	pub allowed_tick: DirtyState,
 }
 
+/// The args passed to [`StorageRequesterAPI`] to cancel requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CancelArgs {
+	/// Id of the Requested Params that should be canceled
 	pub param_id: ParamId,
+	/// What is the lastest request dirty state that should be cancelled.
 	pub latest: DirtyState,
-	pub oldest: Option<u64>, // None if everything before latest
+	/// The oldest data that should be cancelled. None if everything before latest.
+	pub oldest: Option<u64>,
 }
 
 #[bevy_trait_query::queryable]
@@ -62,12 +73,14 @@ impl<DT: DataType> Requester<'_, '_, DT> {
 	}
 }
 
+/// The tag struct used to define [`DynRequesterParams`]
 pub struct RequesterParams<DT: DataType>(PhantomData<DT>);
 
 impl<DT: DataType> Default for RequesterParams<DT> {
 	fn default() -> Self { Self(Default::default()) }
 }
 
+/// The [`DynSystemParams`] that the [`RequesterAPI`] impl needs.
 pub type DynRequesterParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, RequesterParams<DT>>;
 
 pub struct PassDataArgs<'a, DT: DataType> {
@@ -113,12 +126,14 @@ impl<DT: DataType, T: SimpleRequesterAPI<DT>> RequesterAPI<DT> for T {
 
 // ============================ Fulfiller ============================
 
+/// The tag struct used to define [`DynStorageFulfillerParams`]
 pub struct StorageFulfillerParams<DT: DataType>(PhantomData<DT>);
 
 impl<DT: DataType> Default for StorageFulfillerParams<DT> {
 	fn default() -> Self { Self(Default::default()) }
 }
 
+/// The [`DynSystemParams`] that the [`StorageFulfillerAPI`] impl needs.
 pub type DynStorageFulfillerParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, StorageFulfillerParams<DT>>;
 
 pub struct StoragePassDataArgs<DT: DataType> {
@@ -173,20 +188,24 @@ impl<DT: DataType> DataDirtier<'_, '_, DT> {
 	}
 }
 
+/// The tag struct used to define [`DynFulfillerParams`]
 pub struct FulfillerParams<DT: DataType>(PhantomData<DT>);
 
 impl<DT: DataType> Default for FulfillerParams<DT> {
 	fn default() -> Self { Self(Default::default()) }
 }
 
+/// The [`DynSystemParams`] that the [`RequestArgs`] impl needs.
 pub type DynFulfillerParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, FulfillerParams<DT>>;
 
+/// The args for a single cost query in [`FulfillerAPI::cost`].
 pub struct CostArgs<'a, DT: DataType> {
 	pub param_id: crate::ParamId,
 	pub params: &'a DT::Params,
 	pub allowed_tick: DirtyState,
 }
 
+/// The args for a single cost query in [`FulfillerAPI::request`].
 pub struct RequestArgs<DT: DataType> {
 	pub param_id: ParamId,
 	pub params: DT::Params,

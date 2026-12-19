@@ -1,3 +1,5 @@
+// #![warn(missing_docs)]
+
 use std::marker::PhantomData;
 
 use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
