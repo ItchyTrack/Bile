@@ -7,13 +7,16 @@ use smallvec::SmallVec;
 use tracy_client::span;
 
 use crate::{
-	CostArgs, DataType, DirtyState, ParamId, StorageRequestArgs,
+	CostArgs, DataType, DirtyState, ParamId,
 	cancel_range::{for_each_unheld_range, in_cancel_range},
 	dyn_system_params::{DynParam, RegisterDynParam},
 	id::{IdAllocator, IdMap},
 	params::ParamIdAllocator,
 };
-use super::api::{CancelArgs, DirtyDataArgs, DynFulfillerParams, DynRequesterParams, DynStorageFulfillerParams, DynStorageRequesterParams, FinishArgs, FulfillerAPI, PushArgs, RequesterAPI, StorageFulfillerAPI, StorageFulfillerParams, StoragePushArgs, StorageRequesterAPI, StorageRequesterParams, StreamId, StreamRequestArgs};
+use super::api::{
+	StorageRequestArgs, CancelArgs, DirtyDataArgs, DynFulfillerParams, DynRequesterParams, DynStorageFulfillerParams, DynStorageRequesterParams, FinishArgs, FulfillerAPI,
+	PushArgs, RequesterAPI, StorageFulfillerAPI, StorageFulfillerParams, StoragePushArgs, StorageRequesterAPI, StorageRequesterParams, StreamId, RequestArgs
+};
 
 // ============================ Streaming Storage ============================
 
@@ -123,13 +126,13 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 			(entity, i)
 		}).collect();
 		by_fulfiller.sort_unstable_by_key(|&(entity, idx)| (entity, idx));
-		let mut send_batch: SmallVec<[Option<StreamRequestArgs<DT>>; 8]> = SmallVec::new();
+		let mut send_batch: SmallVec<[Option<RequestArgs<DT>>; 8]> = SmallVec::new();
 		for group in by_fulfiller.chunk_by(|a, b| a.0 == b.0) {
 			let entity = group[0].0;
 			send_batch.clear();
 			send_batch.extend(group.iter().map(|&(_, i)| {
 				let (stream_id, param_id, allowed_tick) = misses[i];
-				Some(StreamRequestArgs {
+				Some(RequestArgs {
 					stream_id,
 					param_id,
 					params: cost_args[i].params.clone(),

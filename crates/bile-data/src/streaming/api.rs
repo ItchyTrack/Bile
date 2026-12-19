@@ -6,7 +6,7 @@ use smallvec::SmallVec;
 use tracy_client::span;
 
 use crate::{ArenaId, DataType, DirtyState, ParamId, StateTick, dyn_system_params::DynSystemParams};
-pub use crate::{CostArgs, StorageRequestArgs};
+pub use crate::CostArgs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StreamId(pub u64);
@@ -38,6 +38,11 @@ impl<DT: DataType> Default for StorageRequesterParams<DT> {
 }
 
 pub type DynStorageRequesterParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, StorageRequesterParams<DT>>;
+
+pub struct StorageRequestArgs<'a, DT: DataType> {
+	pub params: &'a DT::Params,
+	pub allowed_tick: DirtyState,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CancelArgs {
@@ -216,7 +221,7 @@ impl<DT: DataType> Default for FulfillerParams<DT> {
 
 pub type DynFulfillerParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, FulfillerParams<DT>>;
 
-pub struct StreamRequestArgs<DT: DataType> {
+pub struct RequestArgs<DT: DataType> {
 	pub stream_id: StreamId,
 	pub param_id: ParamId,
 	pub params: DT::Params,
@@ -233,7 +238,7 @@ pub trait FulfillerAPI<DT: DataType> {
 	fn request(
 		&mut self,
 		fulfiller_params: &mut DynFulfillerParams<DT>,
-		requests: &mut [Option<StreamRequestArgs<DT>>],
+		requests: &mut [Option<RequestArgs<DT>>],
 	);
 	fn cancel(
 		&mut self,

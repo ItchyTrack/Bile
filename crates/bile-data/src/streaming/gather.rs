@@ -8,14 +8,14 @@ use smallvec::SmallVec;
 use tracy_client::span;
 
 use crate::{CostArgs, DataType, DirtyState, ParamId, StateTick, cancel_range::in_cancel_range, dyn_system_params::{DynParam, RegisterDynParam}, id::IdMap};
-use super::api::{CancelArgs, DirtyDataArgs, DynFulfillerParams, DynStorageFulfillerParams, FulfillerAPI, FulfillerParams, StorageFulfillerAPI, StoragePushArgs, StreamId, StreamRequestArgs};
+use super::api::{CancelArgs, DirtyDataArgs, DynFulfillerParams, DynStorageFulfillerParams, FulfillerAPI, FulfillerParams, StorageFulfillerAPI, StoragePushArgs, StreamId, RequestArgs};
 
 // ============================ Producing API ============================
 
 // A node produces a part of the data
 #[bevy_trait_query::queryable]
 pub trait ProducingNodeAPI<DT: DataType> {
-	fn request(&mut self, requests: &[StreamRequestArgs<DT>]);
+	fn request(&mut self, requests: &[RequestArgs<DT>]);
 	fn cancel(&mut self, cancels: &[CancelArgs]);
 }
 
@@ -78,10 +78,10 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 	fn request(
 		&mut self,
 		fulfiller_params: &mut DynFulfillerParams<DT>,
-		requests: &mut [Option<StreamRequestArgs<DT>>],
+		requests: &mut [Option<RequestArgs<DT>>],
 	) {
 		let _zone = span!("streaming::GatherFulfiller::request");
-		let mut batch: SmallVec<[StreamRequestArgs<DT>; 8]> = SmallVec::new();
+		let mut batch: SmallVec<[RequestArgs<DT>; 8]> = SmallVec::new();
 		for req in requests {
 			let Some(req) = req.take() else { continue; };
 			batch.push(req);
@@ -93,7 +93,7 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 			node.request(&batch);
 			entities.push(entity);
 		}
-		for StreamRequestArgs { stream_id, param_id, allowed_tick, .. } in batch {
+		for RequestArgs { stream_id, param_id, allowed_tick, .. } in batch {
 			let nodes = entities.iter().map(|&entity| (entity, true)).collect();
 			self.streams.insert(stream_id, GatherStream {
 				allowed_tick,

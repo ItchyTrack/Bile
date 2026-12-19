@@ -35,7 +35,7 @@ where
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	fn request(&mut self, requests: &[streaming_api::StreamRequestArgs<DT>]) {
+	fn request(&mut self, requests: &[streaming_api::RequestArgs<DT>]) {
 		for req in requests {
 			self.core.events.push(StreamEvent::Request(req.stream_id, req.param_id, req.params.clone(), req.allowed_tick));
 		}

@@ -1136,9 +1136,9 @@ where
 		requests.iter().map(|request| self.core.cost.eval(request)).collect()
 	}
 
-	fn request(&mut self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, requests: &mut [Option<streaming_api::StreamRequestArgs<DT>>]) {
+	fn request(&mut self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, requests: &mut [Option<streaming_api::RequestArgs<DT>>]) {
 		for req in requests {
-			let Some(streaming_api::StreamRequestArgs { stream_id, param_id, params, allowed_tick }) = req.take() else { continue };
+			let Some(streaming_api::RequestArgs { stream_id, param_id, params, allowed_tick }) = req.take() else { continue };
 			self.core.events.push(StreamEvent::Request(stream_id, param_id, params, allowed_tick));
 		}
 	}

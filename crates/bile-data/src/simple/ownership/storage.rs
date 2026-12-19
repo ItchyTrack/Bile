@@ -6,13 +6,13 @@ use smallvec::SmallVec;
 use tracy_client::span;
 
 use crate::{
-	BileDataSchedule, BileDataSystemSet, CostArgs, DataType, DirtyState, ParamId, StorageRequestArgs,
+	BileDataSchedule, BileDataSystemSet, CostArgs, DataType, DirtyState, ParamId,
 	dyn_system_params::{DynParam, RegisterDynParam},
 	id::IdMap,
 };
 use super::super::{
 	api::{
-		CancelArgs, DirtyDataArgs, DynFulfillerParams, DynStorageFulfillerParams,
+		StorageRequestArgs, CancelArgs, DirtyDataArgs, DynFulfillerParams, DynStorageFulfillerParams,
 		DynStorageRequesterParams, FulfillerAPI, RequestArgs, StorageFulfillerAPI,
 		StorageFulfillerParams, StoragePassDataArgs, StorageRequesterAPI, StorageRequesterParams,
 	},
