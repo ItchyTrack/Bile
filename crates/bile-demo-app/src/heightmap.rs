@@ -2,7 +2,13 @@ use std::{collections::{BTreeSet, HashMap}, sync::Arc};
 
 use bevy::{prelude::*, tasks::{block_on, AsyncComputeTaskPool, Task}};
 use bevy_trait_query::RegisterExt;
-use bile_data::{DataType, DirtyState, IdMap, ParamId, btree_drain, cancel_range::in_cancel_range, simple::{self, api::{CancelArgs, CostArgs, DataDirtier, DataPasser, DirtyDataArgs, FulfillerAPI, RequestArgs, SimpleFulfillerAPI, StoragePassDataArgs}, diff::{BileRegisterDiff, DiffApplyArgs, DiffCostArgs}, storage::BileAddSimpleStorage}};
+use bile_data::{DataType, DirtyState, IdMap, ParamId, btree_drain, cancel_range::in_cancel_range};
+use bile_data::simple::{
+	self,
+	api::{CancelArgs, CostArgs, DataDirtier, DataPasser, DirtyDataArgs, FulfillerAPI, RequestArgs, SimpleFulfillerAPI, StoragePassDataArgs},
+	storage::BileAddSimpleStorage,
+	diff::{self as diff_api, BileRegisterDiff, DiffApplyArgs},
+};
 use bile_tiles::TileKey;
 use fastnoise_lite::{FastNoiseLite, FractalType, NoiseType};
 use smallvec::SmallVec;
@@ -162,7 +168,7 @@ impl SimpleFulfillerAPI<Heightmap> for HeightmapSource {
 }
 
 impl simple::diff::DiffApplyingNode<Heightmap> for HeightmapSource {
-	fn diff_cost(&self, requests: &[DiffCostArgs<'_, Heightmap>]) -> SmallVec<[Option<f32>; 4]> {
+	fn diff_cost(&self, requests: &[diff_api::CostArgs<'_, Heightmap>]) -> SmallVec<[Option<f32>; 4]> {
 		smallvec::smallvec![Some(0.5); requests.len()]
 	}
 

@@ -8,7 +8,7 @@ use crate::{
 	streaming::{api as streaming_api, gather::{self, BileRegisterGather}},
 };
 use super::super::{
-	builder::{AsyncComputeBuilder, ComputeTarget, CostFn, register_node_once},
+	builder::{AsyncComputeBuilder, ComputeTarget, register_node_once},
 	main_thread::BatchParam,
 	param::NodeFunction,
 	query::{NodeQuery, QueryMapper},
@@ -185,7 +185,6 @@ impl<DT: DataType> ComputeTarget for GatherTarget<DT> {
 	fn install<Q, Map, Func, Marker>(
 		app: &mut App,
 		map: Map,
-		cost: CostFn<DT>,
 		func: Func,
 	) where
 		Q: NodeQuery,
@@ -193,7 +192,7 @@ impl<DT: DataType> ComputeTarget for GatherTarget<DT> {
 		Marker: 'static,
 		Func: NodeFunction<DT::Params, StreamSender<DT>, Marker, Query = Q>,
 	{
-		let core = StreamCore::<DT, Q, Map, Func>::new(app, map, cost, func);
+		let core = StreamCore::<DT, Q, Map, Func>::new(app, map, func);
 		let _ = Func::SysParam::init_state(app.world_mut());
 		app.world_mut().spawn((
 			Name::new(std::any::type_name::<DT>()),

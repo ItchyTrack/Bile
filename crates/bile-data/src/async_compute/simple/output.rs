@@ -14,14 +14,14 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::{
-	BileDataSchedule, BileDataSystemSet, CostArgs, DataType, DirtyState, ParamId,
+	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId,
 	cancel_range::in_cancel_range,
 	dyn_system_params::DynSystemParams,
 	id::{EntryId, IdAllocator, IdMap},
 	simple::api as simple_api,
 };
 use super::super::{
-	builder::{AsyncComputeBuilder, ComputeTarget, CostFn, register_node_once},
+	builder::{AsyncComputeBuilder, ComputeTarget, register_node_once},
 	main_thread::BatchParam,
 	param::{NodeCtx, NodeFunction, NodeParam},
 	query::{NodeQuery, QueryMapper},
@@ -266,7 +266,6 @@ struct SimplePendingSpawn<DT: DataType, Q: NodeQuery> {
 
 #[derive(Component)]
 pub struct SimpleAsyncNode<DT: DataType, Q: NodeQuery, Map, Func, Marker> {
-	cost: CostFn<DT>,
 	map: Map,
 	func: Option<Func>,
 	slots: Vec<Entity>,
@@ -347,8 +346,8 @@ where
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	fn cost(&self, requests: &[CostArgs<'_, DT>]) -> SmallVec<[Option<f32>; 4]> {
-		requests.iter().map(|request| self.cost.eval(request)).collect()
+	fn cost(&self, requests: &[simple_api::CostArgs<'_, DT>]) -> SmallVec<[Option<f32>; 4]> {
+		requests.iter().map(|_| Some(1.0)).collect()
 	}
 
 	fn request(&mut self, requests: &mut [Option<simple_api::RequestArgs<DT>>]) {
@@ -1068,7 +1067,6 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 	fn install<Q, Map, Func, Marker>(
 		app: &mut App,
 		map: Map,
-		cost: CostFn<DT>,
 		func: Func,
 	) where
 		Q: NodeQuery,
@@ -1082,7 +1080,6 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 		app.world_mut().spawn((
 			Name::new(std::any::type_name::<DT>()),
 			SimpleAsyncNode::<DT, Q, Map, Func, Marker> {
-				cost,
 				map,
 				func: Some(func),
 				slots,

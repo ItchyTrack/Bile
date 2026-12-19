@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 use tracy_client::span;
 
 use crate::{
-	CostArgs, DataType, DirtyState, ParamId,
+	DataType, DirtyState, ParamId,
 	cancel_range::{for_each_unheld_range, in_cancel_range},
 	dyn_system_params::{DynParam, RegisterDynParam},
 	id::{IdAllocator, IdMap},
@@ -15,7 +15,7 @@ use crate::{
 };
 use super::api::{
 	StorageRequestArgs, CancelArgs, DirtyDataArgs, DynFulfillerParams, DynRequesterParams, DynStorageFulfillerParams, DynStorageRequesterParams, FinishArgs, FulfillerAPI,
-	PushArgs, RequesterAPI, StorageFulfillerAPI, StorageFulfillerParams, StoragePushArgs, StorageRequesterAPI, StorageRequesterParams, StreamId, RequestArgs
+	PushArgs, RequesterAPI, StorageFulfillerAPI, StorageFulfillerParams, StoragePushArgs, StorageRequesterAPI, StorageRequesterParams, StreamId, CostArgs, RequestArgs
 };
 
 // ============================ Streaming Storage ============================
