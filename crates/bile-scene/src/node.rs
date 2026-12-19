@@ -4,16 +4,16 @@ use bevy::prelude::*;
 use bevy_trait_query::RegisterExt;
 use bile_components::{AddComponentData, ComponentData, Want, WantCommands};
 use bile_data::{
-	BileDataPlugin, BileDataSchedule, BileDataSystemSet, CostArgs, DataType, DirtyState, IdMap, ParamId, StorageRequestArgs,
+	BileDataPlugin, BileDataSchedule, BileDataSystemSet, CostArgs, DataType, DirtyState, IdMap, ParamId,
 	cancel_range::in_cancel_range,
 	dyn_system_params::{DynParam, RegisterDynParam},
 	simple::{
 		self,
-		api::{CancelArgs as SimpleCancelArgs, DynFulfillerParams, FulfillerAPI, FulfillerParams, RequestArgs, StoragePassDataArgs},
+		api as simple_api,
 		diff::{BileRegisterDiff, DiffApplyingNode, DiffApplyArgs, DiffCostArgs},
 	},
 	streaming::{
-		api::{CancelArgs as StreamingCancelArgs, DirtyDataArgs as StreamingDirtyDataArgs, DynRequesterParams, FinishArgs, PushArgs, Requester, RequesterAPI, RequesterParams, StreamId, StreamRequestArgs},
+		api as streaming_api,
 		gather::{self, BileRegisterGather, GatherFinishArgs, ProducingNodeAPI},
 		storage::BileAddStreamingStorage,
 	},
@@ -124,17 +124,17 @@ impl ComponentData for NodeBoundsData {
 
 #[derive(Component, Default)]
 struct EmptyNodeBoundsProducer {
-	pending: Vec<(StreamId, ParamId, DirtyState)>,
+	pending: Vec<(streaming_api::StreamId, ParamId, DirtyState)>,
 }
 
 impl ProducingNodeAPI<NodeBoundsParts> for EmptyNodeBoundsProducer {
-	fn request(&mut self, requests: &[StreamRequestArgs<NodeBoundsParts>]) {
+	fn request(&mut self, requests: &[streaming_api::RequestArgs<NodeBoundsParts>]) {
 		for req in requests {
 			self.pending.push((req.stream_id, req.param_id, req.allowed_tick));
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[StreamingCancelArgs]) {
+	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
 		for cancel in cancels {
 			self.pending.retain(|&(_, pending_param_id, allowed)| pending_param_id != cancel.param_id || !in_cancel_range(allowed, cancel.latest, cancel.oldest));
 		}
@@ -155,7 +155,7 @@ fn pass_empty_node_bounds_parts(
 }
 
 struct PartGathering {
-	stream: StreamId,
+	stream: streaming_api::StreamId,
 	parts_param_id: ParamId,
 	merged: Option<NonZeroRegion>,
 	stale: bool,
@@ -190,13 +190,13 @@ impl LeafNodeBoundsMerger {
 
 struct MergerFulfillerParams;
 
-impl DynParam<FulfillerParams<NodeBoundsData>> for MergerFulfillerParams {
-	type Param = Requester<'static, 'static, NodeBoundsParts>;
+impl DynParam<simple_api::FulfillerParams<NodeBoundsData>> for MergerFulfillerParams {
+	type Param = streaming_api::Requester<'static, 'static, NodeBoundsParts>;
 }
 
 struct MergerRequesterParams;
 
-impl DynParam<RequesterParams<NodeBoundsParts>> for MergerRequesterParams {
+impl DynParam<streaming_api::RequesterParams<NodeBoundsParts>> for MergerRequesterParams {
 	type Param = ParamSet<
 		'static,
 		'static,
@@ -207,16 +207,16 @@ impl DynParam<RequesterParams<NodeBoundsParts>> for MergerRequesterParams {
 	>;
 }
 
-impl FulfillerAPI<NodeBoundsData> for LeafNodeBoundsMerger {
-	fn cost(&self, _fulfiller_params: &mut DynFulfillerParams<NodeBoundsData>, requests: &[CostArgs<'_, NodeBoundsData>]) -> SmallVec<[Option<f32>; 4]> {
+impl simple_api::FulfillerAPI<NodeBoundsData> for LeafNodeBoundsMerger {
+	fn cost(&self, _fulfiller_params: &mut simple_api::DynFulfillerParams<NodeBoundsData>, requests: &[CostArgs<'_, NodeBoundsData>]) -> SmallVec<[Option<f32>; 4]> {
 		smallvec::smallvec![Some(1.0); requests.len()]
 	}
 
-	fn request(&mut self, fulfiller_params: &mut DynFulfillerParams<NodeBoundsData>, requests: &mut [Option<RequestArgs<NodeBoundsData>>]) {
+	fn request(&mut self, fulfiller_params: &mut simple_api::DynFulfillerParams<NodeBoundsData>, requests: &mut [Option<simple_api::RequestArgs<NodeBoundsData>>]) {
 		let mut cancelled: SmallVec<[ParamId; 8]> = SmallVec::new();
 		let mut to_request: SmallVec<[SceneNodeId; 8]> = SmallVec::new();
 		for request in requests {
-			let Some(RequestArgs { param_id: data_param_id, params: id, allowed_tick }) = request.take() else { continue };
+			let Some(simple_api::RequestArgs { param_id: data_param_id, params: id, allowed_tick }) = request.take() else { continue };
 			if let Some(prev) = self.data_param_ids.insert(id, data_param_id) && prev != data_param_id {
 				self.data_by_param.remove(prev);
 			}
@@ -231,15 +231,15 @@ impl FulfillerAPI<NodeBoundsData> for LeafNodeBoundsMerger {
 		if to_request.is_empty() && cancelled.is_empty() { return; }
 		let mut requester = fulfiller_params.get::<MergerFulfillerParams>();
 		if !cancelled.is_empty() {
-			let cancel_args: SmallVec<[StreamingCancelArgs; 8]> = cancelled.iter()
-				.map(|&param_id| StreamingCancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None })
+			let cancel_args: SmallVec<[streaming_api::CancelArgs; 8]> = cancelled.iter()
+				.map(|&param_id| streaming_api::CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None })
 				.collect();
 			requester.cancel(self.self_entity, &cancel_args);
 		}
 		if !to_request.is_empty() {
 			let streams = {
-				let req_args: SmallVec<[StorageRequestArgs<'_, NodeBoundsParts>; 8]> = to_request.iter()
-					.map(|id| StorageRequestArgs { params: id, allowed_tick: DirtyState::UpToDate })
+				let req_args: SmallVec<[streaming_api::StorageRequestArgs<'_, NodeBoundsParts>; 8]> = to_request.iter()
+					.map(|id| streaming_api::StorageRequestArgs { params: id, allowed_tick: DirtyState::UpToDate })
 					.collect();
 				requester.request(self.self_entity, &req_args)
 			};
@@ -257,9 +257,9 @@ impl FulfillerAPI<NodeBoundsData> for LeafNodeBoundsMerger {
 		}
 	}
 
-	fn cancel(&mut self, fulfiller_params: &mut DynFulfillerParams<NodeBoundsData>, cancels: &[SimpleCancelArgs]) {
+	fn cancel(&mut self, fulfiller_params: &mut simple_api::DynFulfillerParams<NodeBoundsData>, cancels: &[simple_api::CancelArgs]) {
 		let mut cancelled: SmallVec<[ParamId; 8]> = SmallVec::new();
-		for &SimpleCancelArgs { param_id: data_param_id, latest, oldest } in cancels {
+		for &simple_api::CancelArgs { param_id: data_param_id, latest, oldest } in cancels {
 			let Some(&id) = self.data_by_param.get(data_param_id) else { continue; };
 			if self.wanted.get(&id).is_some_and(|&allowed| in_cancel_range(allowed, latest, oldest)) {
 				self.wanted.remove(&id);
@@ -275,8 +275,8 @@ impl FulfillerAPI<NodeBoundsData> for LeafNodeBoundsMerger {
 			}
 		}
 		if !cancelled.is_empty() {
-			let cancel_args: SmallVec<[StreamingCancelArgs; 8]> = cancelled.iter()
-				.map(|&param_id| StreamingCancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None })
+			let cancel_args: SmallVec<[streaming_api::CancelArgs; 8]> = cancelled.iter()
+				.map(|&param_id| streaming_api::CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None })
 				.collect();
 			fulfiller_params.get::<MergerFulfillerParams>().cancel(self.self_entity, &cancel_args);
 		}
@@ -307,14 +307,14 @@ impl DiffApplyingNode<NodeBoundsData> for LeafNodeBoundsMerger {
 	}
 }
 
-impl RequesterAPI<NodeBoundsParts> for LeafNodeBoundsMerger {
+impl streaming_api::RequesterAPI<NodeBoundsParts> for LeafNodeBoundsMerger {
 	fn push(
 		&mut self,
-		_requester_params: &mut DynRequesterParams<NodeBoundsParts>,
-		pushes: &mut [Option<PushArgs<NodeBoundsParts>>],
+		_requester_params: &mut streaming_api::DynRequesterParams<NodeBoundsParts>,
+		pushes: &mut [Option<streaming_api::PushArgs<NodeBoundsParts>>],
 	) {
 		for push in pushes {
-			let Some(PushArgs { stream_id, param_id: parts_param_id, dirty_state, data: region }) = push.take() else { continue };
+			let Some(streaming_api::PushArgs { stream_id, param_id: parts_param_id, dirty_state, data: region }) = push.take() else { continue };
 			let Some(&id) = self.parts_by_param.get(parts_param_id) else { continue };
 			let Some(gathering) = self.gathering.get_mut(&id).filter(|g| g.stream == stream_id && !g.finished) else { continue };
 			gathering.stale |= dirty_state != DirtyState::UpToDate;
@@ -325,9 +325,9 @@ impl RequesterAPI<NodeBoundsParts> for LeafNodeBoundsMerger {
 		}
 	}
 
-	fn finish(&mut self, requester_params: &mut DynRequesterParams<NodeBoundsParts>, finishes: &[FinishArgs]) {
+	fn finish(&mut self, requester_params: &mut streaming_api::DynRequesterParams<NodeBoundsParts>, finishes: &[streaming_api::FinishArgs]) {
 		let mut finished_data: SmallVec<[(ParamId, Option<NodeBounds>); 8]> = SmallVec::new();
-		for &FinishArgs { stream_id, param_id: parts_param_id } in finishes {
+		for &streaming_api::FinishArgs { stream_id, param_id: parts_param_id } in finishes {
 			let Some(&id) = self.parts_by_param.get(parts_param_id) else { continue };
 			let Some(gathering) = self.gathering.get_mut(&id).filter(|g| g.stream == stream_id && !g.finished) else { continue };
 			gathering.finished = true;
@@ -344,8 +344,8 @@ impl RequesterAPI<NodeBoundsParts> for LeafNodeBoundsMerger {
 			}
 		}
 		if !finished_data.is_empty() {
-			let mut passes: SmallVec<[Option<StoragePassDataArgs<NodeBoundsData>>; 8]> = finished_data.into_iter()
-				.map(|(param_id, data)| Some(StoragePassDataArgs {
+			let mut passes: SmallVec<[Option<simple_api::StoragePassDataArgs<NodeBoundsData>>; 8]> = finished_data.into_iter()
+				.map(|(param_id, data)| Some(simple_api::StoragePassDataArgs {
 					fulfiller: self.self_entity,
 					param_id,
 					dirty_state: DirtyState::UpToDate,
@@ -358,11 +358,11 @@ impl RequesterAPI<NodeBoundsParts> for LeafNodeBoundsMerger {
 
 	fn dirty_data(
 		&mut self,
-		requester_params: &mut DynRequesterParams<NodeBoundsParts>,
-		dirtied: &[StreamingDirtyDataArgs<'_, NodeBoundsParts>],
+		requester_params: &mut streaming_api::DynRequesterParams<NodeBoundsParts>,
+		dirtied: &[streaming_api::DirtyDataArgs<'_, NodeBoundsParts>],
 	) {
 		let mut to_dirty: SmallVec<[simple::api::DirtyDataArgs<'_, NodeBoundsData>; 8]> = SmallVec::new();
-		for &StreamingDirtyDataArgs { param_id: parts_param_id, last_clean_tick, diff } in dirtied {
+		for &streaming_api::DirtyDataArgs { param_id: parts_param_id, last_clean_tick, diff } in dirtied {
 			let Some(&id) = self.parts_by_param.get(parts_param_id) else { continue };
 			let Some(gathering) = self.gathering.get_mut(&id) else { continue };
 			if gathering.delivered {
@@ -384,7 +384,7 @@ impl RequesterAPI<NodeBoundsParts> for LeafNodeBoundsMerger {
 
 fn restart_stale_leaf_bounds(
 	merger: Single<&mut LeafNodeBoundsMerger>,
-	mut requester: Requester<NodeBoundsParts>,
+	mut requester: streaming_api::Requester<NodeBoundsParts>,
 ) {
 	let mut merger = merger.into_inner();
 	let needs_restart = std::mem::take(&mut merger.needs_restart);
@@ -400,15 +400,15 @@ fn restart_stale_leaf_bounds(
 		to_request.push(id);
 	}
 	if !cancelled.is_empty() {
-		let cancel_args: SmallVec<[StreamingCancelArgs; 8]> = cancelled.iter()
-			.map(|&param_id| StreamingCancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None })
+		let cancel_args: SmallVec<[streaming_api::CancelArgs; 8]> = cancelled.iter()
+			.map(|&param_id| streaming_api::CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None })
 			.collect();
 		requester.cancel(merger.self_entity, &cancel_args);
 	}
 	if !to_request.is_empty() {
 		let streams = {
-			let req_args: SmallVec<[StorageRequestArgs<'_, NodeBoundsParts>; 8]> = to_request.iter()
-				.map(|id| StorageRequestArgs { params: id, allowed_tick: DirtyState::UpToDate })
+			let req_args: SmallVec<[streaming_api::StorageRequestArgs<'_, NodeBoundsParts>; 8]> = to_request.iter()
+				.map(|id| streaming_api::StorageRequestArgs { params: id, allowed_tick: DirtyState::UpToDate })
 				.collect();
 			requester.request(merger.self_entity, &req_args)
 		};
@@ -469,11 +469,11 @@ impl Plugin for SceneNodePlugin {
 			.add_streaming_storage::<NodeBoundsParts>()
 			.add_component_data::<NodeBoundsData>()
 			.register_producer_gather::<NodeBoundsParts, EmptyNodeBoundsProducer>()
-			.register_component_as::<dyn FulfillerAPI<NodeBoundsData>, LeafNodeBoundsMerger>()
-			.register_component_as::<dyn RequesterAPI<NodeBoundsParts>, LeafNodeBoundsMerger>()
+			.register_component_as::<dyn simple_api::FulfillerAPI<NodeBoundsData>, LeafNodeBoundsMerger>()
+			.register_component_as::<dyn streaming_api::RequesterAPI<NodeBoundsParts>, LeafNodeBoundsMerger>()
 			.register_diff_applier::<NodeBoundsData, LeafNodeBoundsMerger>()
-			.register_dyn_param::<FulfillerParams<NodeBoundsData>, MergerFulfillerParams>()
-			.register_dyn_param::<RequesterParams<NodeBoundsParts>, MergerRequesterParams>()
+			.register_dyn_param::<simple_api::FulfillerParams<NodeBoundsData>, MergerFulfillerParams>()
+			.register_dyn_param::<streaming_api::RequesterParams<NodeBoundsParts>, MergerRequesterParams>()
 			.add_systems(
 				BileDataSchedule,
 				(

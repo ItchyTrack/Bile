@@ -6,7 +6,7 @@ use smallvec::SmallVec;
 use tracy_client::span;
 
 use crate::{DataType, DirtyState, ParamId, StateTick, dyn_system_params::DynSystemParams};
-pub use crate::{CostArgs, StorageRequestArgs};
+pub use crate::CostArgs;
 
 // ============================ Requester ============================
 
@@ -17,6 +17,11 @@ impl<DT: DataType> Default for StorageRequesterParams<DT> {
 }
 
 pub type DynStorageRequesterParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, StorageRequesterParams<DT>>;
+
+pub struct StorageRequestArgs<'a, DT: DataType> {
+	pub params: &'a DT::Params,
+	pub allowed_tick: DirtyState,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CancelArgs {

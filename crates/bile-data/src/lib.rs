@@ -17,7 +17,7 @@ use crate::{setup::BileDataDefaultPlugin};
 
 pub use id::{ArenaId, IdAllocator, IdMap};
 pub use params::{ParamId, ParamIdAllocator};
-pub use setup::{StateTick, StorageRequestArgs, CostArgs, DirtyState, DataType, BileDataSchedule, BileDataSystemSet};
+pub use setup::{StateTick, CostArgs, DirtyState, DataType, BileDataSchedule, BileDataSystemSet};
 
 #[derive(Default)]
 pub struct BileDataPlugin;
