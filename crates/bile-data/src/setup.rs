@@ -78,7 +78,6 @@ impl Ord for DirtyState {
 /// Core trait that defines the [`Params`](`DataType::Params`), [`Data`](`DataType::Data`), and optional [`Diff`](`DataType::Diff`) for an API.
 ///
 /// If [`Diff`](`DataType::Diff`) is unneeded, set ```Diff = ()```.
-///
 pub trait DataType: 'static {
 	type Params: Clone + Hash + PartialEq + Eq + Send + Sync + 'static;
 	type Data: Clone + Send + Sync + 'static;
