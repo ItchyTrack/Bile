@@ -2,12 +2,17 @@ use std::hash::Hash;
 
 use bevy::{app::MainScheduleOrder, ecs::schedule::ScheduleLabel, prelude::*};
 
+
+/// The [`Resource`] responsible for storing which tick Bile is currently at.
+///
+/// The value of the tick used to tell how when a piece of data was last valid.
 #[derive(Resource, Default)]
 pub struct StateTick {
 	current_tick: u64, // Update once per bile schedule run
 }
 
 impl StateTick {
+	/// Gets the current tick
 	pub fn current_tick(&self) -> u64 {
 		self.current_tick
 	}
@@ -17,6 +22,15 @@ fn update_state_tick(mut state_tick: ResMut<StateTick>) {
 	state_tick.current_tick += 1;
 }
 
+/// Represents the dirty state of loaded or requested data.
+///
+/// If [`Dirty`] then the data is old and was last edited stored `tick`.
+///
+/// If [`UpToData`] then the data is not dirty.
+///
+/// For when in requests it means the requester wants the data at that dirty state or better.
+///
+/// UpToDate always is newer. Otherwise, the dity ticks must be compaired. Larger is newer.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum DirtyState {
 	UpToDate,
@@ -24,6 +38,7 @@ pub enum DirtyState {
 }
 
 impl DirtyState {
+	/// Checks if the current dirty state is at least up to data with the required dirty state.
 	pub fn satisfies(self, required: DirtyState) -> bool {
 		match (self, required) {
 			(DirtyState::UpToDate, _) => true,
@@ -32,6 +47,7 @@ impl DirtyState {
 		}
 	}
 
+	/// Check if the current dirty state is newer than the passed dirty state.
 	pub fn is_fresher_than(self, other: DirtyState) -> bool {
 		match (self, other) {
 			(DirtyState::UpToDate, DirtyState::UpToDate) => false,
@@ -59,6 +75,10 @@ impl Ord for DirtyState {
 	}
 }
 
+/// Core trait that defines the [`Params`](`DataType::Params`), [`Data`](`DataType::Data`), and optional [`Diff`](`DataType::Diff`) for an API.
+///
+/// If [`Diff`](`DataType::Diff`) is unneeded, set ```Diff = ()```.
+///
 pub trait DataType: 'static {
 	type Params: Clone + Hash + PartialEq + Eq + Send + Sync + 'static;
 	type Data: Clone + Send + Sync + 'static;
