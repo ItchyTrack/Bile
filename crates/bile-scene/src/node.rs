@@ -14,7 +14,7 @@ use bile_data::{
 	},
 	streaming::{
 		api as streaming_api,
-		gather::{self, BileRegisterGather, GatherFinishArgs, ProducingNodeAPI},
+		gather::{self, BileRegisterGather, ProducingNodeAPI},
 		storage::BileAddStreamingStorage,
 	},
 };
@@ -148,10 +148,10 @@ fn pass_empty_node_bounds_parts(
 	let (entity, mut producer) = producer.into_inner();
 	let pending = std::mem::take(&mut producer.pending);
 	if pending.is_empty() { return; }
-	let finishes: SmallVec<[GatherFinishArgs; 8]> = pending.iter()
-		.map(|&(stream_id, _, _)| GatherFinishArgs { source_entity: entity, stream_id })
+	let finishes: SmallVec<[streaming_api::StreamId; 8]> = pending.iter()
+		.map(|&(stream_id, _, _)| stream_id)
 		.collect();
-	passer.finish(&finishes);
+	passer.finish(entity, &finishes);
 }
 
 struct PartGathering {
