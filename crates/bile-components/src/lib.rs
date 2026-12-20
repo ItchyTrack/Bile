@@ -315,6 +315,7 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 	fn pass_data(
 		&mut self,
 		storage_params: &mut DynStorageFulfillerParams<DT>,
+		fulfiller: Entity,
 		passes: &mut [Option<StoragePassDataArgs<DT>>],
 	) {
 		let mut accepted: SmallVec<[(usize, DirtyState); 8]> = SmallVec::new();
@@ -322,7 +323,7 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 		let mut batch_ticks: FxSmallMap<8, ParamId, DirtyState> = FxSmallMap::default();
 		for (idx, pass_slot) in passes.iter_mut().enumerate() {
 			let Some(pass) = pass_slot.as_ref() else { continue; };
-			let Some(dirty_state) = self.requests.answered(pass.fulfiller, pass.param_id, pass.dirty_state) else {
+			let Some(dirty_state) = self.requests.answered(fulfiller, pass.param_id, pass.dirty_state) else {
 				*pass_slot = None;
 				continue;
 			};
@@ -333,7 +334,7 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 				continue;
 			}
 			// The wants are not requesters, they get the data at the end of the bile update
-			let Some(requesters) = self.requests.pass_data(pass.fulfiller, pass.param_id, dirty_state) else {
+			let Some(requesters) = self.requests.pass_data(fulfiller, pass.param_id, dirty_state) else {
 				*pass_slot = None;
 				continue;
 			};

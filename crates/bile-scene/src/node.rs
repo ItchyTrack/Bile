@@ -346,13 +346,12 @@ impl streaming_api::RequesterAPI<NodeBoundsParts> for LeafNodeBoundsMerger {
 		if !finished_data.is_empty() {
 			let mut passes: SmallVec<[Option<simple_api::StoragePassDataArgs<NodeBoundsData>>; 8]> = finished_data.into_iter()
 				.map(|(param_id, data)| Some(simple_api::StoragePassDataArgs {
-					fulfiller: self.self_entity,
 					param_id,
 					dirty_state: DirtyState::UpToDate,
 					data,
 				}))
 				.collect();
-			requester_params.get::<MergerRequesterParams>().p0().pass_data(&mut passes);
+			requester_params.get::<MergerRequesterParams>().p0().pass_data(self.self_entity, &mut passes);
 		}
 	}
 

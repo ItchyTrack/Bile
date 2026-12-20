@@ -956,16 +956,16 @@ fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
 
 struct SimplePassScratch<DT: DataType> {
 	messages: Vec<SimpleOutputMsg<DT>>,
-	to_pass_meta: Vec<(Entity, ParamId, DirtyState)>,
-	to_pass_data: Vec<Option<DT::Data>>,
+	passes: Vec<Option<simple_api::StoragePassDataArgs<DT>>>,
+	batches: Vec<(Entity, std::ops::Range<usize>)>,
 }
 
 impl<DT: DataType> Default for SimplePassScratch<DT> {
 	fn default() -> Self {
 		Self {
 			messages: Vec::new(),
-			to_pass_meta: Vec::new(),
-			to_pass_data: Vec::new(),
+			passes: Vec::new(),
+			batches: Vec::new(),
 		}
 	}
 }
@@ -983,9 +983,9 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	let SimplePassScratch { messages, to_pass_meta, to_pass_data } = &mut *scratch;
-	to_pass_meta.clear();
-	to_pass_data.clear();
+	let SimplePassScratch { messages, passes, batches } = &mut *scratch;
+	passes.clear();
+	batches.clear();
 	{
 		let mut nodes = params.p0();
 		for (node_entity, mut node) in &mut nodes {
@@ -995,6 +995,7 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 				let mut inbox = node.output_inbox.lock().unwrap();
 				std::mem::swap(&mut *inbox, messages);
 			}
+			let start = passes.len();
 			for msg in messages.drain(..) {
 				match msg {
 					SimpleOutputMsg::Passed { entry_id, run_id, data } => {
@@ -1012,8 +1013,11 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 							if let Some(old_deps) = entry.delivered_deps.replace(run.deps) {
 								discard_simple_delivered::<DT, Q>(entry_id, old_deps, &mut node.dep_tracker, &mut node.to_release);
 							}
-							to_pass_meta.push((node_entity, entry.param_id, run.dirty_state));
-							to_pass_data.push(Some(data));
+							passes.push(Some(simple_api::StoragePassDataArgs {
+								param_id: entry.param_id,
+								dirty_state: run.dirty_state,
+								data,
+							}));
 						} else {
 							Q::untrack_held(&run.deps, &entry_id, false, &mut node.dep_tracker);
 							node.to_release.push(run.deps);
@@ -1037,24 +1041,18 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 					}
 				}
 			}
+			if passes.len() > start {
+				batches.push((node_entity, start..passes.len()));
+			}
 		}
 	}
-	if to_pass_meta.is_empty() { return; }
+	if batches.is_empty() { return; }
 
-	let mut batch: SmallVec<[Option<simple_api::StoragePassDataArgs<DT>>; 8]> = to_pass_meta.iter()
-		.zip(to_pass_data.iter_mut())
-		.map(|(&(node_entity, param_id, run_dirty), output)| Some(simple_api::StoragePassDataArgs {
-			fulfiller: node_entity,
-			param_id,
-			dirty_state: run_dirty,
-			data: output.take().expect("Matched meta and data"),
-		}))
-		.collect();
 	let mut passer = params.p1();
-	passer.pass_data(&mut batch);
-	drop(batch);
-	to_pass_meta.clear();
-	to_pass_data.clear();
+	for (fulfiller, range) in batches.drain(..) {
+		passer.pass_data(fulfiller, &mut passes[range]);
+	}
+	passes.clear();
 }
 
 /// [`ComputeTarget`] for `bile_data::simple` async compute nodes.
