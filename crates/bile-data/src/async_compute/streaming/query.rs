@@ -149,6 +149,7 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 			if let Some(&param_id) = slot_data.param_ids.get(params)
 				&& let Some(entry) = slot_data.holds.get_mut(param_id)
 				&& let Some(hold) = entry.ticks.get_mut(&allowed_tick)
+				&& hold.stream_id.is_some()
 			{
 				hold.refcount += 1;
 				out_map.push(Ok(param_id));
