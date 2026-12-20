@@ -230,7 +230,6 @@ fn finish_heightmaps(source: Single<(Entity, &mut HeightmapSource)>, mut passer:
 	for (tile_key, task, dirty_state) in finished {
 		let Some(&(param_id, ..)) = source.live.get(&tile_key) else { continue; };
 		passes.push(Some(StoragePassDataArgs {
-			fulfiller: entity,
 			param_id,
 			dirty_state,
 			data: Arc::new(block_on(task)),
@@ -238,7 +237,7 @@ fn finish_heightmaps(source: Single<(Entity, &mut HeightmapSource)>, mut passer:
 		keys_states.push((tile_key, dirty_state));
 	}
 	if passes.is_empty() { return; }
-	passer.pass_data(&mut passes);
+	passer.pass_data(entity, &mut passes);
 	for (tile_key, dirty_state) in keys_states {
 		let Some((_, waiting, used)) = source.live.get_mut(&tile_key) else { continue; };
 		if let Some(&wanted) = btree_drain::set_drain_range(waiting, ..=dirty_state).last() { *used = Some(wanted); }

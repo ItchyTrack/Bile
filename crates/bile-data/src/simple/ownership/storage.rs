@@ -347,6 +347,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 	fn pass_data(
 		&mut self,
 		storage_params: &mut DynStorageFulfillerParams<DT>,
+		fulfiller: Entity,
 		passes: &mut [Option<StoragePassDataArgs<DT>>],
 	) {
 		let _zone = span!("simple::ownership::Storage::pass_data");
@@ -354,8 +355,8 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		let mut deliveries: SmallVec<[(Entity, usize, DirtyState); 8]> = SmallVec::new();
 		for (idx, pass_slot) in passes.iter_mut().enumerate() {
 			let Some(pass) = pass_slot.as_ref() else { continue; };
-			if let Some(transfer) = self.transfers.get(pass.param_id) && transfer.from == pass.fulfiller {
-				let StoragePassDataArgs { param_id, dirty_state, data, .. } = pass_slot.take().expect("just checked Some");
+			if let Some(transfer) = self.transfers.get(pass.param_id) && transfer.from == fulfiller {
+				let StoragePassDataArgs { param_id, dirty_state, data } = pass_slot.take().expect("just checked Some");
 				let transfer = self.transfers.remove(param_id).expect("It was just found");
 				self.completed_transfers.insert(param_id, CompletedTransfer {
 					to: transfer.to,
@@ -365,7 +366,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 				});
 				continue;
 			}
-			let Some(dirty_state) = self.requests.answered(pass.fulfiller, pass.param_id, pass.dirty_state) else {
+			let Some(dirty_state) = self.requests.answered(fulfiller, pass.param_id, pass.dirty_state) else {
 				*pass_slot = None;
 				continue;
 			};
@@ -373,7 +374,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 				*pass_slot = None;
 				continue;
 			}
-			let Some(requesters) = self.requests.pass_data(pass.fulfiller, pass.param_id, dirty_state) else {
+			let Some(requesters) = self.requests.pass_data(fulfiller, pass.param_id, dirty_state) else {
 				*pass_slot = None;
 				continue;
 			};

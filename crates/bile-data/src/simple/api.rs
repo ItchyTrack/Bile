@@ -164,7 +164,6 @@ impl<DT: DataType> Default for StorageFulfillerParams<DT> {
 pub type DynStorageFulfillerParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, StorageFulfillerParams<DT>>;
 
 pub struct StoragePassDataArgs<DT: DataType> {
-	pub fulfiller: Entity,
 	pub param_id: ParamId,
 	pub dirty_state: DirtyState,
 	pub data: DT::Data,
@@ -175,6 +174,7 @@ pub trait StorageFulfillerAPI<DT: DataType> {
 	fn pass_data(
 		&mut self,
 		storage_params: &mut DynStorageFulfillerParams<DT>,
+		fulfiller: Entity,
 		passes: &mut [Option<StoragePassDataArgs<DT>>],
 	);
 	fn dirty_data(
@@ -191,9 +191,9 @@ pub struct DataPasser<'w, 's, DT: DataType> {
 }
 
 impl<DT: DataType> DataPasser<'_, '_, DT> {
-	pub fn pass_data(&mut self, passes: &mut [Option<StoragePassDataArgs<DT>>]) {
+	pub fn pass_data(&mut self, fulfiller: Entity, passes: &mut [Option<StoragePassDataArgs<DT>>]) {
 		let _zone = span!("simple::DataPasser::pass_data");
-		self.storage.pass_data(&mut self.storage_params, passes);
+		self.storage.pass_data(&mut self.storage_params, fulfiller, passes);
 	}
 }
 

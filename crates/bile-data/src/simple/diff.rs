@@ -249,14 +249,13 @@ impl<DT: DataType> DataPasser<'_, '_, DT> {
 			if !self.diff_fulfiller.applied(pass.source_entity, pass.param_id) { continue; }
 			// The storage knows the state from the dirties it gave, this one means nothing
 			batch.push(Some(StoragePassDataArgs {
-				fulfiller: self.diff_fulfiller.this_entity,
 				param_id: pass.param_id,
 				dirty_state: DirtyState::Dirty { tick: 0 },
 				data: pass.data,
 			}));
 		}
 		if !batch.is_empty() {
-			self.storage.pass_data(&mut self.storage_params, &mut batch);
+			self.storage.pass_data(&mut self.storage_params, self.diff_fulfiller.this_entity, &mut batch);
 		}
 	}
 }
