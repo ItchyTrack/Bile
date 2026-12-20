@@ -110,14 +110,20 @@ fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
 
 struct GatherPassScratch<DT: DataType> {
 	poll: StreamPollScratch<DT>,
-	ops: Vec<(Entity, StreamPassOp<DT::Data>)>,
+	pushes: Vec<Option<streaming_api::StoragePushArgs<DT>>>,
+	finishes: Vec<streaming_api::StreamId>,
+	push_batches: Vec<(Entity, std::ops::Range<usize>)>,
+	finish_batches: Vec<(Entity, std::ops::Range<usize>)>,
 }
 
 impl<DT: DataType> Default for GatherPassScratch<DT> {
 	fn default() -> Self {
 		Self {
 			poll: StreamPollScratch::default(),
-			ops: Vec::new(),
+			pushes: Vec::new(),
+			finishes: Vec::new(),
+			push_batches: Vec::new(),
+			finish_batches: Vec::new(),
 		}
 	}
 }
@@ -135,44 +141,51 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	let GatherPassScratch { poll, ops } = &mut *scratch;
-	ops.clear();
+	let GatherPassScratch { poll, pushes, finishes, push_batches, finish_batches } = &mut *scratch;
+	pushes.clear();
+	finishes.clear();
+	push_batches.clear();
+	finish_batches.clear();
 	{
 		let mut nodes = params.p0();
 		stream_poll_outputs(&mut nodes, poll, |node| &mut node.core, |node_entity, op| {
-			ops.push((node_entity, op));
+			match op {
+				StreamPassOp::Push(stream_id, dirty_state, data) => {
+					let idx = pushes.len();
+					pushes.push(Some(streaming_api::StoragePushArgs {
+						stream_id,
+						dirty_state,
+						data,
+					}));
+					if let Some((last_entity, range)) = push_batches.last_mut() && *last_entity == node_entity {
+						range.end = idx + 1;
+					} else {
+						push_batches.push((node_entity, idx..idx + 1));
+					}
+				}
+				StreamPassOp::Finish(stream_id) => {
+					let idx = finishes.len();
+					finishes.push(stream_id);
+					if let Some((last_entity, range)) = finish_batches.last_mut() && *last_entity == node_entity {
+						range.end = idx + 1;
+					} else {
+						finish_batches.push((node_entity, idx..idx + 1));
+					}
+				}
+			}
 		});
 	}
-	if ops.is_empty() { return; }
-
-	let mut pushes: SmallVec<[Option<gather::GatherPushArgs<DT>>; 8]> = SmallVec::new();
-	let mut finishes: SmallVec<[gather::GatherFinishArgs; 8]> = SmallVec::new();
-	for (source_entity, op) in ops.drain(..) {
-		match op {
-			StreamPassOp::Push(stream_id, dirty_state, data) => {
-				pushes.push(Some(gather::GatherPushArgs {
-					source_entity,
-					stream_id,
-					dirty_state,
-					data,
-				}));
-			}
-			StreamPassOp::Finish(stream_id) => {
-				finishes.push(gather::GatherFinishArgs {
-					source_entity,
-					stream_id,
-				});
-			}
-		}
-	}
+	if push_batches.is_empty() && finish_batches.is_empty() { return; }
 
 	let mut passer = params.p1();
-	if !pushes.is_empty() {
-		passer.push(&mut pushes);
+	for (source_entity, range) in push_batches.drain(..) {
+		passer.push(source_entity, &mut pushes[range]);
 	}
-	if !finishes.is_empty() {
-		passer.finish(&finishes);
+	for (source_entity, range) in finish_batches.drain(..) {
+		passer.finish(source_entity, &finishes[range]);
 	}
+	pushes.clear();
+	finishes.clear();
 }
 
 /// [`ComputeTarget`] for `bile_data::streaming::gather` async compute producers.

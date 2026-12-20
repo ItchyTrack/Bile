@@ -145,19 +145,6 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 
 // ============================ Data Passer ============================
 
-pub struct GatherPushArgs<DT: DataType> {
-	pub source_entity: Entity,
-	pub stream_id: StreamId,
-	pub dirty_state: DirtyState,
-	pub data: DT::Data,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GatherFinishArgs {
-	pub source_entity: Entity,
-	pub stream_id: StreamId,
-}
-
 #[derive(SystemParam)]
 pub struct DataPasser<'w, 's, DT: DataType> {
 	gather: ResMut<'w, GatherFulfiller<DT>>,
@@ -167,29 +154,28 @@ pub struct DataPasser<'w, 's, DT: DataType> {
 
 impl<DT: DataType> DataPasser<'_, '_, DT> {
 	// Only from a node that was asked for a part of the stream, until it finished its part
-	pub fn push(&mut self, pushes: &mut [Option<GatherPushArgs<DT>>]) {
+	pub fn push(&mut self, source_entity: Entity, pushes: &mut [Option<StoragePushArgs<DT>>]) {
 		let _zone = span!("streaming::GatherDataPasser::push");
-		let mut batch: SmallVec<[Option<StoragePushArgs<DT>>; 8]> = SmallVec::with_capacity(pushes.len());
-		for push in pushes {
-			let Some(push) = push.take() else { continue; };
-			if !self.gather.is_streaming(push.source_entity, push.stream_id) { continue; }
-			batch.push(Some(StoragePushArgs {
-				stream_id: push.stream_id,
-				dirty_state: push.dirty_state,
-				data: push.data,
-			}));
+		let mut any = false;
+		for slot in pushes.iter_mut() {
+			let Some(push) = slot.as_ref() else { continue; };
+			if self.gather.is_streaming(source_entity, push.stream_id) {
+				any = true;
+			} else {
+				*slot = None;
+			}
 		}
-		if !batch.is_empty() {
-			self.storage.push(&mut self.storage_params, &mut batch);
+		if any {
+			self.storage.push(&mut self.storage_params, pushes);
 		}
 	}
 	// The stream is finished when every node finished its part
-	pub fn finish(&mut self, finishes: &[GatherFinishArgs]) {
+	pub fn finish(&mut self, source_entity: Entity, finishes: &[StreamId]) {
 		let _zone = span!("streaming::GatherDataPasser::finish");
 		let mut stream_ids: SmallVec<[StreamId; 8]> = SmallVec::with_capacity(finishes.len());
-		for finish in finishes {
-			if self.gather.finish(finish.source_entity, finish.stream_id) == Some(true) {
-				stream_ids.push(finish.stream_id);
+		for &stream_id in finishes {
+			if self.gather.finish(source_entity, stream_id) == Some(true) {
+				stream_ids.push(stream_id);
 			}
 		}
 		if !stream_ids.is_empty() {
