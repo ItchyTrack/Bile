@@ -15,8 +15,8 @@ use super::super::{
 	query_source::NodeQueryParams,
 };
 use super::output::{
-	StreamCore, StreamEvent, StreamPassOp, StreamPollScratch, StreamPropagateScratch, StreamSender,
-	StreamSpawnScratch, StreamUpdateScratch, stream_poll_outputs, stream_propagate_dirty,
+	StreamCore, StreamEvent, StreamPollScratch, StreamPropagateScratch, StreamSender,
+	StreamSpawnScratch, StreamUpdateScratch, stream_poll_node, stream_propagate_dirty,
 	stream_spawn_ready_tasks, stream_update_requests,
 };
 
@@ -148,32 +148,17 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 	finish_batches.clear();
 	{
 		let mut nodes = params.p0();
-		stream_poll_outputs(&mut nodes, poll, |node| &mut node.core, |node_entity, op| {
-			match op {
-				StreamPassOp::Push(stream_id, dirty_state, data) => {
-					let idx = pushes.len();
-					pushes.push(Some(streaming_api::StoragePushArgs {
-						stream_id,
-						dirty_state,
-						data,
-					}));
-					if let Some((last_entity, range)) = push_batches.last_mut() && *last_entity == node_entity {
-						range.end = idx + 1;
-					} else {
-						push_batches.push((node_entity, idx..idx + 1));
-					}
-				}
-				StreamPassOp::Finish(stream_id) => {
-					let idx = finishes.len();
-					finishes.push(stream_id);
-					if let Some((last_entity, range)) = finish_batches.last_mut() && *last_entity == node_entity {
-						range.end = idx + 1;
-					} else {
-						finish_batches.push((node_entity, idx..idx + 1));
-					}
-				}
+		for (node_entity, mut node) in &mut nodes {
+			let push_start = pushes.len();
+			let finish_start = finishes.len();
+			stream_poll_node(&mut node.core, poll, pushes, finishes);
+			if pushes.len() > push_start {
+				push_batches.push((node_entity, push_start..pushes.len()));
 			}
-		});
+			if finishes.len() > finish_start {
+				finish_batches.push((node_entity, finish_start..finishes.len()));
+			}
+		}
 	}
 	if push_batches.is_empty() && finish_batches.is_empty() { return; }
 
