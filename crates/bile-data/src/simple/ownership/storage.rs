@@ -173,7 +173,7 @@ fn complete_transfers_batch<DT: DataType>(
 	let mut waiting: Vec<(Entity, Option<RequestArgs<DT>>)> = Vec::new();
 	let mut maybe_unused: SmallVec<[ParamId; 8]> = SmallVec::new();
 	for (param_id, item) in completed {
-		let params = requests.params(param_id).cloned().expect("ParamId must be interned during transfer");
+		let params = requests.params(param_id).cloned().expect("ParamId must be allocated during transfer");
 		for allowed_tick in item.waiting {
 			waiting.push((item.to, Some(RequestArgs {
 				param_id,
@@ -217,7 +217,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		let mut transfer_probe_indices: SmallVec<[usize; 4]> = SmallVec::new();
 		let mut transfer_probe_reqs: SmallVec<[CostArgs<'_, DT>; 4]> = SmallVec::new();
 		for (idx, request) in requests.iter().enumerate() {
-			let param_id = self.requests.intern(request.params);
+			let param_id = self.requests.allocate(request.params);
 			param_ids.push(param_id);
 			out.push((param_id, None));
 			if self.transfers.contains(param_id) || self.completed_transfers.contains(param_id) {
@@ -427,7 +427,7 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 		let mut completed_now: Vec<(ParamId, CompletedTransfer<DT>)> = Vec::new();
 		for transfer in transfers.iter_mut() {
 			let Some(TransferArgs { to, params }) = transfer.take() else { continue; };
-			let param_id = self.requests.intern(&params);
+			let param_id = self.requests.allocate(&params);
 			if let Some(completed) = self.completed_transfers.remove(param_id) {
 				let same_target = completed.to == to;
 				completed_now.push((param_id, completed));

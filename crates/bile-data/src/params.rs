@@ -63,7 +63,7 @@ impl<P: Clone + Eq + Hash> ParamIdAllocator<P> {
 		self.params.get(id)
 	}
 
-	pub fn intern(&mut self, params: &P) -> (ParamId, bool) {
+	pub fn allocate(&mut self, params: &P) -> (ParamId, bool) {
 		if let Some(&id) = self.by_params.get(params) {
 			return (id, false);
 		}
@@ -73,7 +73,7 @@ impl<P: Clone + Eq + Hash> ParamIdAllocator<P> {
 		(id, true)
 	}
 
-	pub fn intern_owned(&mut self, params: P) -> (ParamId, bool) {
+	pub fn allocate_owned(&mut self, params: P) -> (ParamId, bool) {
 		if let Some(&id) = self.by_params.get(&params) {
 			return (id, false);
 		}

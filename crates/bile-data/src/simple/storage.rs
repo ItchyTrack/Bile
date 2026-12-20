@@ -64,8 +64,8 @@ impl<DT: DataType> Default for Requests<DT> {
 }
 
 impl<DT: DataType> StorageRequests<DT> {
-	pub fn intern(&mut self, params: &DT::Params) -> ParamId {
-		let (id, inserted) = self.params.intern(params);
+	pub fn allocate(&mut self, params: &DT::Params) -> ParamId {
+		let (id, inserted) = self.params.allocate(params);
 		if inserted {
 			self.requests.insert(id, Requests::default());
 		}
@@ -85,7 +85,7 @@ impl<DT: DataType> StorageRequests<DT> {
 		self.requests.get(param_id).is_some_and(|r| !r.requesters.is_empty())
 	}
 	pub fn request(&mut self, requester: Entity, param_id: ParamId, allowed_tick: DirtyState, served: Option<DirtyState>) {
-		let requests = self.requests.get_mut(param_id).expect("param_id must be interned");
+		let requests = self.requests.get_mut(param_id).expect("param_id must be allocated");
 		if let Some((waiting, usage)) = requests.requesters.get_mut(&requester) {
 			if let Some(dirty_state) = served {
 				let mut wanted = allowed_tick;
@@ -119,7 +119,7 @@ impl<DT: DataType> StorageRequests<DT> {
 		})
 	}
 	pub fn passed_on(&mut self, param_id: ParamId, allowed_tick: DirtyState, fulfiller: Entity) {
-		let fulfillers = &mut self.requests.get_mut(param_id).expect("param_id must be interned").fulfillers;
+		let fulfillers = &mut self.requests.get_mut(param_id).expect("param_id must be allocated").fulfillers;
 		if let Some((passed_on, _)) = fulfillers.get_mut(&fulfiller) {
 			passed_on.insert(allowed_tick);
 		} else {
@@ -447,7 +447,7 @@ impl<DT: DataType> Fulfillers<'_, '_, DT> {
 			.zip(&misses.allowed_ticks)
 			.map(|(&param_id, &allowed_tick)| CostArgs {
 				param_id,
-				params: requests.params(param_id).expect("param_id must be interned"),
+				params: requests.params(param_id).expect("param_id must be allocated"),
 				allowed_tick,
 			})
 			.collect();
@@ -731,7 +731,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		let mut misses = MissBatch::default();
 
 		for (idx, request) in requests.iter().enumerate() {
-			let param_id = self.requests.intern(request.params);
+			let param_id = self.requests.allocate(request.params);
 			param_ids.push(param_id);
 			let stored = self.data.get(param_id).and_then(|(dirty_state, data)| Some((*dirty_state, data.as_ref()?)));
 			if let Some((dirty_state, data)) = stored && dirty_state >= request.allowed_tick {
@@ -761,25 +761,17 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 				let allowed_tick = misses.allowed_ticks[miss_idx];
 				let diffs_len = misses.diffs_lens[miss_idx];
 				match fulfilling {
-					Fulfilling::Applied(data) => {
-						let dirty_state = self.requests.applied(param_id, diffs_len);
-						self.data.insert(param_id, (dirty_state, Some(data.clone())));
-						let mut remaining = targets.len();
-						let mut data = Some(data);
-						for &req_idx in targets {
+                    Fulfilling::Applied(data) => {
+                        let dirty_state = self.requests.applied(param_id, diffs_len);
+                        for &req_idx in targets {
 							self.requests.request(requester, param_id, requests[req_idx].allowed_tick, Some(dirty_state));
-							remaining -= 1;
-							let item_data = if remaining == 0 {
-								data.take().expect("last target")
-							} else {
-								data.as_ref().expect("still present").clone()
-							};
-							out[req_idx].1 = Some((item_data, dirty_state));
-						}
-					}
-					Fulfilling::Applying(diff_fulfiller) => self.requests.diffing(param_id, allowed_tick, diff_fulfiller, diffs_len),
-					Fulfilling::Requested(fulfiller) => self.requests.passed_on(param_id, allowed_tick, fulfiller),
-				}
+                            out[req_idx].1 = Some((data.clone(), dirty_state));
+                        }
+						self.data.insert(param_id, (dirty_state, Some(data)));
+                    }
+                    Fulfilling::Applying(diff_fulfiller) => self.requests.diffing(param_id, allowed_tick, diff_fulfiller, diffs_len),
+                    Fulfilling::Requested(fulfiller) => self.requests.passed_on(param_id, allowed_tick, fulfiller),
+                }
 			}
 		}
 

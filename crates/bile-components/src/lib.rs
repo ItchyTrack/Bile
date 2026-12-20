@@ -168,7 +168,7 @@ impl<DT: ComponentData> ComponentStorage<DT> {
 		self.unsatisfied.insert(param_id);
 	}
 	fn want(&mut self, params: &DT::Params, entity: Entity) {
-		let param_id = self.requests.intern(params);
+		let param_id = self.requests.allocate(params);
 		let entry = self.entries.get_or_default(param_id);
 		entry.wanting.insert(entity);
 		// Its request counts right away, so the data is kept if every requester cancels before the Request stage
@@ -223,7 +223,7 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 		let mut misses = MissBatch::default();
 
 		for (idx, request) in requests.iter().enumerate() {
-			let param_id = self.requests.intern(request.params);
+			let param_id = self.requests.allocate(request.params);
 			if let Some((dirty_state, data)) = self.get(&components, param_id) && dirty_state >= request.allowed_tick {
 				self.requests.request(requester, param_id, request.allowed_tick, Some(dirty_state));
 				out.push((param_id, Some((data, dirty_state))));
