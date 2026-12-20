@@ -203,16 +203,12 @@ impl StreamEntryState {
 	}
 }
 
-pub(crate) enum StreamPassOp<D> {
-	Push(streaming_api::StreamId, DirtyState, D),
-	Finish(streaming_api::StreamId),
-}
-
-fn stream_push_part<D: Clone>(
+fn stream_push_part<DT: DataType>(
 	entry: &mut StreamEntryState,
-	data: D,
+	data: DT::Data,
 	run_dirty: DirtyState,
-	mut emit: impl FnMut(StreamPassOp<D>),
+	pushes: &mut Vec<Option<streaming_api::StoragePushArgs<DT>>>,
+	finishes: &mut Vec<streaming_api::StreamId>,
 ) -> bool {
 	let mut touched = false;
 	let mut i = 0;
@@ -221,11 +217,15 @@ fn stream_push_part<D: Clone>(
 			let stream_id = entry.streams[i].stream_id;
 			entry.streams[i].passed = true;
 			touched = true;
-			emit(StreamPassOp::Push(stream_id, run_dirty, data.clone()));
+			pushes.push(Some(streaming_api::StoragePushArgs {
+				stream_id,
+				dirty_state: run_dirty,
+				data: data.clone(),
+			}));
 			i += 1;
 		} else if entry.streams[i].passed {
 			let stream = entry.streams.swap_remove(i);
-			emit(StreamPassOp::Finish(stream.stream_id));
+			finishes.push(stream.stream_id);
 			entry.held.insert(stream.allowed_tick);
 			touched = true;
 		} else {
@@ -235,17 +235,17 @@ fn stream_push_part<D: Clone>(
 	touched
 }
 
-fn stream_on_finish<D>(
+fn stream_on_finish(
 	entry: &mut StreamEntryState,
 	run_dirty: DirtyState,
-	mut emit: impl FnMut(StreamPassOp<D>),
+	finishes: &mut Vec<streaming_api::StreamId>,
 ) -> bool {
 	let mut finished_any = false;
 	let mut i = 0;
 	while i < entry.streams.len() {
 		if run_dirty.satisfies(entry.streams[i].allowed_tick) || entry.streams[i].passed {
 			let stream = entry.streams.swap_remove(i);
-			emit(StreamPassOp::Finish(stream.stream_id));
+			finishes.push(stream.stream_id);
 			entry.held.insert(stream.allowed_tick);
 			finished_any = true;
 		} else {
@@ -1034,81 +1034,67 @@ pub(crate) fn stream_spawn_ready_tasks<C, DT, Q, Map, Func, Marker>(
 }
 
 pub(crate) struct StreamPollScratch<DT: DataType> {
-	finishes: Vec<streaming_api::StreamId>,
 	messages: Vec<StreamOutputMsg<DT>>,
 }
 
 impl<DT: DataType> Default for StreamPollScratch<DT> {
 	fn default() -> Self {
 		Self {
-			finishes: Vec::new(),
 			messages: Vec::new(),
 		}
 	}
 }
 
-pub(crate) fn stream_poll_outputs<C, DT, Q, Map, Func>(
-	nodes: &mut Query<(Entity, &mut C)>,
+pub(crate) fn stream_poll_node<DT, Q, Map, Func>(
+	core: &mut StreamCore<DT, Q, Map, Func>,
 	scratch: &mut StreamPollScratch<DT>,
-	mut core_mut: impl FnMut(&mut C) -> &mut StreamCore<DT, Q, Map, Func>,
-	mut emit: impl FnMut(Entity, StreamPassOp<DT::Data>),
+	pushes: &mut Vec<Option<streaming_api::StoragePushArgs<DT>>>,
+	finishes: &mut Vec<streaming_api::StreamId>,
 ) where
-	C: Component<Mutability = Mutable>,
 	DT: DataType,
 	Q: NodeQuery,
 	Map: QueryMapper<DT::Params, Q>,
 	Func: Send + Sync + 'static,
 {
-	let StreamPollScratch { finishes, messages } = scratch;
-	for (node_entity, mut node) in nodes.iter_mut() {
-		let core = core_mut(&mut *node);
-		finishes.clear();
-		std::mem::swap(&mut core.pending_finishes, finishes);
-		for stream_id in finishes.drain(..) {
-			emit(node_entity, StreamPassOp::Finish(stream_id));
-		}
-		messages.clear();
-		{
-			let mut inbox = core.output_inbox.lock().unwrap();
-			std::mem::swap(&mut *inbox, messages);
-		}
-		for msg in messages.drain(..) {
-			match msg {
-				StreamOutputMsg::Part { entry_id, run_id, data } => {
-					let Some(entry) = core.entries.get_mut(entry_id) else { continue };
-					let Some(run) = &mut entry.active_run else { continue };
-					if run.run_id != run_id { continue; }
-					let StreamRunPhase::Running { delivered_in_flight, .. } = &mut run.phase else { continue };
-					if stream_push_part(&mut entry.stream, data, run.dirty_state, |op| {
-						emit(node_entity, op);
-					}) {
-						*delivered_in_flight = true;
-					}
+	let StreamPollScratch { messages } = scratch;
+	finishes.extend(core.pending_finishes.drain(..));
+	messages.clear();
+	{
+		let mut inbox = core.output_inbox.lock().unwrap();
+		std::mem::swap(&mut *inbox, messages);
+	}
+	for msg in messages.drain(..) {
+		match msg {
+			StreamOutputMsg::Part { entry_id, run_id, data } => {
+				let Some(entry) = core.entries.get_mut(entry_id) else { continue };
+				let Some(run) = &mut entry.active_run else { continue };
+				if run.run_id != run_id { continue; }
+				let StreamRunPhase::Running { delivered_in_flight, .. } = &mut run.phase else { continue };
+				if stream_push_part(&mut entry.stream, data, run.dirty_state, pushes, finishes) {
+					*delivered_in_flight = true;
 				}
-				StreamOutputMsg::Finished { entry_id, run_id } => {
-					let Some(entry) = core.entries.get_mut(entry_id) else { continue };
-					let Some(run) = entry.active_run.take() else { continue };
-					if run.run_id != run_id || !matches!(run.phase, StreamRunPhase::Running { .. }) {
-						entry.active_run = Some(run);
-						continue;
+			}
+			StreamOutputMsg::Finished { entry_id, run_id } => {
+				let Some(entry) = core.entries.get_mut(entry_id) else { continue };
+				let Some(run) = entry.active_run.take() else { continue };
+				if run.run_id != run_id || !matches!(run.phase, StreamRunPhase::Running { .. }) {
+					entry.active_run = Some(run);
+					continue;
+				}
+				let StreamRunPhase::Running { query, delivered_in_flight, .. } = &run.phase else { unreachable!() };
+				Q::untrack_waiting(query, &entry_id, &mut core.dep_tracker);
+				let delivered = stream_on_finish(&mut entry.stream, run.dirty_state, finishes) || *delivered_in_flight;
+				if delivered {
+					Q::promote_held(&run.deps, &entry_id, &mut core.dep_tracker);
+					if let Some(old_deps) = entry.delivered_deps.replace(run.deps) {
+						discard_stream_delivered::<DT, Q>(entry_id, old_deps, &mut core.dep_tracker, &mut core.to_release);
 					}
-					let StreamRunPhase::Running { query, delivered_in_flight, .. } = &run.phase else { unreachable!() };
-					Q::untrack_waiting(query, &entry_id, &mut core.dep_tracker);
-					let delivered = stream_on_finish(&mut entry.stream, run.dirty_state, |op| {
-						emit(node_entity, op);
-					}) || *delivered_in_flight;
-					if delivered {
-						Q::promote_held(&run.deps, &entry_id, &mut core.dep_tracker);
-						if let Some(old_deps) = entry.delivered_deps.replace(run.deps) {
-							discard_stream_delivered::<DT, Q>(entry_id, old_deps, &mut core.dep_tracker, &mut core.to_release);
-						}
-					} else {
-						Q::untrack_held(&run.deps, &entry_id, false, &mut core.dep_tracker);
-						core.to_release.push(run.deps);
-					}
-					if entry.active_run.is_none() && entry.stream.target_tick().is_some() {
-						queue_evaluate(entry_id, entry, &mut core.to_evaluate);
-					}
+				} else {
+					Q::untrack_held(&run.deps, &entry_id, false, &mut core.dep_tracker);
+					core.to_release.push(run.deps);
+				}
+				if entry.active_run.is_none() && entry.stream.target_tick().is_some() {
+					queue_evaluate(entry_id, entry, &mut core.to_evaluate);
 				}
 			}
 		}
@@ -1210,14 +1196,16 @@ fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
 
 struct StreamPassScratch<DT: DataType> {
 	poll: StreamPollScratch<DT>,
-	ops: Vec<StreamPassOp<DT::Data>>,
+	pushes: Vec<Option<streaming_api::StoragePushArgs<DT>>>,
+	finishes: Vec<streaming_api::StreamId>,
 }
 
 impl<DT: DataType> Default for StreamPassScratch<DT> {
 	fn default() -> Self {
 		Self {
 			poll: StreamPollScratch::default(),
-			ops: Vec::new(),
+			pushes: Vec::new(),
+			finishes: Vec::new(),
 		}
 	}
 }
@@ -1235,28 +1223,25 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	let StreamPassScratch { poll, ops } = &mut *scratch;
-	ops.clear();
+	let StreamPassScratch { poll, pushes, finishes } = &mut *scratch;
+	pushes.clear();
+	finishes.clear();
 	{
 		let mut nodes = params.p0();
-		stream_poll_outputs(&mut nodes, poll, |node| &mut node.core, |_, op| ops.push(op));
-	}
-	if ops.is_empty() { return; }
-
-	let mut pushes: SmallVec<[Option<streaming_api::StoragePushArgs<DT>>; 8]> = SmallVec::new();
-	let mut finishes: SmallVec<[streaming_api::StreamId; 8]> = SmallVec::new();
-	for op in ops.drain(..) {
-		match op {
-			StreamPassOp::Push(stream_id, dirty_state, data) => pushes.push(Some(streaming_api::StoragePushArgs { stream_id, dirty_state, data })),
-			StreamPassOp::Finish(stream_id) => finishes.push(stream_id),
+		for (_, mut node) in &mut nodes {
+			stream_poll_node(&mut node.core, poll, pushes, finishes);
 		}
 	}
+	if pushes.is_empty() && finishes.is_empty() { return; }
+
 	let mut passer = params.p1();
 	if !pushes.is_empty() {
-		passer.push(&mut pushes);
+		passer.push(pushes);
+		pushes.clear();
 	}
 	if !finishes.is_empty() {
-		passer.finish(&finishes);
+		passer.finish(finishes);
+		finishes.clear();
 	}
 }
 
