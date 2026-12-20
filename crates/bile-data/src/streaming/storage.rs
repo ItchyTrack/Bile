@@ -73,11 +73,11 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		{
 			let Self { stream_ids, streams, params, streams_by_param } = self;
 			for request in requests {
-				let (param_id, inserted) = params.intern(request.params);
+				let (param_id, inserted) = params.allocate(request.params);
 				if inserted {
 					streams_by_param.insert(param_id, SmallVec::new());
 				}
-				let param_streams = streams_by_param.get_mut(param_id).expect("param_id just interned");
+				let param_streams = streams_by_param.get_mut(param_id).expect("param_id just allocated");
 				if let Some(&stream_id) = param_streams.iter().find(|&&stream_id| {
 					streams.get(stream_id).is_some_and(|slot| !slot.passed && slot.allowed_tick == request.allowed_tick)
 				}) {
@@ -105,7 +105,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		let cost_args: SmallVec<[CostArgs<'_, DT>; 8]> = misses.iter()
 			.map(|&( _, param_id, allowed_tick)| CostArgs {
 				param_id,
-				params: self.params.get(param_id).expect("param_id just interned"),
+				params: self.params.get(param_id).expect("param_id just allocated"),
 				allowed_tick,
 			})
 			.collect();

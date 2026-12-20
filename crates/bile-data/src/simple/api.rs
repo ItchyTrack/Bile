@@ -40,14 +40,26 @@ pub struct CancelArgs {
 	pub oldest: Option<u64>,
 }
 
+/// API that requests uses to talk to the storage.
+///
+/// Storage [`bevy::ecs::Component'] impl this to allow reciving requests throught the simple API.
 #[bevy_trait_query::queryable]
 pub trait StorageRequesterAPI<DT: DataType> {
+	/// Requests data from the storage.
+	///
+	/// `requester` is a entity that implements [`RequesterAPI`].
+	///
+	/// `requests` is a slice of requests that are being made is bulk.
 	fn request(
 		&mut self,
 		storage_params: &mut DynSystemParams<StorageRequesterParams<DT>>,
 		requester: Entity,
 		requests: &[StorageRequestArgs<'_, DT>],
 	) -> SmallVec<[(ParamId, Option<(DT::Data, DirtyState)>); 1]>;
+
+	/// Cancels requested data over a range of dirty states.
+	///
+	/// `requester` is the entity that made the requests.
 	fn cancel(
 		&mut self,
 		storage_params: &mut DynSystemParams<StorageRequesterParams<DT>>,
@@ -56,6 +68,10 @@ pub trait StorageRequesterAPI<DT: DataType> {
 	);
 }
 
+
+/// This wraps [`StorageRequesterAPI`] [`request`](StorageRequesterAPI::request)/[`cancel`](StorageRequesterAPI::cancel) without the [`DynStorageRequesterParams`] argument.
+///
+/// Still takes [`DynStorageRequesterParams`] as a param internally.
 #[derive(SystemParam)]
 pub struct Requester<'w, 's, DT: DataType> {
 	storage: Single<'w, 's, One<&'static mut dyn StorageRequesterAPI<DT>>, With<IsResource>>,
@@ -63,10 +79,12 @@ pub struct Requester<'w, 's, DT: DataType> {
 }
 
 impl<DT: DataType> Requester<'_, '_, DT> {
+	/// Calls [`StorageRequesterAPI::request`] without needing the storage_params
 	pub fn request(&mut self, requester_node: Entity, requests: &[StorageRequestArgs<'_, DT>]) -> SmallVec<[(ParamId, Option<(DT::Data, DirtyState)>); 1]> {
 		let _zone = span!("simple::Requester::request");
 		self.storage.request(&mut self.storage_params, requester_node, requests)
 	}
+	/// Calls [`StorageRequesterAPI::cancel`] without needing the storage_params
 	pub fn cancel(&mut self, requester_node: Entity, cancels: &[CancelArgs]) {
 		let _zone = span!("simple::Requester::cancel");
 		self.storage.cancel(&mut self.storage_params, requester_node, cancels);
@@ -83,18 +101,27 @@ impl<DT: DataType> Default for RequesterParams<DT> {
 /// The [`DynSystemParams`] that the [`RequesterAPI`] impl needs.
 pub type DynRequesterParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, RequesterParams<DT>>;
 
+/// The args passed to [`RequesterAPI`] to pass data.
 pub struct PassDataArgs<'a, DT: DataType> {
+	/// Id of the Params for the data
 	pub param_id: ParamId,
+	/// The dirty state of the data
 	pub dirty_state: DirtyState,
+	/// The data
 	pub data: &'a DT::Data,
 }
 
+/// The args passed to [`DirtyDataArgs`] to dirty data.
 pub struct DirtyDataArgs<'a, DT: DataType> {
+	/// Id of the Params for the data.
 	pub param_id: ParamId,
+	/// The last tick the data was clean (Set [`DirtyState::Dirty`]`{ last_clean_tick }`).
 	pub last_clean_tick: u64,
+	/// An optinal diff that represents the changes that happened to the data.
 	pub diff: Option<&'a DT::Diff>,
 }
 
+/// API that the storage uses to talk to requesters.
 #[bevy_trait_query::queryable]
 pub trait RequesterAPI<DT: DataType> {
 	fn pass_data(
