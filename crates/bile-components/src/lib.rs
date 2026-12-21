@@ -208,12 +208,11 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 
 		let mut cost_args: SmallVec<[CostArgs<'_, DT>; 8]> = SmallVec::new();
 		let mut miss_diffs_lens: SmallVec<[usize; 4]> = SmallVec::new();
-		let mut miss_targets: SmallVec<[SmallVec<[usize; 2]>; 4]> = SmallVec::new();
 		let mut diff_miss_indices: SmallVec<[usize; 4]> = SmallVec::new();
-		let mut miss_index_map: FxSmallMap<8, (ParamId, DirtyState), usize> = FxSmallMap::default();
+		let mut seen_misses: FxSmallSet<8, (ParamId, DirtyState)> = FxSmallSet::default();
 		let mut stale_used: FxSmallSet<8, ParamId> = FxSmallSet::default();
 
-		for (idx, request) in requests.iter().enumerate() {
+		for request in requests.iter() {
 			let (param_id, inserted) = self.params.allocate(request.params);
 			if inserted {
 				self.entries.insert(param_id, Entry::default());
@@ -257,10 +256,10 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 				continue;
 			}
 			let key = (param_id, request.allowed_tick);
-			if let Some(&miss_idx) = miss_index_map.get(&key) {
-				miss_targets[miss_idx].push(idx);
+			if seen_misses.contains(&key) {
 				continue;
 			}
+			seen_misses.insert(key);
 			let diffs_len = if !stale_used.contains(&param_id)
 				&& entry.diffing.is_none()
 				&& let Some((location, _, _)) = entry.stored_data.as_ref()
@@ -281,14 +280,12 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 				0
 			};
 			let miss_idx = cost_args.len();
-			miss_index_map.insert(key, miss_idx);
 			cost_args.push(CostArgs {
 				param_id,
 				params: request.params,
 				allowed_tick: request.allowed_tick,
 			});
 			miss_diffs_lens.push(diffs_len);
-			miss_targets.push(smallvec::smallvec![idx]);
 			if diffs_len > 0 {
 				diff_miss_indices.push(miss_idx);
 			}
@@ -395,34 +392,13 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 								_ => DirtyState::UpToDate,
 							};
 							if let Some((location, stored, _)) = &mut entry.stored_data {
-								*location = Location::Column(data.clone());
+								*location = Location::Column(data);
 								*stored = dirty_state;
 							}
 							self.moved.insert(param_id);
 							self.unsatisfied.insert(param_id);
 							self.applied.push(param_id);
 							any_applied = true;
-							let targets = &miss_targets[miss_idx];
-							let mut remaining = targets.len();
-							let mut data_opt = Some(data);
-							for &req_idx in targets {
-								if let Some((waiting, usage)) = entry.requesters.get_mut(&requester) {
-									let count = waiting.partition_point(|&w| w <= dirty_state);
-									let mut wanted = requests[req_idx].allowed_tick;
-									if count > 0 {
-										wanted = wanted.max(waiting[count - 1]);
-										waiting.drain(..count);
-									}
-									*usage = Some(wanted);
-								}
-								remaining -= 1;
-								let item_data = if remaining == 0 {
-									data_opt.take().expect("last target")
-								} else {
-									data_opt.as_ref().expect("still present").clone()
-								};
-								out[req_idx].1 = Some((item_data, dirty_state));
-							}
 						} else {
 							entry.diffing = Some((entity, allowed_tick));
 						}
@@ -748,15 +724,14 @@ impl<DT: ComponentData> diff_api::StorageDiffFulfillerAPI<DT> for ComponentStora
 				continue;
 			};
 			let drop_count = applied_idx + 1;
-			entry.diffs.drain(..drop_count);
-			entry.breaks.retain_mut(|(idx, _)| if *idx < drop_count { false } else { *idx -= drop_count; true });
-			let dirty_state = match (entry.breaks.first(), entry.diffs.first()) {
-				(Some(&(0, tick)), _) | (_, Some(&(tick, _))) => DirtyState::Dirty { tick },
+			let dirty_state = match (
+				entry.breaks.iter().find(|&&(idx, _)| idx >= drop_count),
+				entry.diffs.get(drop_count),
+			) {
+				(Some(&(idx, tick)), _) if idx == drop_count => DirtyState::Dirty { tick },
+				(_, Some(&(tick, _))) => DirtyState::Dirty { tick },
 				_ => DirtyState::UpToDate,
 			};
-			if !dirty_state.satisfies(wanted) {
-				self.fell_short.push((param_id, wanted));
-			}
 			let Some((location, stored, _)) = &mut entry.stored_data else {
 				*pass_slot = None;
 				continue;
@@ -764,6 +739,11 @@ impl<DT: ComponentData> diff_api::StorageDiffFulfillerAPI<DT> for ComponentStora
 			if *stored > dirty_state {
 				*pass_slot = None;
 				continue;
+			}
+			entry.diffs.drain(..drop_count);
+			entry.breaks.retain_mut(|(idx, _)| if *idx < drop_count { false } else { *idx -= drop_count; true });
+			if !dirty_state.satisfies(wanted) {
+				self.fell_short.push((param_id, wanted));
 			}
 			let pass = pass_slot.take().expect("just checked Some");
 			*location = Location::Column(pass.data);
@@ -824,7 +804,7 @@ fn pass_applied<DT: ComponentData>(
 	std::mem::swap(&mut storage.applied, &mut *applied);
 	if applied.is_empty() { return; }
 	let mut entries: SmallVec<[(ParamId, DirtyState, DT::Data); 8]> = SmallVec::new();
-	let mut deliveries: SmallVec<[(Entity, usize, DirtyState); 8]> = SmallVec::new();
+	let mut deliveries: SmallVec<[(Entity, usize); 8]> = SmallVec::new();
 	for &param_id in applied.iter() {
 		let Some(entry) = storage.entries.get_mut(param_id) else { continue; };
 		let Some((location, dirty_state, _)) = entry.stored_data.as_ref() else { continue; };
@@ -841,7 +821,7 @@ fn pass_applied<DT: ComponentData>(
 			if count > 0 {
 				*usage = Some(waiting[count - 1]);
 				waiting.drain(..count);
-				deliveries.push((requester, idx, dirty_state));
+				deliveries.push((requester, idx));
 				any = true;
 			}
 			true
@@ -851,14 +831,14 @@ fn pass_applied<DT: ComponentData>(
 		}
 	}
 	if deliveries.is_empty() { return; }
-	deliveries.sort_by_key(|(entity, ..)| *entity);
+	deliveries.sort_by_key(|(entity, _)| *entity);
 	let mut args: SmallVec<[PassDataArgs<'_, DT>; 8]> = SmallVec::new();
 	for chunk in deliveries.chunk_by(|a, b| a.0 == b.0) {
 		let entity = chunk[0].0;
 		let Ok(mut requester) = requesters.get_mut(entity) else { continue; };
 		args.clear();
-		for &(_, idx, dirty_state) in chunk {
-			let (param_id, _, ref data) = entries[idx];
+		for &(_, idx) in chunk {
+			let (param_id, dirty_state, ref data) = entries[idx];
 			args.push(PassDataArgs { param_id, dirty_state, data });
 		}
 		requester.pass_data(&mut requester_params, &args);
@@ -880,7 +860,7 @@ fn request_again<DT: ComponentData>(
 	let mut cost_args: SmallVec<[CostArgs<'_, DT>; 8]> = SmallVec::new();
 	let mut miss_diffs_lens: SmallVec<[usize; 4]> = SmallVec::new();
 	let mut diff_miss_indices: SmallVec<[usize; 4]> = SmallVec::new();
-	let mut miss_index_map: FxSmallMap<8, (ParamId, DirtyState), usize> = FxSmallMap::default();
+	let mut seen_misses: FxSmallSet<8, (ParamId, DirtyState)> = FxSmallSet::default();
 	let mut stale_used: FxSmallSet<8, ParamId> = FxSmallSet::default();
 
 	for &(param_id, allowed_tick) in fell_short.iter() {
@@ -891,7 +871,8 @@ fn request_again<DT: ComponentData>(
 			|| entry.diffing.is_some_and(|(_, wanted)| wanted == allowed_tick);
 		if !waited || in_flight { continue; }
 		let key = (param_id, allowed_tick);
-		if miss_index_map.contains_key(&key) { continue; }
+		if seen_misses.contains(&key) { continue; }
+		seen_misses.insert(key);
 		let diffs_len = if !stale_used.contains(&param_id)
 			&& entry.diffing.is_none()
 			&& let Some((location, _, _)) = entry.stored_data.as_ref()
@@ -912,7 +893,6 @@ fn request_again<DT: ComponentData>(
 			0
 		};
 		let miss_idx = cost_args.len();
-		miss_index_map.insert(key, miss_idx);
 		cost_args.push(CostArgs {
 			param_id,
 			params: storage.params.get(param_id).expect("param_id must be allocated"),

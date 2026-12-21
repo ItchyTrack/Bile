@@ -255,7 +255,7 @@ pub struct DataPasser<'w, 's, DT: DataType> {
 
 impl<DT: DataType> DataPasser<'_, '_, DT> {
 	// A diff applying node passes the data it did not apply the diffs to right away.
-	// The storage computes the dirty state from the dirties it gave.
+	// The storage computes the dirty state using the attached last_applied_tick.
 	pub fn pass_data(&mut self, source_entity: Entity, passes: &mut [Option<(ParamId, DT::Data)>]) {
 		let mut out: SmallVec<[Option<StorageDiffPassDataArgs<DT>>; 8]> = SmallVec::with_capacity(passes.len());
 		for slot in passes.iter_mut() {

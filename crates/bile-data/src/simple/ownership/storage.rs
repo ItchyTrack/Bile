@@ -132,8 +132,6 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		let _zone = span!("simple::ownership::Storage::request");
 		let mut fulfiller_set = storage_params.get::<StorageRequesterSystemParams<DT>>();
 		let mut out: SmallVec<[(ParamId, Option<(DT::Data, DirtyState)>); 1]> = SmallVec::with_capacity(requests.len());
-		let mut param_ids: SmallVec<[ParamId; 4]> = SmallVec::with_capacity(requests.len());
-
 		let mut transfer_probe_indices: SmallVec<[usize; 4]> = SmallVec::new();
 		let mut transfer_probe_reqs: SmallVec<[CostArgs<'_, DT>; 4]> = SmallVec::new();
 		for (idx, request) in requests.iter().enumerate() {
@@ -141,7 +139,6 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 			if inserted {
 				self.entries.insert(param_id, Entry::default());
 			}
-			param_ids.push(param_id);
 			out.push((param_id, None));
 			if self.transfers.contains(param_id) || self.completed_transfers.contains(param_id) {
 				transfer_probe_indices.push(idx);
@@ -173,13 +170,12 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 
 		let mut cost_args: SmallVec<[CostArgs<'_, DT>; 8]> = SmallVec::new();
 		let mut miss_diffs_lens: SmallVec<[usize; 4]> = SmallVec::new();
-		let mut miss_targets: SmallVec<[SmallVec<[usize; 2]>; 4]> = SmallVec::new();
 		let mut diff_miss_indices: SmallVec<[usize; 4]> = SmallVec::new();
-		let mut miss_index_map: FxSmallMap<8, (ParamId, DirtyState), usize> = FxSmallMap::default();
+		let mut seen_misses: FxSmallSet<8, (ParamId, DirtyState)> = FxSmallSet::default();
 		let mut stale_used: FxSmallSet<8, ParamId> = FxSmallSet::default();
 
 		for (idx, request) in requests.iter().enumerate() {
-			let param_id = param_ids[idx];
+			let param_id = out[idx].0;
 			let entry = self.entries.get_mut(param_id).expect("param_id must be allocated");
 			if blocked_during_transfer[idx] {
 				if let Some(transfer) = self.transfers.get_mut(param_id) {
@@ -230,10 +226,10 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 				continue;
 			}
 			let key = (param_id, request.allowed_tick);
-			if let Some(&miss_idx) = miss_index_map.get(&key) {
-				miss_targets[miss_idx].push(idx);
+			if seen_misses.contains(&key) {
 				continue;
 			}
+			seen_misses.insert(key);
 			let diffs_len = if !stale_used.contains(&param_id)
 				&& entry.diffing.is_none()
 				&& entry.stored_data.is_some()
@@ -250,14 +246,12 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 				0
 			};
 			let miss_idx = cost_args.len();
-			miss_index_map.insert(key, miss_idx);
 			cost_args.push(CostArgs {
 				param_id,
 				params: request.params,
 				allowed_tick: request.allowed_tick,
 			});
 			miss_diffs_lens.push(diffs_len);
-			miss_targets.push(smallvec::smallvec![idx]);
 			if diffs_len > 0 {
 				diff_miss_indices.push(miss_idx);
 			}
@@ -362,18 +356,6 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 							};
 							self.applied.push(param_id);
 							any_applied = true;
-							for &req_idx in &miss_targets[miss_idx] {
-								if let Some((waiting, usage)) = entry.requesters.get_mut(&requester) {
-									let count = waiting.partition_point(|&w| w <= dirty_state);
-									let mut wanted = requests[req_idx].allowed_tick;
-									if count > 0 {
-										wanted = wanted.max(waiting[count - 1]);
-										waiting.drain(..count);
-									}
-									*usage = Some(wanted);
-								}
-								out[req_idx].1 = Some((data.clone(), dirty_state));
-							}
 							if let Some((stored_data, stored, _)) = &mut entry.stored_data {
 								*stored_data = data;
 								*stored = dirty_state;
@@ -421,7 +403,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		if any_applied {
 			for (idx, request) in requests.iter().enumerate() {
 				if out[idx].1.is_some() || blocked_during_transfer[idx] { continue; }
-				let param_id = param_ids[idx];
+				let param_id = out[idx].0;
 				let entry = self.entries.get_mut(param_id).expect("param_id must be allocated");
 				if let Some((data, dirty_state, _)) = &entry.stored_data && *dirty_state >= request.allowed_tick {
 					let dirty_state = *dirty_state;
@@ -722,15 +704,14 @@ impl<DT: DataType> diff_api::StorageDiffFulfillerAPI<DT> for Storage<DT> {
 				continue;
 			};
 			let drop_count = applied_idx + 1;
-			entry.diffs.drain(..drop_count);
-			entry.breaks.retain_mut(|(idx, _)| if *idx < drop_count { false } else { *idx -= drop_count; true });
-			let dirty_state = match (entry.breaks.first(), entry.diffs.first()) {
-				(Some(&(0, tick)), _) | (_, Some(&(tick, _))) => DirtyState::Dirty { tick },
+			let dirty_state = match (
+				entry.breaks.iter().find(|&&(idx, _)| idx >= drop_count),
+				entry.diffs.get(drop_count),
+			) {
+				(Some(&(idx, tick)), _) if idx == drop_count => DirtyState::Dirty { tick },
+				(_, Some(&(tick, _))) => DirtyState::Dirty { tick },
 				_ => DirtyState::UpToDate,
 			};
-			if !dirty_state.satisfies(wanted) {
-				self.fell_short.push((param_id, wanted));
-			}
 			let Some((data, stored, _)) = &mut entry.stored_data else {
 				*pass_slot = None;
 				continue;
@@ -738,6 +719,11 @@ impl<DT: DataType> diff_api::StorageDiffFulfillerAPI<DT> for Storage<DT> {
 			if *stored > dirty_state {
 				*pass_slot = None;
 				continue;
+			}
+			entry.diffs.drain(..drop_count);
+			entry.breaks.retain_mut(|(idx, _)| if *idx < drop_count { false } else { *idx -= drop_count; true });
+			if !dirty_state.satisfies(wanted) {
+				self.fell_short.push((param_id, wanted));
 			}
 			let pass = pass_slot.take().expect("just checked Some");
 			*data = pass.data;
@@ -888,7 +874,11 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 				lose_batches.push((previous_to, params.clone()));
 				let mut waiting = std::mem::take(&mut transfer.waiting);
 				if let Some(entry) = self.entries.get_mut(param_id) {
-					if entry.stored_data.as_ref().is_some_and(|&(_, _, source)| source == previous_to) { entry.stored_data = None; }
+					if entry.stored_data.as_ref().is_some_and(|&(_, _, source)| source == previous_to) {
+						entry.stored_data = None;
+						entry.diffs.clear();
+						entry.breaks.clear();
+					}
 					entry.fulfillers.remove(&previous_to);
 					entry.diffing = None;
 					for (_, (req_waiting, _)) in entry.requesters.iter() {
@@ -927,6 +917,8 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 			for ((to, param_id, params), best) in probe_items.into_iter().zip(best_from) {
 				if let Some(entry) = self.entries.get_mut(param_id) {
 					entry.stored_data = None;
+					entry.diffs.clear();
+					entry.breaks.clear();
 				}
 				let Some((_, from)) = best else {
 					let mut waiting: Vec<DirtyState> = Vec::new();
@@ -956,7 +948,11 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 				let mut had_older = false;
 				let mut to_rerequest: Vec<DirtyState> = Vec::new();
 				if let Some(entry) = self.entries.get_mut(param_id) {
-					if entry.stored_data.as_ref().is_some_and(|&(_, _, source)| source == from) { entry.stored_data = None; }
+					if entry.stored_data.as_ref().is_some_and(|&(_, _, source)| source == from) {
+						entry.stored_data = None;
+						entry.diffs.clear();
+						entry.breaks.clear();
+					}
 					let removed = entry.fulfillers.remove(&from);
 					had_up_to_date = removed.as_ref().is_some_and(|(passed_on, _)| passed_on.contains(&DirtyState::UpToDate));
 					had_older = removed.as_ref().is_some_and(|(passed_on, _)| passed_on.iter().any(|&s| s != DirtyState::UpToDate));
@@ -1140,7 +1136,7 @@ fn pass_applied<DT: DataType>(
 	applied.clear();
 	std::mem::swap(&mut storage.applied, &mut *applied);
 	if applied.is_empty() { return; }
-	let mut deliveries: SmallVec<[(Entity, ParamId, DirtyState); 8]> = SmallVec::new();
+	let mut deliveries: SmallVec<[(Entity, ParamId); 8]> = SmallVec::new();
 	for &param_id in applied.iter() {
 		let Some(entry) = storage.entries.get_mut(param_id) else { continue; };
 		let Some(&(_, dirty_state, _)) = entry.stored_data.as_ref() else { continue; };
@@ -1149,21 +1145,21 @@ fn pass_applied<DT: DataType>(
 			if count > 0 {
 				*usage = Some(waiting[count - 1]);
 				waiting.drain(..count);
-				deliveries.push((requester, param_id, dirty_state));
+				deliveries.push((requester, param_id));
 			}
 			true
 		});
 	}
 	if deliveries.is_empty() { return; }
-	deliveries.sort_by_key(|(entity, ..)| *entity);
+	deliveries.sort_by_key(|(entity, _)| *entity);
 	let mut args: SmallVec<[PassDataArgs<'_, DT>; 8]> = SmallVec::new();
 	for chunk in deliveries.chunk_by(|a, b| a.0 == b.0) {
 		let entity = chunk[0].0;
 		let Ok(mut requester) = requesters.get_mut(entity) else { continue; };
 		args.clear();
-		for &(_, param_id, dirty_state) in chunk {
-			let data = &storage.entries.get(param_id).expect("just found").stored_data.as_ref().expect("just found").0;
-			args.push(PassDataArgs { param_id, dirty_state, data });
+		for &(_, param_id) in chunk {
+			let (data, dirty_state, _) = storage.entries.get(param_id).expect("just found").stored_data.as_ref().expect("just found");
+			args.push(PassDataArgs { param_id, dirty_state: *dirty_state, data });
 		}
 		requester.pass_data(&mut requester_params, &args);
 	}
@@ -1183,7 +1179,7 @@ fn request_again<DT: DataType>(
 	let mut cost_args: SmallVec<[CostArgs<'_, DT>; 8]> = SmallVec::new();
 	let mut miss_diffs_lens: SmallVec<[usize; 4]> = SmallVec::new();
 	let mut diff_miss_indices: SmallVec<[usize; 4]> = SmallVec::new();
-	let mut miss_index_map: FxSmallMap<8, (ParamId, DirtyState), usize> = FxSmallMap::default();
+	let mut seen_misses: FxSmallSet<8, (ParamId, DirtyState)> = FxSmallSet::default();
 	let mut stale_used: FxSmallSet<8, ParamId> = FxSmallSet::default();
 
 	for &(param_id, allowed_tick) in fell_short.iter() {
@@ -1194,7 +1190,8 @@ fn request_again<DT: DataType>(
 			|| entry.diffing.is_some_and(|(_, wanted)| wanted == allowed_tick);
 		if !waited || in_flight { continue; }
 		let key = (param_id, allowed_tick);
-		if miss_index_map.contains_key(&key) { continue; }
+		if seen_misses.contains(&key) { continue; }
+		seen_misses.insert(key);
 		let diffs_len = if !stale_used.contains(&param_id)
 			&& entry.diffing.is_none()
 			&& entry.stored_data.is_some()
@@ -1211,7 +1208,6 @@ fn request_again<DT: DataType>(
 			0
 		};
 		let miss_idx = cost_args.len();
-		miss_index_map.insert(key, miss_idx);
 		cost_args.push(CostArgs {
 			param_id,
 			params: storage.params.get(param_id).expect("param_id must be allocated"),
