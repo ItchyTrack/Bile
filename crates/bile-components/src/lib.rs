@@ -9,6 +9,7 @@ use bile_data::{
 	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, IdMap, ParamId,
 	dyn_system_params::{DynParam, RegisterDynParam},
 	simple::api::{CancelArgs, DirtyDataArgs, DynStorageFulfillerParams, DynStorageRequesterParams, StorageFulfillerAPI, StorageFulfillerParams, StoragePassDataArgs, StorageRequestArgs, StorageRequesterAPI, StorageRequesterParams},
+	simple::diff as diff_api,
 	simple::storage::{Fulfillers, Fulfilling, MissBatch, Requesters, StorageRequests},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -375,6 +376,49 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 	}
 }
 
+impl<DT: ComponentData> diff_api::StorageDiffFulfillerAPI<DT> for ComponentStorage<DT> {
+	fn pass_diff_data(
+		&mut self,
+		storage_params: &mut DynStorageFulfillerParams<DT>,
+		fulfiller: Entity,
+		passes: &mut [Option<diff_api::StorageDiffPassDataArgs<DT>>],
+	) {
+		let mut accepted: SmallVec<[(usize, DirtyState); 8]> = SmallVec::new();
+		let mut deliveries: SmallVec<[(Entity, usize, DirtyState); 8]> = SmallVec::new();
+		let mut batch_ticks: FxSmallMap<8, ParamId, DirtyState> = FxSmallMap::default();
+		for (idx, pass_slot) in passes.iter_mut().enumerate() {
+			let Some(pass) = pass_slot.as_ref() else { continue; };
+			let Some(dirty_state) = self.requests.diff_answered(fulfiller, pass.param_id) else {
+				*pass_slot = None;
+				continue;
+			};
+			let existing_tick = batch_ticks.get(&pass.param_id).copied()
+				.or_else(|| self.entries.get(pass.param_id).and_then(|entry| entry.stored.as_ref()).map(|(stored, _)| *stored));
+			if existing_tick.is_some_and(|stored| stored > dirty_state) {
+				*pass_slot = None;
+				continue;
+			}
+			// The wants are not requesters, they get the data at the end of the bile update
+			let Some(requesters) = self.requests.pass_data(fulfiller, pass.param_id, dirty_state) else {
+				*pass_slot = None;
+				continue;
+			};
+			for requester in requesters {
+				deliveries.push((requester, idx, dirty_state));
+			}
+			batch_ticks.insert(pass.param_id, dirty_state);
+			accepted.push((idx, dirty_state));
+		}
+		if !deliveries.is_empty() {
+			storage_params.get::<ComponentFulfillerSystemParams<DT>>().pass_diff_data(&mut deliveries, passes);
+		}
+		for (idx, dirty_state) in accepted {
+			let pass = passes[idx].take().expect("accepted pass must be Some");
+			self.store(pass.param_id, dirty_state, pass.data);
+		}
+	}
+}
+
 fn cancel_unwanted<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut storage_params: DynStorageRequesterParams<DT>) {
 	let storage = &mut *storage;
 	let cancels: SmallVec<[CancelArgs; 8]> = std::mem::take(&mut storage.released)
@@ -545,6 +589,7 @@ impl AddComponentData for App {
 		self.add_message::<ComponentResolved>()
 			.register_component_as::<dyn StorageRequesterAPI<DT>, ComponentStorage<DT>>()
 			.register_component_as::<dyn StorageFulfillerAPI<DT>, ComponentStorage<DT>>()
+			.register_component_as::<dyn diff_api::StorageDiffFulfillerAPI<DT>, ComponentStorage<DT>>()
 			.register_dyn_param::<StorageRequesterParams<DT>, ComponentRequesterSystemParams<DT>>()
 			.register_dyn_param::<StorageFulfillerParams<DT>, ComponentFulfillerSystemParams<DT>>()
 			.add_observer(want_added::<DT>)

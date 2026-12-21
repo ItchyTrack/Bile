@@ -162,32 +162,38 @@ impl<DT: DataType> StorageRequests<DT> {
 		std::mem::swap(&mut self.fell_short, out);
 	}
 	// A fulfiller passed data, even if it is older than the stored data. Returns the state the data has, or None if it is
-	// not to be stored: the params are not requested, the fulfiller was not asked, or newer data replaced what a diff
-	// applier worked on.
+	// not to be stored: the params are not requested, or the fulfiller was not asked.
 	pub fn answered(&mut self, fulfiller: Entity, param_id: ParamId, dirty_state: DirtyState) -> Option<DirtyState> {
 		let requests = self.requests.get_mut(param_id)?;
-		if requests.diffing.as_ref().is_some_and(|&(diff_fulfiller, ..)| diff_fulfiller == fulfiller) {
-			// It lacks the dirties it was not given, the state it was passed with means nothing
-			let (_, wanted, handed) = requests.diffing.take().expect("It was just found");
-			let dirties = requests.dirties.as_mut().expect("The diffs came from here");
-			// An older diff that came meanwhile can not be applied after the ones it was given
-			if let Some(&(last, _)) = handed.last() {
-				requests.applied_through = Some(last);
-				for (_, diff) in dirties.iter_mut().filter(|(tick, _)| *tick <= last) { *diff = None; }
-			}
-			let dirty_state = state(dirties);
-			// A diff applier passes its data once. So what the data is too old for is requested again.
-			if let Some(wanted) = wanted && !dirty_state.satisfies(wanted) {
-				self.fell_short.push((param_id, wanted));
-			}
-			return wanted.and(Some(dirty_state));
-		}
 		let (passed_on, used) = requests.fulfillers.get_mut(&fulfiller)?;
 		let mut wanted = None;
 		while passed_on.first().is_some_and(|w| *w <= dirty_state) {
 			wanted = passed_on.pop_first();
 		}
 		if let Some(wanted) = wanted { *used = Some(wanted); }
+		Some(dirty_state)
+	}
+	// A diff fulfiller passed data. Returns the state the data has, or None if it is not to be stored:
+	// the params are not requested, the diff fulfiller was not asked, or newer data replaced what it worked on.
+	pub fn diff_answered(&mut self, fulfiller: Entity, param_id: ParamId) -> Option<DirtyState> {
+		let requests = self.requests.get_mut(param_id)?;
+		if !requests.diffing.as_ref().is_some_and(|&(diff_fulfiller, ..)| diff_fulfiller == fulfiller) {
+			return None;
+		}
+		// It lacks the dirties it was not given, the state it was passed with means nothing
+		let (_, wanted, handed) = requests.diffing.take().expect("It was just found");
+		let dirties = requests.dirties.as_mut().expect("The diffs came from here");
+		// An older diff that came meanwhile can not be applied after the ones it was given
+		if let Some(&(last, _)) = handed.last() {
+			requests.applied_through = Some(last);
+			for (_, diff) in dirties.iter_mut().filter(|(tick, _)| *tick <= last) { *diff = None; }
+		}
+		let dirty_state = state(dirties);
+		let wanted = wanted?;
+		// A diff applier passes its data once. So what the data is too old for is requested again.
+		if !dirty_state.satisfies(wanted) {
+			self.fell_short.push((param_id, wanted));
+		}
 		Some(dirty_state)
 	}
 	// New data of the fulfiller was stored. Returns the requesters that waited for something it satisfies
@@ -636,6 +642,26 @@ impl<DT: DataType> Requesters<'_, '_, DT> {
 		}
 	}
 
+	pub fn pass_diff_data(
+		&mut self,
+		deliveries: &mut [(Entity, usize, DirtyState)],
+		items: &[Option<diff_api::StorageDiffPassDataArgs<DT>>],
+	) {
+		if deliveries.is_empty() { return; }
+		deliveries.sort_by_key(|(entity, ..)| *entity);
+		let mut args: SmallVec<[PassDataArgs<'_, DT>; 8]> = SmallVec::new();
+		for chunk in deliveries.chunk_by(|a, b| a.0 == b.0) {
+			let entity = chunk[0].0;
+			let Ok(mut requester) = self.requesters.get_mut(entity) else { continue; };
+			args.clear();
+			for &(_, idx, dirty_state) in chunk {
+				let item = items[idx].as_ref().expect("accepted index must be Some");
+				args.push(PassDataArgs { param_id: item.param_id, dirty_state, data: &item.data });
+			}
+			requester.pass_data(&mut self.requester_params, &args);
+		}
+	}
+
 	pub fn pass_stored(
 		&mut self,
 		deliveries: &mut [(Entity, usize, DirtyState)],
@@ -821,13 +847,16 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		let _zone = span!("simple::Storage::pass_data");
 		let mut accepted: SmallVec<[(usize, DirtyState); 8]> = SmallVec::new();
 		let mut deliveries: SmallVec<[(Entity, usize, DirtyState); 8]> = SmallVec::new();
+		let mut batch_ticks: FxSmallMap<8, ParamId, DirtyState> = FxSmallMap::default();
 		for (idx, pass_slot) in passes.iter_mut().enumerate() {
 			let Some(pass) = pass_slot.as_ref() else { continue; };
 			let Some(dirty_state) = self.requests.answered(fulfiller, pass.param_id, pass.dirty_state) else {
 				*pass_slot = None;
 				continue;
 			};
-			if self.data.get(pass.param_id).is_some_and(|(stored, _)| *stored > dirty_state) {
+			let existing_tick = batch_ticks.get(&pass.param_id).copied()
+				.or_else(|| self.data.get(pass.param_id).map(|(stored, _)| *stored));
+			if existing_tick.is_some_and(|stored| stored > dirty_state) {
 				*pass_slot = None;
 				continue;
 			}
@@ -838,9 +867,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 			for requester in requesters {
 				deliveries.push((requester, idx, dirty_state));
 			}
-			// self.data.insert(pass.param_id, (dirty_state, None)); // fucked line because of diffs using this API.
-			// TODO: add StorageDiffFulfillerAPI<DT>::pass_diff_data and StorageDiffPassDataArgs<DT> { param_id, data }
-			// Then update diff::DataPasser. Then update the 3 simple storage impls.
+			batch_ticks.insert(pass.param_id, dirty_state);
 			accepted.push((idx, dirty_state));
 		}
 		if !deliveries.is_empty() {
@@ -870,6 +897,49 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		}
 		if !deliveries.is_empty() {
 			storage_params.get::<StorageFulfillerSystemParams<DT>>().dirty_data(&mut deliveries, dirtied);
+		}
+	}
+}
+
+impl<DT: DataType> diff_api::StorageDiffFulfillerAPI<DT> for Storage<DT> {
+	fn pass_diff_data(
+		&mut self,
+		storage_params: &mut DynStorageFulfillerParams<DT>,
+		fulfiller: Entity,
+		passes: &mut [Option<diff_api::StorageDiffPassDataArgs<DT>>],
+	) {
+		let _zone = span!("simple::Storage::pass_diff_data");
+		let mut accepted: SmallVec<[(usize, DirtyState); 8]> = SmallVec::new();
+		let mut deliveries: SmallVec<[(Entity, usize, DirtyState); 8]> = SmallVec::new();
+		let mut batch_ticks: FxSmallMap<8, ParamId, DirtyState> = FxSmallMap::default();
+		for (idx, pass_slot) in passes.iter_mut().enumerate() {
+			let Some(pass) = pass_slot.as_ref() else { continue; };
+			let Some(dirty_state) = self.requests.diff_answered(fulfiller, pass.param_id) else {
+				*pass_slot = None;
+				continue;
+			};
+			let existing_tick = batch_ticks.get(&pass.param_id).copied()
+				.or_else(|| self.data.get(pass.param_id).map(|(stored, _)| *stored));
+			if existing_tick.is_some_and(|stored| stored > dirty_state) {
+				*pass_slot = None;
+				continue;
+			}
+			let Some(requesters) = self.requests.pass_data(fulfiller, pass.param_id, dirty_state) else {
+				*pass_slot = None;
+				continue;
+			};
+			for requester in requesters {
+				deliveries.push((requester, idx, dirty_state));
+			}
+			batch_ticks.insert(pass.param_id, dirty_state);
+			accepted.push((idx, dirty_state));
+		}
+		if !deliveries.is_empty() {
+			storage_params.get::<StorageFulfillerSystemParams<DT>>().pass_diff_data(&mut deliveries, passes);
+		}
+		for (idx, dirty_state) in accepted {
+			let pass = passes[idx].take().expect("accepted pass must be Some");
+			self.data.insert(pass.param_id, (dirty_state, pass.data));
 		}
 	}
 }
@@ -944,6 +1014,7 @@ impl BileAddSimpleStorage for App {
 		self.init_resource::<Storage<DT>>()
 			.register_component_as::<dyn StorageRequesterAPI<DT>, Storage<DT>>()
 			.register_component_as::<dyn StorageFulfillerAPI<DT>, Storage<DT>>()
+			.register_component_as::<dyn diff_api::StorageDiffFulfillerAPI<DT>, Storage<DT>>()
 			.register_dyn_param::<StorageRequesterParams<DT>, StorageRequesterSystemParams<DT>>()
 			.register_dyn_param::<StorageFulfillerParams<DT>, StorageFulfillerSystemParams<DT>>()
 			.add_systems(BileDataSchedule, (request_again::<DT>.in_set(BileDataSystemSet::Request), pass_applied::<DT>.in_set(BileDataSystemSet::PassData)))
