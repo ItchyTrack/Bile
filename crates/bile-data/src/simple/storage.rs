@@ -839,7 +839,8 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 				deliveries.push((requester, idx, dirty_state));
 			}
 			// self.data.insert(pass.param_id, (dirty_state, None)); // fucked line because of diffs using this API.
-			// TODO: add StorageDiffFulfillerAPI<DT>::pass_diff_data and StorageDiffPassDataArgs<DT> { param_id, data } then update diff::DataPasser
+			// TODO: add StorageDiffFulfillerAPI<DT>::pass_diff_data and StorageDiffPassDataArgs<DT> { param_id, data }
+			// Then update diff::DataPasser. Then update the 3 simple storage impls.
 			accepted.push((idx, dirty_state));
 		}
 		if !deliveries.is_empty() {
