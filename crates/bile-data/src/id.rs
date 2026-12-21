@@ -223,14 +223,10 @@ impl<Id: ArenaId, T> IdMap<Id, T> {
 	#[inline]
 	pub fn get(&self, id: Id) -> Option<&T> {
 		let id_gen = id.generation();
-		if id_gen == 0 {
-			return None;
-		}
+		if id_gen == 0 { return None; }
 		let idx = id.index();
 		let &slot_gen = self.generations.get(idx)?;
-		if slot_gen != id_gen {
-			return None;
-		}
+		if slot_gen != id_gen { return None; }
 		// SAFETY: `slot_gen == id_gen != 0`, so `values[idx]` is initialized.
 		Some(unsafe { self.values.get(idx)?.assume_init_ref() })
 	}

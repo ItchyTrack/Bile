@@ -697,7 +697,7 @@ impl<DT: DataType> DynParam<StorageFulfillerParams<DT>> for StorageFulfillerSyst
 
 #[derive(Resource)]
 pub struct Storage<DT: DataType> {
-	data: IdMap<ParamId, (DirtyState, Option<DT::Data>)>,
+	data: IdMap<ParamId, (DirtyState, DT::Data)>,
 	requests: StorageRequests<DT>,
 }
 
@@ -714,7 +714,7 @@ impl<DT: DataType> Storage<DT> {
 	pub fn get(&self, params: &DT::Params) -> Option<(DirtyState, DT::Data)> {
 		let param_id = self.requests.id(params)?;
 		let (dirty_state, data) = self.data.get(param_id)?;
-		Some((*dirty_state, data.clone()?))
+		Some((*dirty_state, data.clone()))
 	}
 }
 
@@ -733,10 +733,9 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		for (idx, request) in requests.iter().enumerate() {
 			let param_id = self.requests.allocate(request.params);
 			param_ids.push(param_id);
-			let stored = self.data.get(param_id).and_then(|(dirty_state, data)| Some((*dirty_state, data.as_ref()?)));
-			if let Some((dirty_state, data)) = stored && dirty_state >= request.allowed_tick {
+			if let Some((dirty_state, data)) = self.data.get(param_id).cloned() && dirty_state >= request.allowed_tick {
 				self.requests.request(requester, param_id, request.allowed_tick, Some(dirty_state));
-				out.push((param_id, Some((data.clone(), dirty_state))));
+				out.push((param_id, Some((data, dirty_state))));
 				continue;
 			}
 			self.requests.request(requester, param_id, request.allowed_tick, None);
@@ -747,8 +746,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 			let data = &self.data;
 			let storage_requests = &self.requests;
 			misses.push(idx, param_id, request.allowed_tick, || {
-				let stored = data.get(param_id).and_then(|(_, data)| data.as_ref())?;
-				Some((stored.clone(), storage_requests.diffs(param_id, request.allowed_tick)?))
+				Some((data.get(param_id)?.1.clone(), storage_requests.diffs(param_id, request.allowed_tick)?))
 			});
 		}
 
@@ -767,7 +765,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 							self.requests.request(requester, param_id, requests[req_idx].allowed_tick, Some(dirty_state));
                             out[req_idx].1 = Some((data.clone(), dirty_state));
                         }
-						self.data.insert(param_id, (dirty_state, Some(data)));
+						self.data.insert(param_id, (dirty_state, data));
                     }
                     Fulfilling::Applying(diff_fulfiller) => self.requests.diffing(param_id, allowed_tick, diff_fulfiller, diffs_len),
                     Fulfilling::Requested(fulfiller) => self.requests.passed_on(param_id, allowed_tick, fulfiller),
@@ -779,10 +777,9 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		for (idx, request) in requests.iter().enumerate() {
 			if out[idx].1.is_some() { continue; }
 			let param_id = param_ids[idx];
-			let stored = self.data.get(param_id).and_then(|(dirty_state, data)| Some((*dirty_state, data.as_ref()?)));
-			if let Some((dirty_state, data)) = stored && dirty_state >= request.allowed_tick {
+			if let Some((dirty_state, data)) = self.data.get(param_id).cloned() && dirty_state >= request.allowed_tick {
 				self.requests.request(requester, param_id, request.allowed_tick, Some(dirty_state));
-				out[idx].1 = Some((data.clone(), dirty_state));
+				out[idx].1 = Some((data, dirty_state));
 			}
 		}
 		out
@@ -841,7 +838,8 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 			for requester in requesters {
 				deliveries.push((requester, idx, dirty_state));
 			}
-			self.data.insert(pass.param_id, (dirty_state, None));
+			// self.data.insert(pass.param_id, (dirty_state, None)); // fucked line because of diffs using this API.
+			// TODO: add StorageDiffFulfillerAPI<DT>::pass_diff_data and StorageDiffPassDataArgs<DT> { param_id, data } then update diff::DataPasser
 			accepted.push((idx, dirty_state));
 		}
 		if !deliveries.is_empty() {
@@ -849,7 +847,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		}
 		for (idx, dirty_state) in accepted {
 			let pass = passes[idx].take().expect("accepted pass must be Some");
-			self.data.insert(pass.param_id, (dirty_state, Some(pass.data)));
+			self.data.insert(pass.param_id, (dirty_state, pass.data));
 		}
 	}
 
@@ -883,7 +881,7 @@ fn pass_applied<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut requesters: 
 	let mut stored_items: SmallVec<[(ParamId, DirtyState); 8]> = SmallVec::new();
 	let mut deliveries: SmallVec<[(Entity, usize, DirtyState); 8]> = SmallVec::new();
 	for param_id in applied {
-		let Some((dirty_state, Some(_))) = storage.data.get(param_id) else { continue; };
+		let Some((dirty_state, _)) = storage.data.get(param_id) else { continue; };
 		let dirty_state = *dirty_state;
 		let Some(satisfied_requesters) = storage.requests.satisfied(param_id, dirty_state) else { continue; };
 		let item_idx = stored_items.len();
@@ -895,7 +893,7 @@ fn pass_applied<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut requesters: 
 	if deliveries.is_empty() { return; }
 	let stored_refs: SmallVec<[(ParamId, &DT::Data); 8]> = stored_items.iter().map(|&(param_id, _)| {
 		let (_, data) = storage.data.get(param_id).expect("just found");
-		(param_id, data.as_ref().expect("just found"))
+		(param_id, data)
 	}).collect();
 	requesters.pass_stored(&mut deliveries, &stored_refs);
 }
@@ -914,8 +912,7 @@ fn request_again<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut storage_par
 		let data = &storage.data;
 		let storage_requests = &storage.requests;
 		misses.push(idx, param_id, allowed_tick, || {
-			let stored = data.get(param_id).and_then(|(_, data)| data.as_ref())?;
-			Some((stored.clone(), storage_requests.diffs(param_id, allowed_tick)?))
+			Some((data.get(param_id)?.1.clone(), storage_requests.diffs(param_id, allowed_tick)?))
 		});
 	}
 	if !misses.param_ids.is_empty() {
@@ -928,7 +925,7 @@ fn request_again<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut storage_par
 			match fulfilling {
 				Fulfilling::Applied(data) => {
 					let dirty_state = storage.requests.applied(param_id, diffs_len);
-					storage.data.insert(param_id, (dirty_state, Some(data)));
+					storage.data.insert(param_id, (dirty_state, data));
 				}
 				Fulfilling::Applying(diff_fulfiller) => storage.requests.diffing(param_id, allowed_tick, diff_fulfiller, diffs_len),
 				Fulfilling::Requested(fulfiller) => storage.requests.passed_on(param_id, allowed_tick, fulfiller),
