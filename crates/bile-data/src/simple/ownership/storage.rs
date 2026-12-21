@@ -2,6 +2,7 @@ use std::marker::PhantomData;
 
 use bevy::prelude::*;
 use bevy_trait_query::{One, RegisterExt};
+use small_map::FxSmallMap;
 use smallvec::SmallVec;
 use tracy_client::span;
 
@@ -16,6 +17,7 @@ use super::super::{
 		DynStorageRequesterParams, FulfillerAPI, CostArgs, RequestArgs, StorageFulfillerAPI,
 		StorageFulfillerParams, StoragePassDataArgs, StorageRequesterAPI, StorageRequesterParams,
 	},
+	diff as diff_api,
 	storage::{Fulfillers, Fulfilling, MissBatch, Requesters, StorageRequests},
 };
 use super::api::{
@@ -62,7 +64,7 @@ struct CompletedTransfer<DT: DataType> {
 
 #[derive(Resource)]
 pub struct Storage<DT: DataType> {
-	data: IdMap<ParamId, (DirtyState, Option<DT::Data>)>,
+	data: IdMap<ParamId, (DirtyState, DT::Data)>,
 	requests: StorageRequests<DT>,
 	transfers: IdMap<ParamId, PendingTransfer>,
 	completed_transfers: IdMap<ParamId, CompletedTransfer<DT>>,
@@ -83,7 +85,7 @@ impl<DT: DataType> Storage<DT> {
 	pub fn get(&self, params: &DT::Params) -> Option<(DirtyState, DT::Data)> {
 		let param_id = self.requests.id(params)?;
 		let (dirty_state, data) = self.data.get(param_id)?;
-		Some((*dirty_state, data.clone()?))
+		Some((*dirty_state, data.clone()))
 	}
 
 	fn release_if_unused(&mut self, param_id: ParamId) {
@@ -253,10 +255,11 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 				self.requests.request(requester, param_id, request.allowed_tick, None);
 				continue;
 			}
-			let stored = self.data.get(param_id).and_then(|(dirty_state, data)| Some((*dirty_state, data.as_ref()?)));
-			if let Some((dirty_state, data)) = stored && dirty_state >= request.allowed_tick {
+			if let Some((dirty_state, data)) = self.data.get(param_id) && *dirty_state >= request.allowed_tick {
+				let dirty_state = *dirty_state;
+				let data = data.clone();
 				self.requests.request(requester, param_id, request.allowed_tick, Some(dirty_state));
-				out[idx].1 = Some((data.clone(), dirty_state));
+				out[idx].1 = Some((data, dirty_state));
 				continue;
 			}
 			self.requests.request(requester, param_id, request.allowed_tick, None);
@@ -266,8 +269,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 			let data = &self.data;
 			let storage_requests = &self.requests;
 			misses.push(idx, param_id, request.allowed_tick, || {
-				let stored = data.get(param_id).and_then(|(_, data)| data.as_ref())?;
-				Some((stored.clone(), storage_requests.diffs(param_id, request.allowed_tick)?))
+				Some((data.get(param_id)?.1.clone(), storage_requests.diffs(param_id, request.allowed_tick)?))
 			});
 		}
 
@@ -282,7 +284,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 				match fulfilling {
 					Fulfilling::Applied(data) => {
 						let dirty_state = self.requests.applied(param_id, diffs_len);
-						self.data.insert(param_id, (dirty_state, Some(data.clone())));
+						self.data.insert(param_id, (dirty_state, data.clone()));
 						let mut remaining = targets.len();
 						let mut data = Some(data);
 						for &req_idx in targets {
@@ -305,10 +307,11 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		for (idx, request) in requests.iter().enumerate() {
 			if out[idx].1.is_some() || blocked_during_transfer[idx] { continue; }
 			let param_id = param_ids[idx];
-			let stored = self.data.get(param_id).and_then(|(dirty_state, data)| Some((*dirty_state, data.as_ref()?)));
-			if let Some((dirty_state, data)) = stored && dirty_state >= request.allowed_tick {
+			if let Some((dirty_state, data)) = self.data.get(param_id) && *dirty_state >= request.allowed_tick {
+				let dirty_state = *dirty_state;
+				let data = data.clone();
 				self.requests.request(requester, param_id, request.allowed_tick, Some(dirty_state));
-				out[idx].1 = Some((data.clone(), dirty_state));
+				out[idx].1 = Some((data, dirty_state));
 			}
 		}
 		out
@@ -353,6 +356,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		let _zone = span!("simple::ownership::Storage::pass_data");
 		let mut accepted: SmallVec<[(usize, DirtyState); 8]> = SmallVec::new();
 		let mut deliveries: SmallVec<[(Entity, usize, DirtyState); 8]> = SmallVec::new();
+		let mut batch_ticks: FxSmallMap<8, ParamId, DirtyState> = FxSmallMap::default();
 		for (idx, pass_slot) in passes.iter_mut().enumerate() {
 			let Some(pass) = pass_slot.as_ref() else { continue; };
 			if let Some(transfer) = self.transfers.get(pass.param_id) && transfer.from == fulfiller {
@@ -370,7 +374,9 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 				*pass_slot = None;
 				continue;
 			};
-			if self.data.get(pass.param_id).is_some_and(|(stored, _)| *stored > dirty_state) {
+			let existing_tick = batch_ticks.get(&pass.param_id).copied()
+				.or_else(|| self.data.get(pass.param_id).map(|(stored, _)| *stored));
+			if existing_tick.is_some_and(|stored| stored > dirty_state) {
 				*pass_slot = None;
 				continue;
 			}
@@ -381,7 +387,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 			for requester in requesters {
 				deliveries.push((requester, idx, dirty_state));
 			}
-			self.data.insert(pass.param_id, (dirty_state, None));
+			batch_ticks.insert(pass.param_id, dirty_state);
 			accepted.push((idx, dirty_state));
 		}
 		if !deliveries.is_empty() {
@@ -389,7 +395,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		}
 		for (idx, dirty_state) in accepted {
 			let pass = passes[idx].take().expect("accepted pass must be Some");
-			self.data.insert(pass.param_id, (dirty_state, Some(pass.data)));
+			self.data.insert(pass.param_id, (dirty_state, pass.data));
 		}
 	}
 
@@ -411,6 +417,49 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		}
 		if !deliveries.is_empty() {
 			storage_params.get::<StorageFulfillerSystemParams<DT>>().dirty_data(&mut deliveries, dirtied);
+		}
+	}
+}
+
+impl<DT: DataType> diff_api::StorageDiffFulfillerAPI<DT> for Storage<DT> {
+	fn pass_diff_data(
+		&mut self,
+		storage_params: &mut DynStorageFulfillerParams<DT>,
+		fulfiller: Entity,
+		passes: &mut [Option<diff_api::StorageDiffPassDataArgs<DT>>],
+	) {
+		let _zone = span!("simple::ownership::Storage::pass_diff_data");
+		let mut accepted: SmallVec<[(usize, DirtyState); 8]> = SmallVec::new();
+		let mut deliveries: SmallVec<[(Entity, usize, DirtyState); 8]> = SmallVec::new();
+		let mut batch_ticks: FxSmallMap<8, ParamId, DirtyState> = FxSmallMap::default();
+		for (idx, pass_slot) in passes.iter_mut().enumerate() {
+			let Some(pass) = pass_slot.as_ref() else { continue; };
+			let Some(dirty_state) = self.requests.diff_answered(fulfiller, pass.param_id) else {
+				*pass_slot = None;
+				continue;
+			};
+			let existing_tick = batch_ticks.get(&pass.param_id).copied()
+				.or_else(|| self.data.get(pass.param_id).map(|(stored, _)| *stored));
+			if existing_tick.is_some_and(|stored| stored > dirty_state) {
+				*pass_slot = None;
+				continue;
+			}
+			let Some(requesters) = self.requests.pass_data(fulfiller, pass.param_id, dirty_state) else {
+				*pass_slot = None;
+				continue;
+			};
+			for requester in requesters {
+				deliveries.push((requester, idx, dirty_state));
+			}
+			batch_ticks.insert(pass.param_id, dirty_state);
+			accepted.push((idx, dirty_state));
+		}
+		if !deliveries.is_empty() {
+			storage_params.get::<StorageFulfillerSystemParams<DT>>().pass_diff_data(&mut deliveries, passes);
+		}
+		for (idx, dirty_state) in accepted {
+			let pass = passes[idx].take().expect("accepted pass must be Some");
+			self.data.insert(pass.param_id, (dirty_state, pass.data));
 		}
 	}
 }
@@ -588,7 +637,7 @@ fn pass_applied<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut requesters: 
 	let mut stored_entries: Vec<(ParamId, &DT::Data)> = Vec::with_capacity(applied.len());
 	let mut deliveries: Vec<(Entity, usize, DirtyState)> = Vec::new();
 	for &param_id in applied.iter() {
-		let Some((dirty_state, Some(data))) = storage.data.get(param_id) else { continue; };
+		let Some((dirty_state, data)) = storage.data.get(param_id) else { continue; };
 		let Some(satisfied_requesters) = storage.requests.satisfied(param_id, *dirty_state) else { continue; };
 		let entry_idx = stored_entries.len();
 		let mut any = false;
@@ -618,8 +667,7 @@ fn request_again<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut storage_par
 		let data = &storage.data;
 		let storage_requests = &storage.requests;
 		misses.push(idx, param_id, allowed_tick, || {
-			let stored = data.get(param_id).and_then(|(_, data)| data.as_ref())?;
-			Some((stored.clone(), storage_requests.diffs(param_id, allowed_tick)?))
+			Some((data.get(param_id)?.1.clone(), storage_requests.diffs(param_id, allowed_tick)?))
 		});
 	}
 	if misses.param_ids.is_empty() { return; }
@@ -632,7 +680,7 @@ fn request_again<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut storage_par
 		match fulfilling {
 			Fulfilling::Applied(data) => {
 				let dirty_state = storage.requests.applied(param_id, diffs_len);
-				storage.data.insert(param_id, (dirty_state, Some(data)));
+				storage.data.insert(param_id, (dirty_state, data));
 			}
 			Fulfilling::Applying(diff_fulfiller) => storage.requests.diffing(param_id, allowed_tick, diff_fulfiller, diffs_len),
 			Fulfilling::Requested(fulfiller) => storage.requests.passed_on(param_id, allowed_tick, fulfiller),
@@ -669,6 +717,7 @@ impl BileAddOwnershipStorage for App {
 		self.init_resource::<Storage<DT>>()
 			.register_component_as::<dyn StorageRequesterAPI<DT>, Storage<DT>>()
 			.register_component_as::<dyn StorageFulfillerAPI<DT>, Storage<DT>>()
+			.register_component_as::<dyn diff_api::StorageDiffFulfillerAPI<DT>, Storage<DT>>()
 			.register_component_as::<dyn StorageOwnershipAPI<DT>, Storage<DT>>()
 			.register_dyn_param::<StorageRequesterParams<DT>, StorageRequesterSystemParams<DT>>()
 			.register_dyn_param::<StorageFulfillerParams<DT>, StorageFulfillerSystemParams<DT>>()

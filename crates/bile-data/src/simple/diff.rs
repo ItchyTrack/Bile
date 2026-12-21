@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 use tracy_client::span;
 
 use crate::{DirtyState, ParamId, cancel_range::in_cancel_range, dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam}, id::IdMap, setup::DataType};
-use super::api::{CancelArgs, DynStorageFulfillerParams, StorageFulfillerAPI, StoragePassDataArgs};
+use super::api::{CancelArgs, DynStorageFulfillerParams};
 
 // ============================ Diff Fulfiller API ============================
 
@@ -225,19 +225,36 @@ impl<DT: DataType> FulfillerAPI<DT> for Fulfiller<DT> {
 	}
 }
 
+// ============================ Storage Diff Fulfiller API ============================
+
+pub struct StorageDiffPassDataArgs<DT: DataType> {
+	pub param_id: ParamId,
+	pub data: DT::Data,
+}
+
+#[bevy_trait_query::queryable]
+pub trait StorageDiffFulfillerAPI<DT: DataType> {
+	fn pass_diff_data(
+		&mut self,
+		storage_params: &mut DynStorageFulfillerParams<DT>,
+		fulfiller: Entity,
+		passes: &mut [Option<StorageDiffPassDataArgs<DT>>],
+	);
+}
+
 // ============================ Data Passer ============================
 
 #[derive(SystemParam)]
 pub struct DataPasser<'w, 's, DT: DataType> {
 	diff_fulfiller: ResMut<'w, Fulfiller<DT>>,
-	storage: Single<'w, 's, One<&'static mut dyn StorageFulfillerAPI<DT>>, With<IsResource>>,
+	storage: Single<'w, 's, One<&'static mut dyn StorageDiffFulfillerAPI<DT>>, With<IsResource>>,
 	storage_params: DynStorageFulfillerParams<'w, 's, DT>,
 }
 
 impl<DT: DataType> DataPasser<'_, '_, DT> {
 	// A diff applying node passes the data it did not apply the diffs to right away.
-	// The storage computes the dirty state from the dirties it gave, so `dirty_state` is ignored.
-	pub fn pass_data(&mut self, source_entity: Entity, passes: &mut [Option<StoragePassDataArgs<DT>>]) {
+	// The storage computes the dirty state from the dirties it gave.
+	pub fn pass_data(&mut self, source_entity: Entity, passes: &mut [Option<StorageDiffPassDataArgs<DT>>]) {
 		let mut any = false;
 		for slot in passes.iter_mut() {
 			let Some(pass) = slot.as_ref() else { continue; };
@@ -248,7 +265,7 @@ impl<DT: DataType> DataPasser<'_, '_, DT> {
 			}
 		}
 		if any {
-			self.storage.pass_data(&mut self.storage_params, self.diff_fulfiller.this_entity, passes);
+			self.storage.pass_diff_data(&mut self.storage_params, self.diff_fulfiller.this_entity, passes);
 		}
 	}
 }
