@@ -32,6 +32,7 @@ pub struct RequestArgs<DT: DataType> {
 	pub allowed_tick: DirtyState,
 	pub data: DT::Data,
 	pub diffs: SmallVec<[DT::Diff; 1]>,
+	pub last_applied_tick: u64,
 }
 
 // The diffs are the first dirties the stored data lacks, whole ticks up to the first dirty without a diff.
@@ -85,7 +86,7 @@ impl<DT: DataType> DynParam<FulfillerParams<DT>> for FulfillerSystemParams<DT> {
 #[derive(Resource)]
 pub struct Fulfiller<DT: DataType> {
 	this_entity: Entity,
-	applying: IdMap<ParamId, FxSmallMap<2, Entity, Option<DirtyState>>>, // ParamId -> Diff applying node -> The requested dirty state, None if that was cancelled
+	applying: IdMap<ParamId, FxSmallMap<2, Entity, Option<(DirtyState, u64)>>>, // ParamId -> Diff applying node -> (wanted, last_applied_tick), None if cancelled
 	_marker: PhantomData<fn() -> DT>,
 }
 
@@ -126,11 +127,11 @@ impl<DT: DataType> Fulfiller<DT> {
 		best
 	}
 	// If the node was asked for the data and that was not cancelled
-	fn applied(&mut self, source_entity: Entity, param_id: ParamId) -> bool {
-		let Some(applying) = self.applying.get_mut(param_id) else { return false; };
-		let wanted = applying.remove(&source_entity).flatten();
+	fn applied(&mut self, source_entity: Entity, param_id: ParamId) -> Option<u64> {
+		let applying = self.applying.get_mut(param_id)?;
+		let last_tick = applying.remove(&source_entity).flatten().map(|(_, tick)| tick);
 		if applying.is_empty() { self.applying.remove(param_id); }
-		wanted.is_some()
+		last_tick
 	}
 }
 
@@ -199,7 +200,7 @@ impl<DT: DataType> FulfillerAPI<DT> for Fulfiller<DT> {
 				if applied {
 					out[*orig_idx] = Some(req.data);
 				} else {
-					self.applying.get_or_default(req.param_id).insert(entity, Some(req.allowed_tick));
+					self.applying.get_or_default(req.param_id).insert(entity, Some((req.allowed_tick, req.last_applied_tick)));
 				}
 			}
 		}
@@ -215,7 +216,7 @@ impl<DT: DataType> FulfillerAPI<DT> for Fulfiller<DT> {
 			// A node can not be told to stop. So it is not asked again until it passes its data, which is dropped then.
 			if let Some(map) = self.applying.get_mut(cancel.param_id) {
 				map.retain(|_, wanted| {
-					if wanted.is_some_and(|wanted| in_cancel_range(wanted, cancel.latest, cancel.oldest)) {
+					if wanted.is_some_and(|(wanted, _)| in_cancel_range(wanted, cancel.latest, cancel.oldest)) {
 						*wanted = None;
 					}
 					true
@@ -229,6 +230,7 @@ impl<DT: DataType> FulfillerAPI<DT> for Fulfiller<DT> {
 
 pub struct StorageDiffPassDataArgs<DT: DataType> {
 	pub param_id: ParamId,
+	pub last_applied_tick: u64,
 	pub data: DT::Data,
 }
 
@@ -254,18 +256,16 @@ pub struct DataPasser<'w, 's, DT: DataType> {
 impl<DT: DataType> DataPasser<'_, '_, DT> {
 	// A diff applying node passes the data it did not apply the diffs to right away.
 	// The storage computes the dirty state from the dirties it gave.
-	pub fn pass_data(&mut self, source_entity: Entity, passes: &mut [Option<StorageDiffPassDataArgs<DT>>]) {
-		let mut any = false;
+	pub fn pass_data(&mut self, source_entity: Entity, passes: &mut [Option<(ParamId, DT::Data)>]) {
+		let mut out: SmallVec<[Option<StorageDiffPassDataArgs<DT>>; 8]> = SmallVec::with_capacity(passes.len());
 		for slot in passes.iter_mut() {
-			let Some(pass) = slot.as_ref() else { continue; };
-			if self.diff_fulfiller.applied(source_entity, pass.param_id) {
-				any = true;
-			} else {
-				*slot = None;
+			let Some((param_id, data)) = slot.take() else { continue; };
+			if let Some(last_applied_tick) = self.diff_fulfiller.applied(source_entity, param_id) {
+				out.push(Some(StorageDiffPassDataArgs { param_id, last_applied_tick, data }));
 			}
 		}
-		if any {
-			self.storage.pass_diff_data(&mut self.storage_params, self.diff_fulfiller.this_entity, passes);
+		if !out.is_empty() {
+			self.storage.pass_diff_data(&mut self.storage_params, self.diff_fulfiller.this_entity, &mut out);
 		}
 	}
 }

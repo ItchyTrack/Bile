@@ -151,11 +151,10 @@ struct Entry<DT: ComponentData> {
 	location: Option<Location<DT>>, // None until a node passed the data
 	requesters: FxSmallMap<2, Entity, (SmallVec<[DirtyState; 2]>, Option<DirtyState>)>,
 	fulfillers: FxSmallMap<2, Entity, (SmallVec<[DirtyState; 2]>, Option<DirtyState>)>,
-	diffing: Option<(Entity, Option<DirtyState>, Vec<(u64, Option<DT::Diff>)>)>,
-	dirties: Option<Vec<(u64, Option<DT::Diff>)>>,
+	diffing: Option<(Entity, Option<DirtyState>)>,
+	diffs: Vec<(u64, DT::Diff)>,
+	breaks: Vec<(usize, u64)>,
 	source: Option<Entity>,
-	has_below: u64,
-	applied_through: Option<u64>,
 }
 
 enum Location<DT: ComponentData> {
@@ -173,10 +172,9 @@ impl<DT: ComponentData> Default for Entry<DT> {
 			requesters: FxSmallMap::default(),
 			fulfillers: FxSmallMap::default(),
 			diffing: None,
-			dirties: None,
+			diffs: Vec::new(),
+			breaks: Vec::new(),
 			source: None,
-			has_below: 0,
-			applied_through: None,
 		}
 	}
 }
@@ -258,7 +256,7 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 			}
 			out.push((param_id, None));
 			let in_flight = entry.fulfillers.iter().any(|(_, (passed_on, _))| passed_on.contains(&request.allowed_tick))
-				|| entry.diffing.as_ref().is_some_and(|&(_, wanted, _)| wanted == Some(request.allowed_tick));
+				|| entry.diffing.as_ref().is_some_and(|&(_, wanted)| wanted == Some(request.allowed_tick));
 			if in_flight {
 				continue;
 			}
@@ -269,19 +267,17 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 			}
 			let diffs_len = if !stale_used.contains(&param_id)
 				&& entry.diffing.is_none()
-				&& let Some(dirties) = entry.dirties.as_ref()
 				&& let Some(location) = entry.location.as_ref()
 			{
-				let blocked = dirties.iter().find(|(_, diff)| diff.is_none()).map(|&(tick, _)| tick);
-				let (applicable, rest) = dirties.split_at(dirties.partition_point(|&(tick, _)| blocked.is_none_or(|blocked| tick < blocked)));
-				let rest_state = rest.first().map_or(DirtyState::UpToDate, |&(tick, _)| DirtyState::Dirty { tick });
+				let applicable_len = entry.breaks.first().map_or(entry.diffs.len(), |&(idx, _)| idx);
+				let rest_state = entry.breaks.first().map_or(DirtyState::UpToDate, |&(_, tick)| DirtyState::Dirty { tick });
 				let has_data = match location {
 					Location::Column(_) => true,
 					Location::Components => entry.holders.iter().next().is_some_and(|&holder| components.contains(holder)),
 				};
-				if !applicable.is_empty() && rest_state.satisfies(request.allowed_tick) && has_data {
+				if applicable_len > 0 && rest_state.satisfies(request.allowed_tick) && has_data {
 					stale_used.insert(param_id);
-					applicable.len()
+					applicable_len
 				} else {
 					0
 				}
@@ -327,8 +323,8 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 					for &miss_idx in &diff_miss_indices {
 						let param_id = cost_args[miss_idx].param_id;
 						let diffs_len = miss_diffs_lens[miss_idx];
-						let dirties = self.entries.get(param_id).expect("The diffs came from here").dirties.as_ref().expect("The diffs came from here");
-						diff_diffs.push(dirties[..diffs_len].iter().map(|(_, diff)| diff.clone().expect("before first dirty without a diff")).collect());
+						let diffs = &self.entries.get(param_id).expect("The diffs came from here").diffs;
+						diff_diffs.push(diffs[..diffs_len].iter().map(|(_, diff)| diff.clone()).collect());
 					}
 					let diff_cost_args: SmallVec<[diff_api::CostArgs<'_, DT>; 8]> = diff_miss_indices.iter()
 						.zip(&diff_diffs)
@@ -378,12 +374,14 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 							Location::Column(data) => data.clone(),
 							Location::Components => components.get(*entry.holders.iter().next().expect("diff winner has holder")).ok().cloned(),
 						};
+						let last_applied_tick = entry.diffs[miss_diffs_lens[idx] - 1].0;
 						diff_requests.push(Some(diff_api::RequestArgs {
 							param_id: arg.param_id,
 							params: arg.params.clone(),
 							allowed_tick: arg.allowed_tick,
 							data,
 							diffs: std::mem::take(&mut diff_diffs[pos]),
+							last_applied_tick,
 						}));
 					}
 					let applied = diff_fulfillers.get_mut(entity).expect("It was just found").1
@@ -393,10 +391,13 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 						let allowed_tick = cost_args[miss_idx].allowed_tick;
 						let diffs_len = miss_diffs_lens[miss_idx];
 						let entry = self.entries.get_mut(param_id).expect("The diffs came from here");
-						let dirties = entry.dirties.as_mut().expect("The diffs came from here");
 						if let Some(data) = applied_data {
-							entry.applied_through = dirties.drain(..diffs_len).last().map(|(tick, _)| tick);
-							let dirty_state = dirties.first().map_or(DirtyState::UpToDate, |&(tick, _)| DirtyState::Dirty { tick });
+							entry.diffs.drain(..diffs_len);
+							for (idx, _) in entry.breaks.iter_mut() { *idx -= diffs_len; }
+							let dirty_state = match (entry.breaks.first(), entry.diffs.first()) {
+								(Some(&(0, tick)), _) | (_, Some(&(tick, _))) => DirtyState::Dirty { tick },
+								_ => DirtyState::UpToDate,
+							};
 							entry.stored = Some(dirty_state);
 							entry.location = Some(Location::Column(data.clone()));
 							self.moved.insert(param_id);
@@ -425,8 +426,7 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 								out[req_idx].1 = Some((item_data, dirty_state));
 							}
 						} else {
-							let handed = dirties.drain(..diffs_len).collect();
-							entry.diffing = Some((entity, Some(allowed_tick), handed));
+							entry.diffing = Some((entity, Some(allowed_tick)));
 						}
 					}
 				}
@@ -519,10 +519,9 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 					if entry.requesters.is_empty() {
 						let fulfillers = std::mem::take(&mut entry.fulfillers);
 						let diffing = entry.diffing.take();
-						entry.dirties = None;
+						entry.diffs.clear();
+						entry.breaks.clear();
 						entry.source = None;
-						entry.has_below = 0;
-						entry.applied_through = None;
 						cancel_grouped.extend(
 							fulfillers.into_iter()
 								.map(|(fulfiller, _)| fulfiller)
@@ -534,7 +533,7 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 							self.entries.remove(param_id);
 						}
 					} else {
-						let Entry { requesters, fulfillers, diffing, dirties, source, .. } = entry;
+						let Entry { requesters, fulfillers, diffing, source, .. } = entry;
 						let unwaited = |dirty_state: &DirtyState| in_cancel_range(*dirty_state, latest, oldest) && !requesters.iter().any(|(_, (waiting, _))| waiting.contains(dirty_state));
 						if fulfillers.iter().any(|(_, (passed_on, used))| used.is_some() || !passed_on.iter().all(unwaited)) {
 							fulfillers.retain(|&fulfiller, (passed_on, used)| {
@@ -553,13 +552,9 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 								!passed_on.is_empty() || used.is_some()
 							});
 						}
-						if let Some((diff_fulfiller, Some(wanted), _)) = *diffing && unwaited(&wanted) {
+						if let Some((diff_fulfiller, Some(wanted))) = *diffing && unwaited(&wanted) {
 							cancel_grouped.push((diff_fulfiller, param_id, latest, oldest));
-							let (_, _, mut handed) = diffing.take().expect("It was just found");
-							let dirties = dirties.as_mut().expect("The diffs came from here");
-							handed.append(dirties);
-							handed.sort_by_key(|&(tick, _)| tick);
-							*dirties = handed;
+							*diffing = None;
 						}
 					}
 				}
@@ -637,23 +632,24 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 			}
 			entry.stored = Some(dirty_state);
 			entry.source = Some(fulfiller);
-			entry.has_below = match dirty_state { DirtyState::Dirty { tick } => tick, DirtyState::UpToDate => 0 };
-			entry.applied_through = None;
-			if let Some((_, wanted, handed)) = &mut entry.diffing && let Some(wanted) = wanted.take() {
+			if let Some((_, wanted)) = &mut entry.diffing && let Some(wanted) = wanted.take() {
 				self.fell_short.push((pass.param_id, wanted));
-				let mut restored = std::mem::take(handed);
-				let dirties = entry.dirties.as_mut().expect("The diffs came from here");
-				restored.append(dirties);
-				restored.sort_by_key(|&(tick, _)| tick);
-				*dirties = restored;
 			}
-			match (&mut entry.dirties, dirty_state) {
-				(dirties, DirtyState::UpToDate) => *dirties = Some(Vec::new()),
-				(Some(dirties), DirtyState::Dirty { tick }) => {
-					dirties.retain(|&(dirty_tick, _)| dirty_tick >= tick);
-					if dirties.first().is_none_or(|&(first, _)| first > tick) { dirties.insert(0, (tick, None)); }
+			match dirty_state {
+				DirtyState::UpToDate => { entry.diffs.clear(); entry.breaks.clear(); }
+				DirtyState::Dirty { tick } => {
+					let drop_count = entry.diffs.partition_point(|&(t, _)| t < tick);
+					entry.diffs.drain(..drop_count);
+					entry.breaks.retain_mut(|(idx, t)| if *t < tick { false } else { *idx -= drop_count; true });
+					let first = match (entry.breaks.first(), entry.diffs.first()) {
+						(Some(&(0, t)), _) | (_, Some(&(t, _))) => Some(t),
+						_ => None,
+					};
+					if first.is_none_or(|t| t > tick) {
+						if let Some(front) = entry.breaks.first_mut() && front.0 == 0 { front.1 = tick; }
+						else { entry.breaks.insert(0, (0, tick)); }
+					}
 				}
-				(None, _) => {}
 			}
 			// The wants are not requesters, they get the data at the end of the bile update
 			entry.requesters.retain(|&requester, (waiting, usage)| {
@@ -698,14 +694,13 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 		let mut deliveries: SmallVec<[(Entity, usize); 8]> = SmallVec::new();
 		for (idx, &DirtyDataArgs { param_id, last_clean_tick, diff }) in dirtied.iter().enumerate() {
 			let Some(entry) = self.entries.get_mut(param_id) else { continue; };
-			if last_clean_tick >= entry.has_below {
-				if let Some(stored) = &mut entry.stored {
-					*stored = (*stored).min(DirtyState::Dirty { tick: last_clean_tick });
-					self.unsatisfied.insert(param_id);
-				}
-				if let Some(dirties) = &mut entry.dirties {
-					let diff = diff.filter(|_| entry.applied_through.is_none_or(|applied_through| last_clean_tick > applied_through));
-					dirties.insert(dirties.partition_point(|&(tick, _)| tick <= last_clean_tick), (last_clean_tick, diff.cloned()));
+			if let Some(stored) = &mut entry.stored {
+				*stored = (*stored).min(DirtyState::Dirty { tick: last_clean_tick });
+				self.unsatisfied.insert(param_id);
+				if let Some(diff) = diff {
+					entry.diffs.push((last_clean_tick, diff.clone()));
+				} else if entry.breaks.last().is_none_or(|&(idx, _)| idx != entry.diffs.len()) {
+					entry.breaks.push((entry.diffs.len(), last_clean_tick));
 				}
 			}
 			for (&requester, _) in entry.requesters.iter() {
@@ -749,20 +744,25 @@ impl<DT: ComponentData> diff_api::StorageDiffFulfillerAPI<DT> for ComponentStora
 				*pass_slot = None;
 				continue;
 			};
-			if !entry.diffing.as_ref().is_some_and(|&(diff_fulfiller, ..)| diff_fulfiller == fulfiller) {
+			if !entry.diffing.as_ref().is_some_and(|&(diff_fulfiller, _)| diff_fulfiller == fulfiller) {
 				*pass_slot = None;
 				continue;
 			}
-			let (_, wanted, handed) = entry.diffing.take().expect("It was just found");
-			let dirties = entry.dirties.as_mut().expect("The diffs came from here");
-			if let Some(&(last, _)) = handed.last() {
-				entry.applied_through = Some(last);
-				for (_, diff) in dirties.iter_mut().filter(|(tick, _)| *tick <= last) { *diff = None; }
-			}
-			let dirty_state = dirties.first().map_or(DirtyState::UpToDate, |&(tick, _)| DirtyState::Dirty { tick });
+			let (_, wanted) = entry.diffing.take().expect("It was just found");
 			let Some(wanted) = wanted else {
 				*pass_slot = None;
 				continue;
+			};
+			let Ok(applied_idx) = entry.diffs.binary_search_by_key(&pass.last_applied_tick, |&(t, _)| t) else {
+				*pass_slot = None;
+				continue;
+			};
+			let drop_count = applied_idx + 1;
+			entry.diffs.drain(..drop_count);
+			entry.breaks.retain_mut(|(idx, _)| if *idx < drop_count { false } else { *idx -= drop_count; true });
+			let dirty_state = match (entry.breaks.first(), entry.diffs.first()) {
+				(Some(&(0, tick)), _) | (_, Some(&(tick, _))) => DirtyState::Dirty { tick },
+				_ => DirtyState::UpToDate,
 			};
 			if !dirty_state.satisfies(wanted) {
 				self.fell_short.push((pass.param_id, wanted));
@@ -897,25 +897,23 @@ fn request_again<DT: ComponentData>(
 		if entry.stored.is_some_and(|stored| stored >= allowed_tick) { continue; }
 		let waited = entry.requesters.iter().any(|(_, (waiting, _))| waiting.contains(&allowed_tick));
 		let in_flight = entry.fulfillers.iter().any(|(_, (passed_on, _))| passed_on.contains(&allowed_tick))
-			|| entry.diffing.as_ref().is_some_and(|&(_, wanted, _)| wanted == Some(allowed_tick));
+			|| entry.diffing.as_ref().is_some_and(|&(_, wanted)| wanted == Some(allowed_tick));
 		if !waited || in_flight { continue; }
 		let key = (param_id, allowed_tick);
 		if miss_index_map.contains_key(&key) { continue; }
 		let diffs_len = if !stale_used.contains(&param_id)
 			&& entry.diffing.is_none()
-			&& let Some(dirties) = entry.dirties.as_ref()
 			&& let Some(location) = entry.location.as_ref()
 		{
-			let blocked = dirties.iter().find(|(_, diff)| diff.is_none()).map(|&(tick, _)| tick);
-			let (applicable, rest) = dirties.split_at(dirties.partition_point(|&(tick, _)| blocked.is_none_or(|blocked| tick < blocked)));
-			let rest_state = rest.first().map_or(DirtyState::UpToDate, |&(tick, _)| DirtyState::Dirty { tick });
+			let applicable_len = entry.breaks.first().map_or(entry.diffs.len(), |&(idx, _)| idx);
+			let rest_state = entry.breaks.first().map_or(DirtyState::UpToDate, |&(_, tick)| DirtyState::Dirty { tick });
 			let has_data = match location {
 				Location::Column(_) => true,
 				Location::Components => entry.holders.iter().next().is_some_and(|&holder| components.contains(holder)),
 			};
-			if !applicable.is_empty() && rest_state.satisfies(allowed_tick) && has_data {
+			if applicable_len > 0 && rest_state.satisfies(allowed_tick) && has_data {
 				stale_used.insert(param_id);
-				applicable.len()
+				applicable_len
 			} else {
 				0
 			}
@@ -960,8 +958,8 @@ fn request_again<DT: ComponentData>(
 			for &miss_idx in &diff_miss_indices {
 				let param_id = cost_args[miss_idx].param_id;
 				let diffs_len = miss_diffs_lens[miss_idx];
-				let dirties = storage.entries.get(param_id).expect("The diffs came from here").dirties.as_ref().expect("The diffs came from here");
-				diff_diffs.push(dirties[..diffs_len].iter().map(|(_, diff)| diff.clone().expect("before first dirty without a diff")).collect());
+				let diffs = &storage.entries.get(param_id).expect("The diffs came from here").diffs;
+				diff_diffs.push(diffs[..diffs_len].iter().map(|(_, diff)| diff.clone()).collect());
 			}
 			let diff_cost_args: SmallVec<[diff_api::CostArgs<'_, DT>; 8]> = diff_miss_indices.iter()
 				.zip(&diff_diffs)
@@ -1011,12 +1009,14 @@ fn request_again<DT: ComponentData>(
 					Location::Column(data) => data.clone(),
 					Location::Components => components.get(*entry.holders.iter().next().expect("diff winner has holder")).ok().cloned(),
 				};
+				let last_applied_tick = entry.diffs[miss_diffs_lens[idx] - 1].0;
 				diff_requests.push(Some(diff_api::RequestArgs {
 					param_id: arg.param_id,
 					params: arg.params.clone(),
 					allowed_tick: arg.allowed_tick,
 					data,
 					diffs: std::mem::take(&mut diff_diffs[pos]),
+					last_applied_tick,
 				}));
 			}
 			let applied = diff_fulfillers.get_mut(entity).expect("It was just found").1
@@ -1026,18 +1026,20 @@ fn request_again<DT: ComponentData>(
 				let allowed_tick = cost_args[miss_idx].allowed_tick;
 				let diffs_len = miss_diffs_lens[miss_idx];
 				let entry = storage.entries.get_mut(param_id).expect("The diffs came from here");
-				let dirties = entry.dirties.as_mut().expect("The diffs came from here");
 				if let Some(data) = applied_data {
-					entry.applied_through = dirties.drain(..diffs_len).last().map(|(tick, _)| tick);
-					let dirty_state = dirties.first().map_or(DirtyState::UpToDate, |&(tick, _)| DirtyState::Dirty { tick });
+					entry.diffs.drain(..diffs_len);
+					for (idx, _) in entry.breaks.iter_mut() { *idx -= diffs_len; }
+					let dirty_state = match (entry.breaks.first(), entry.diffs.first()) {
+						(Some(&(0, tick)), _) | (_, Some(&(tick, _))) => DirtyState::Dirty { tick },
+						_ => DirtyState::UpToDate,
+					};
 					entry.stored = Some(dirty_state);
 					entry.location = Some(Location::Column(data));
 					storage.moved.insert(param_id);
 					storage.unsatisfied.insert(param_id);
 					storage.applied.push(param_id);
 				} else {
-					let handed = dirties.drain(..diffs_len).collect();
-					entry.diffing = Some((entity, Some(allowed_tick), handed));
+					entry.diffing = Some((entity, Some(allowed_tick)));
 				}
 			}
 		}
