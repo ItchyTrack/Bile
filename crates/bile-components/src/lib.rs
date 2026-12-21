@@ -151,7 +151,7 @@ struct Entry<DT: ComponentData> {
 	location: Option<Location<DT>>, // None until a node passed the data
 	requesters: FxSmallMap<2, Entity, (SmallVec<[DirtyState; 2]>, Option<DirtyState>)>,
 	fulfillers: FxSmallMap<2, Entity, (SmallVec<[DirtyState; 2]>, Option<DirtyState>)>,
-	diffing: Option<(Entity, Option<DirtyState>)>,
+	diffing: Option<(Entity, DirtyState)>,
 	diffs: Vec<(u64, DT::Diff)>,
 	breaks: Vec<(usize, u64)>,
 	source: Option<Entity>,
@@ -256,7 +256,7 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 			}
 			out.push((param_id, None));
 			let in_flight = entry.fulfillers.iter().any(|(_, (passed_on, _))| passed_on.contains(&request.allowed_tick))
-				|| entry.diffing.as_ref().is_some_and(|&(_, wanted)| wanted == Some(request.allowed_tick));
+				|| entry.diffing.is_some_and(|(_, wanted)| wanted == request.allowed_tick);
 			if in_flight {
 				continue;
 			}
@@ -426,7 +426,7 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 								out[req_idx].1 = Some((item_data, dirty_state));
 							}
 						} else {
-							entry.diffing = Some((entity, Some(allowed_tick)));
+							entry.diffing = Some((entity, allowed_tick));
 						}
 					}
 				}
@@ -552,7 +552,7 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 								!passed_on.is_empty() || used.is_some()
 							});
 						}
-						if let Some((diff_fulfiller, Some(wanted))) = *diffing && unwaited(&wanted) {
+						if let Some((diff_fulfiller, wanted)) = *diffing && unwaited(&wanted) {
 							cancel_grouped.push((diff_fulfiller, param_id, latest, oldest));
 							*diffing = None;
 						}
@@ -632,7 +632,7 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 			}
 			entry.stored = Some(dirty_state);
 			entry.source = Some(fulfiller);
-			if let Some((_, wanted)) = &mut entry.diffing && let Some(wanted) = wanted.take() {
+			if let Some((_, wanted)) = entry.diffing.take() {
 				self.fell_short.push((pass.param_id, wanted));
 			}
 			match dirty_state {
@@ -744,15 +744,11 @@ impl<DT: ComponentData> diff_api::StorageDiffFulfillerAPI<DT> for ComponentStora
 				*pass_slot = None;
 				continue;
 			};
-			if !entry.diffing.as_ref().is_some_and(|&(diff_fulfiller, _)| diff_fulfiller == fulfiller) {
+			if !entry.diffing.is_some_and(|(diff_fulfiller, _)| diff_fulfiller == fulfiller) {
 				*pass_slot = None;
 				continue;
 			}
 			let (_, wanted) = entry.diffing.take().expect("It was just found");
-			let Some(wanted) = wanted else {
-				*pass_slot = None;
-				continue;
-			};
 			let Ok(applied_idx) = entry.diffs.binary_search_by_key(&pass.last_applied_tick, |&(t, _)| t) else {
 				*pass_slot = None;
 				continue;
@@ -897,7 +893,7 @@ fn request_again<DT: ComponentData>(
 		if entry.stored.is_some_and(|stored| stored >= allowed_tick) { continue; }
 		let waited = entry.requesters.iter().any(|(_, (waiting, _))| waiting.contains(&allowed_tick));
 		let in_flight = entry.fulfillers.iter().any(|(_, (passed_on, _))| passed_on.contains(&allowed_tick))
-			|| entry.diffing.as_ref().is_some_and(|&(_, wanted)| wanted == Some(allowed_tick));
+			|| entry.diffing.is_some_and(|(_, wanted)| wanted == allowed_tick);
 		if !waited || in_flight { continue; }
 		let key = (param_id, allowed_tick);
 		if miss_index_map.contains_key(&key) { continue; }
@@ -1039,7 +1035,7 @@ fn request_again<DT: ComponentData>(
 					storage.unsatisfied.insert(param_id);
 					storage.applied.push(param_id);
 				} else {
-					entry.diffing = Some((entity, Some(allowed_tick)));
+					entry.diffing = Some((entity, allowed_tick));
 				}
 			}
 		}
