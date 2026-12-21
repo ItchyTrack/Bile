@@ -231,7 +231,7 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 			{
 				let data = match location {
 					Location::Column(data) => Some(data.clone()),
-					Location::Components => entry.holders.iter().next().and_then(|&holder| components.get(holder).ok().cloned()),
+					Location::Components => entry.holders.iter().next().map(|&holder| components.get(holder).ok().cloned()),
 				};
 				if let Some(data) = data {
 					if let Some((waiting, usage)) = entry.requesters.get_mut(&requester) {
@@ -476,7 +476,7 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 				{
 					let data = match location {
 						Location::Column(data) => Some(data.clone()),
-						Location::Components => entry.holders.iter().next().and_then(|&holder| components.get(holder).ok().cloned()),
+						Location::Components => entry.holders.iter().next().map(|&holder| components.get(holder).ok().cloned()),
 					};
 					if let Some(data) = data {
 						if let Some((waiting, usage)) = entry.requesters.get_mut(&requester) {
@@ -548,7 +548,7 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 										cancel_ranges.push((l, o));
 									}
 								});
-								passed_on.retain(|&dirty_state| !cancel_ranges.iter().any(|&(l, o)| in_cancel_range(dirty_state, l, o)));
+								passed_on.retain(|dirty_state| !cancel_ranges.iter().any(|&(l, o)| in_cancel_range(*dirty_state, l, o)));
 								cancel_grouped.extend(cancel_ranges.drain(..).map(|(l, o)| (fulfiller, param_id, l, o)));
 								!passed_on.is_empty() || used.is_some()
 							});
@@ -656,14 +656,15 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 				(None, _) => {}
 			}
 			// The wants are not requesters, they get the data at the end of the bile update
-			for (&requester, (waiting, usage)) in entry.requesters.iter_mut() {
+			entry.requesters.retain(|&requester, (waiting, usage)| {
 				let count = waiting.partition_point(|&w| w <= dirty_state);
 				if count > 0 {
 					*usage = Some(waiting[count - 1]);
 					waiting.drain(..count);
 					deliveries.push((requester, idx, dirty_state));
 				}
-			}
+				true
+			});
 			accepted.push(idx);
 		}
 		if !deliveries.is_empty() {
@@ -772,14 +773,15 @@ impl<DT: ComponentData> diff_api::StorageDiffFulfillerAPI<DT> for ComponentStora
 			}
 			entry.stored = Some(dirty_state);
 			// The wants are not requesters, they get the data at the end of the bile update
-			for (&requester, (waiting, usage)) in entry.requesters.iter_mut() {
+			entry.requesters.retain(|&requester, (waiting, usage)| {
 				let count = waiting.partition_point(|&w| w <= dirty_state);
 				if count > 0 {
 					*usage = Some(waiting[count - 1]);
 					waiting.drain(..count);
 					deliveries.push((requester, idx, dirty_state));
 				}
-			}
+				true
+			});
 			accepted.push(idx);
 		}
 		if !deliveries.is_empty() {
@@ -838,12 +840,12 @@ fn pass_applied<DT: ComponentData>(
 		let Some(location) = entry.location.as_ref() else { continue; };
 		let data = match location {
 			Location::Column(data) => Some(data.clone()),
-			Location::Components => entry.holders.iter().next().and_then(|&holder| components.get(holder).ok().cloned()),
+			Location::Components => entry.holders.iter().next().map(|&holder| components.get(holder).ok().cloned()),
 		};
 		let Some(data) = data else { continue; };
 		let idx = entries.len();
 		let mut any = false;
-		for (&requester, (waiting, usage)) in entry.requesters.iter_mut() {
+		entry.requesters.retain(|&requester, (waiting, usage)| {
 			let count = waiting.partition_point(|&w| w <= dirty_state);
 			if count > 0 {
 				*usage = Some(waiting[count - 1]);
@@ -851,7 +853,8 @@ fn pass_applied<DT: ComponentData>(
 				deliveries.push((requester, idx, dirty_state));
 				any = true;
 			}
-		}
+			true
+		});
 		if any {
 			entries.push((param_id, dirty_state, data));
 		}

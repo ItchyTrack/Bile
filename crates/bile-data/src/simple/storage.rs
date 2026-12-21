@@ -399,7 +399,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 							cancel_ranges.push((l, o));
 						}
 					});
-					passed_on.retain(|&dirty_state| !cancel_ranges.iter().any(|&(l, o)| in_cancel_range(dirty_state, l, o)));
+					passed_on.retain(|dirty_state| !cancel_ranges.iter().any(|&(l, o)| in_cancel_range(*dirty_state, l, o)));
 					cancel_grouped.extend(cancel_ranges.drain(..).map(|(l, o)| (fulfiller, param_id, l, o)));
 					!passed_on.is_empty() || used.is_some()
 				});
@@ -504,14 +504,15 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 				}
 				(None, _) => {}
 			}
-			for (&requester, (waiting, usage)) in entry.requesters.iter_mut() {
+			entry.requesters.retain(|&requester, (waiting, usage)| {
 				let count = waiting.partition_point(|&w| w <= dirty_state);
 				if count > 0 {
 					*usage = Some(waiting[count - 1]);
 					waiting.drain(..count);
 					deliveries.push((requester, idx, dirty_state));
 				}
-			}
+				true
+			});
 			accepted.push(idx);
 		}
 		if !deliveries.is_empty() {
@@ -618,14 +619,15 @@ impl<DT: DataType> diff_api::StorageDiffFulfillerAPI<DT> for Storage<DT> {
 				continue;
 			}
 			entry.stored = Some(dirty_state);
-			for (&requester, (waiting, usage)) in entry.requesters.iter_mut() {
+			entry.requesters.retain(|&requester, (waiting, usage)| {
 				let count = waiting.partition_point(|&w| w <= dirty_state);
 				if count > 0 {
 					*usage = Some(waiting[count - 1]);
 					waiting.drain(..count);
 					deliveries.push((requester, idx, dirty_state));
 				}
-			}
+				true
+			});
 			accepted.push(idx);
 		}
 		if !deliveries.is_empty() {
@@ -666,14 +668,15 @@ fn pass_applied<DT: DataType>(
 		let Some(entry) = storage.entries.get_mut(param_id) else { continue; };
 		let Some(dirty_state) = entry.stored else { continue; };
 		if entry.data.is_none() { continue; }
-		for (&requester, (waiting, usage)) in entry.requesters.iter_mut() {
+		entry.requesters.retain(|&requester, (waiting, usage)| {
 			let count = waiting.partition_point(|&w| w <= dirty_state);
 			if count > 0 {
 				*usage = Some(waiting[count - 1]);
 				waiting.drain(..count);
 				deliveries.push((requester, param_id, dirty_state));
 			}
-		}
+			true
+		});
 	}
 	if deliveries.is_empty() { return; }
 	deliveries.sort_by_key(|(entity, ..)| *entity);
