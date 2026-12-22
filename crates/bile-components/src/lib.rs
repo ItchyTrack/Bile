@@ -585,7 +585,7 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 	) {
 		let mut deliveries: SmallVec<[(Entity, ParamId); 8]> = SmallVec::new();
 		for pass_slot in passes.iter_mut() {
-			let Some(pass) = pass_slot.as_ref() else { continue; };
+			let Some(pass) = pass_slot.as_ref() else { panic!("This should not happen.") };
 			let param_id = pass.param_id;
 			let Some(entry) = self.entries.get_mut(param_id) else {
 				*pass_slot = None;
@@ -708,7 +708,7 @@ impl<DT: ComponentData> diff_api::StorageDiffFulfillerAPI<DT> for ComponentStora
 	) {
 		let mut deliveries: SmallVec<[(Entity, ParamId); 8]> = SmallVec::new();
 		for pass_slot in passes.iter_mut() {
-			let Some(pass) = pass_slot.as_ref() else { continue; };
+			let Some(pass) = pass_slot.as_ref() else { panic!("This should not happen.") };
 			let param_id = pass.param_id;
 			let Some(entry) = self.entries.get_mut(param_id) else {
 				*pass_slot = None;

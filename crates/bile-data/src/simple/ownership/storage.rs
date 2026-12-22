@@ -556,7 +556,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		let _zone = span!("simple::ownership::Storage::pass_data");
 		let mut deliveries: SmallVec<[(Entity, ParamId); 8]> = SmallVec::new();
 		for pass_slot in passes.iter_mut() {
-			let Some(pass) = pass_slot.as_ref() else { continue; };
+			let Some(pass) = pass_slot.as_ref() else { panic!("This should not happen.") };
 			let param_id = pass.param_id;
 			if let Some(transfer) = self.transfers.get(param_id) && transfer.from == fulfiller {
 				let StoragePassDataArgs { param_id, dirty_state, data } = pass_slot.take().expect("just checked Some");
@@ -688,7 +688,7 @@ impl<DT: DataType> diff_api::StorageDiffFulfillerAPI<DT> for Storage<DT> {
 		let _zone = span!("simple::ownership::Storage::pass_diff_data");
 		let mut deliveries: SmallVec<[(Entity, ParamId); 8]> = SmallVec::new();
 		for pass_slot in passes.iter_mut() {
-			let Some(pass) = pass_slot.as_ref() else { continue; };
+			let Some(pass) = pass_slot.as_ref() else { panic!("This should not happen.") };
 			let param_id = pass.param_id;
 			let Some(entry) = self.entries.get_mut(param_id) else {
 				*pass_slot = None;
