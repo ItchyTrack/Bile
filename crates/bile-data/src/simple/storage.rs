@@ -295,8 +295,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 							allowed_tick: arg.allowed_tick,
 						})
 					}));
-					fulfillers.get_mut(entity).expect("It was just found").1
-						.request(&mut fulfiller_params, &mut reg_requests);
+					fulfillers.get_mut(entity).expect("It was just found").1.request(&mut fulfiller_params, &mut reg_requests);
 					for &(_, miss_idx) in chunk {
 						let param_id = cost_args[miss_idx].param_id;
 						let allowed_tick = cost_args[miss_idx].allowed_tick;
@@ -446,7 +445,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		let _zone = span!("simple::Storage::pass_data");
 		let mut deliveries: SmallVec<[(Entity, ParamId); 8]> = SmallVec::new();
 		for pass_slot in passes.iter_mut() {
-			let Some(pass) = pass_slot.as_ref() else { continue; };
+			let Some(pass) = pass_slot.as_ref() else { panic!("This should not happen.") };
 			let param_id = pass.param_id;
 			let Some(entry) = self.entries.get_mut(param_id) else {
 				*pass_slot = None;
@@ -567,7 +566,7 @@ impl<DT: DataType> diff_api::StorageDiffFulfillerAPI<DT> for Storage<DT> {
 		let _zone = span!("simple::Storage::pass_diff_data");
 		let mut deliveries: SmallVec<[(Entity, ParamId); 8]> = SmallVec::new();
 		for pass_slot in passes.iter_mut() {
-			let Some(pass) = pass_slot.as_ref() else { continue; };
+			let Some(pass) = pass_slot.as_ref() else { panic!("This should not happen.") };
 			let param_id = pass.param_id;
 			let Some(entry) = self.entries.get_mut(param_id) else {
 				*pass_slot = None;
