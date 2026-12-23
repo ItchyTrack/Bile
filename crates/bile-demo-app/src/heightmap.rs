@@ -124,6 +124,7 @@ struct HeightmapSource {
 	live: HashMap<TileKey, (ParamId, BTreeSet<DirtyState>, Option<DirtyState>)>, // the requests it still works on, and the freshest request its last heights were for
 	by_param: IdMap<ParamId, TileKey>,
 	tasks: Vec<(TileKey, Task<Heights>, DirtyState)>, // and the state of the heights, older if the tile was edited since
+	diff_passes: Vec<diff_api::StorageDiffPassDataArgs<Heightmap>>,
 }
 
 impl HeightmapSource {
@@ -171,17 +172,15 @@ impl simple::diff::DiffApplyingNode<Heightmap> for HeightmapSource {
 		smallvec::smallvec![Some(0.5); requests.len()]
 	}
 
-	fn apply(&mut self, requests: &mut Vec<DiffApplyArgs<'_, Heightmap>>) -> SmallVec<[bool; 4]> {
-		let mut out = SmallVec::with_capacity(requests.len());
-		for DiffApplyArgs { data: heights, diffs, .. } in requests.drain(..) {
-			let heights = Arc::make_mut(heights);
-			for (index, value) in heights.values.iter_mut().enumerate() {
-				let position = heights.min + Vec2::new((index % SAMPLES) as f32, (index / SAMPLES) as f32) * heights.step;
+	fn apply(&mut self, requests: &mut Vec<DiffApplyArgs<Heightmap>>) {
+		for DiffApplyArgs { param_id, data: mut heights, diffs, last_applied_tick, .. } in requests.drain(..) {
+			let heights_mut = Arc::make_mut(&mut heights);
+			for (index, value) in heights_mut.values.iter_mut().enumerate() {
+				let position = heights_mut.min + Vec2::new((index % SAMPLES) as f32, (index / SAMPLES) as f32) * heights_mut.step;
 				*value += diffs.iter().map(|raised| offset(raised, position)).sum::<f32>();
 			}
-			out.push(true);
+			self.diff_passes.push(diff_api::StorageDiffPassDataArgs { param_id, last_applied_tick, data: heights });
 		}
-		out
 	}
 }
 
@@ -213,6 +212,16 @@ fn apply_height_edits(
 		.collect();
 	if !dirtied.is_empty() {
 		dirtier.mark_dirty(&dirtied);
+	}
+}
+
+fn pass_diff_heightmaps(
+	mut source: Single<&mut HeightmapSource>,
+	mut diff_passer: diff_api::DataPasser<Heightmap>,
+) {
+	if !source.diff_passes.is_empty() {
+		diff_passer.pass_data(&mut source.diff_passes);
+		source.diff_passes.clear();
 	}
 }
 
@@ -256,11 +265,11 @@ impl Plugin for HeightmapPlugin {
 		noise.set_fractal_type(Some(FractalType::FBm));
 		noise.set_fractal_octaves(Some(5));
 		let sampler = HeightSampler { noise: Arc::new(noise), overrides: Arc::default() };
-		app.world_mut().spawn(HeightmapSource { sampler: sampler.clone(), live: HashMap::new(), by_param: IdMap::default(), tasks: Vec::new() });
+		app.world_mut().spawn(HeightmapSource { sampler: sampler.clone(), live: HashMap::new(), by_param: IdMap::default(), tasks: Vec::new(), diff_passes: Vec::new() });
 		app.insert_resource(HeightField { sampler, edited: Vec::new(), raised: HashMap::new() });
 		app.add_simple_storage::<Heightmap>()
 			.register_component_as::<dyn FulfillerAPI<Heightmap>, HeightmapSource>()
 			.register_diff_applier::<Heightmap, HeightmapSource>()
-			.add_systems(Update, (apply_height_edits, finish_heightmaps).chain().in_set(HeightmapSystems));
+			.add_systems(Update, (apply_height_edits, pass_diff_heightmaps, finish_heightmaps).chain().in_set(HeightmapSystems));
 	}
 }
