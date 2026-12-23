@@ -1,137 +1,96 @@
 use bevy::prelude::*;
 use bevy_trait_query::RegisterExt;
 use bile_data::{
-	BileDataSchedule, BileDataSystemSet, DirtyState, IdMap, ParamId,
-	simple::{api as simple_api, ownership::storage::BileAddOwnershipStorage},
-	streaming::{
-		api::{CancelArgs, DirtyDataArgs, FinishArgs, PushArgs, Requester, RequesterAPI, SimpleRequesterAPI, StorageRequestArgs, StreamId},
-		storage::BileAddStreamingStorage,
+	BileDataSchedule, BileDataSystemSet,
+	simple::{
+		api as simple_api,
+		diff::{self as diff_api, BileRegisterDiff, DiffApplyArgs, DiffApplyingNode},
+		ownership::storage::BileAddOwnershipStorage,
 	},
+	streaming::{api::RequesterAPI, storage::BileAddStreamingStorage},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use crate::{
-	NodeBounds, SceneNode, SceneNodeData, SceneNodeEntry, SceneNodeId, SceneNodePlugin, SceneNodeRequest, SceneNodesData, SceneNodesDiff, UnloadedNode,
-	held::{HeldNodes, request_held_nodes},
+	NodeBounds, SceneChildrenData, SceneNode, SceneNodeData, SceneNodeEntry, SceneNodeId, SceneNodePlugin, SceneNodeRequest, SceneNodesData, UnloadedNode,
+	held::{HeldLists, HeldNodes, cancel_held_lists, cancel_held_nodes, request_held_lists, request_held_nodes},
 };
 
 /// Keeps the nodes of the `requests` loaded, and their ancestors. All the loaders together load each node once.
 #[derive(Component, Clone, Debug, Default)]
+#[require(LoaderNodes)]
 pub struct SceneLoader {
 	pub requests: Vec<SceneNodeRequest>,
 }
 
-// ============================ Lists ============================
+/// The nodes that are loaded for a [`SceneLoader`]. What else the nodes need, like meshes, is wanted for these.
+#[derive(Component, Clone, Debug, Default, PartialEq)]
+pub struct LoaderNodes(FxHashSet<SceneNodeId>);
 
-/// The nodes that the sources list for the requests of the loaders.
+impl LoaderNodes {
+	pub fn contains(&self, id: SceneNodeId) -> bool {
+		self.0.contains(&id)
+	}
+
+	pub fn iter(&self) -> impl Iterator<Item = SceneNodeId> {
+		self.0.iter().copied()
+	}
+}
+
+// ============================ Requests ============================
+
+/// The requests of the loaders that the loaded nodes are for.
 #[derive(Component, Default)]
-struct NodeLists {
-	lists: FxHashMap<SceneNodeRequest, NodeList>,
-	by_param: IdMap<ParamId, SceneNodeRequest>,
+struct UsedRequests {
+	loaders: FxHashMap<Entity, LoaderRequests>,
+	changed: bool, // if others are used since the nodes were loaded
+}
+
+/// A loader that moves has other requests all the time, so it only gets new ones when the ones before are answered.
+#[derive(Default)]
+struct LoaderRequests {
 	used: Vec<SceneNodeRequest>,
-	next: Vec<SceneNodeRequest>, // replace the used ones when they are answered, only then the loaders are looked at again
+	next: Vec<SceneNodeRequest>, // replace the used ones when they are answered
 }
 
-struct NodeList {
-	param_id: ParamId,
-	stream_id: StreamId,
-	nodes: Vec<SceneNodeId>, // twice if it is listed by two sources, while one gives it to the other
-	incoming: Vec<SceneNodeId>, // replaces the nodes when the stream is finished
-	streaming: bool,
-	stale: bool,
-	answered: bool, // finished at least once
-}
-
-impl SimpleRequesterAPI<SceneNodesData> for NodeLists {
-	fn push(&mut self, pushes: &mut Vec<PushArgs<SceneNodesData>>) {
-		for PushArgs { stream_id, param_id, dirty_state, data: id } in pushes.drain(..) {
-			let Some(list) = self.streaming(stream_id, param_id) else { continue };
-			list.incoming.push(id);
-			list.stale |= dirty_state != DirtyState::UpToDate;
-		}
+impl LoaderRequests {
+	fn listed(&self, lists: &HeldLists<SceneNodesData>) -> impl Iterator<Item = SceneNodeId> {
+		self.used.iter().flat_map(|request| lists.nodes(request).unwrap_or_default()).copied()
 	}
 
-	fn finish(&mut self, finishes: &[FinishArgs]) {
-		for &FinishArgs { stream_id, param_id } in finishes {
-			let Some(list) = self.streaming(stream_id, param_id) else { continue };
-			let nodes = std::mem::take(&mut list.incoming);
-			list.streaming = false;
-			if list.stale { continue; } // it is requested again, until then the last answer is better
-			list.nodes = nodes;
-			list.answered = true;
-		}
-	}
-
-	fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<'_, SceneNodesData>]) {
-		for &DirtyDataArgs { param_id, diff, .. } in dirtied {
-			let Some(list) = self.by_param.get(param_id).and_then(|request| self.lists.get_mut(request)) else { continue };
-			match diff {
-				Some(&SceneNodesDiff::Added(id)) => list.nodes.push(id),
-				Some(&SceneNodesDiff::Removed(id)) => {
-					if let Some(index) = list.nodes.iter().position(|&listed| listed == id) { list.nodes.swap_remove(index); }
-				}
-				None => list.stale = true,
-			}
-			list.stale |= list.streaming; // the stream can be from before or after the diff
-		}
+	/// If the data of everything that is listed is there.
+	fn is_complete(&self, lists: &HeldLists<SceneNodesData>, held: &HeldNodes) -> bool {
+		self.listed(lists).all(|id| held.with_ancestors(id).is_some())
 	}
 }
 
-impl NodeLists {
-	fn streaming(&mut self, stream_id: StreamId, param_id: ParamId) -> Option<&mut NodeList> {
-		self.lists.get_mut(self.by_param.get(param_id)?).filter(|list| list.streaming && list.stream_id == stream_id)
-	}
-
-	fn listed(&self) -> impl Iterator<Item = SceneNodeId> {
-		self.used.iter().flat_map(|request| &self.lists[request].nodes).copied()
-	}
-
-	/// If everything that is listed is loaded, or known to be deleted.
-	fn is_complete(&self, held: &HeldNodes) -> bool {
-		self.listed().all(|id| held.world_transform(id).is_some())
-	}
-
-	fn request(&mut self, requester: &mut Requester<SceneNodesData>, loader: Entity, request: SceneNodeRequest) {
-		if let Some(list) = self.lists.get(&request) {
-			if list.streaming || !list.stale { return; }
-			requester.cancel(loader, &[CancelArgs { param_id: list.param_id, latest: DirtyState::UpToDate, oldest: None }]);
-			self.by_param.remove(list.param_id);
-		}
-		for (stream_id, param_id) in requester.request(loader, &[StorageRequestArgs { params: &request, allowed_tick: DirtyState::UpToDate }]) {
-			self.by_param.insert(param_id, request);
-			let list = self.lists.entry(request).or_insert_with(|| NodeList {
-				param_id,
-				stream_id,
-				nodes: Vec::new(),
-				incoming: Vec::new(),
-				streaming: true,
-				stale: false,
-				answered: false,
-			});
-			(list.param_id, list.stream_id, list.streaming, list.stale) = (param_id, stream_id, true, false);
-		}
-	}
+/// If the loader is somewhere else now, so nothing has to wait for the requests anymore.
+fn is_abandoned(requests: &[SceneNodeRequest], loader: &SceneLoader) -> bool {
+	!requests.iter().any(|request| loader.requests.iter().any(|wanted| wanted.region.intersects(request.region)))
 }
 
-fn request_lists(lists: Single<(Entity, &mut NodeLists, &HeldNodes)>, loaders: Query<&SceneLoader>, mut requester: Requester<SceneNodesData>) {
-	let (loader, mut lists, held) = lists.into_inner();
-	if lists.next.iter().all(|request| lists.lists[request].answered) && lists.is_complete(held) {
-		let requests: FxHashSet<SceneNodeRequest> = loaders.iter().flat_map(|loader| loader.requests.iter().copied()).collect();
-		lists.used = std::mem::replace(&mut lists.next, requests.into_iter().collect());
+fn choose_requests(node_loader: Single<(&mut UsedRequests, &mut HeldLists<SceneNodesData>, &HeldNodes)>, loaders: Query<(Entity, &SceneLoader)>) {
+	let (mut requests, mut lists, held) = node_loader.into_inner();
+	let UsedRequests { loaders: used_requests, changed } = &mut *requests;
+	let previous_count = used_requests.len();
+	used_requests.retain(|&loader, _| loaders.contains(loader));
+	*changed |= used_requests.len() != previous_count;
+	for (entity, loader) in &loaders {
+		let requests = used_requests.entry(entity).or_default();
+		if is_abandoned(&requests.next, loader) { requests.next.clone_from(&loader.requests); }
+		let is_answered = requests.next.iter().all(|request| lists.nodes(request).is_some());
+		if is_answered && (requests.is_complete(&lists, held) || is_abandoned(&requests.used, loader)) {
+			*changed |= requests.used != requests.next;
+			requests.used = std::mem::replace(&mut requests.next, loader.requests.clone());
+		}
 	}
-	for request in [lists.used.clone(), lists.next.clone()].concat() {
-		lists.request(&mut requester, loader, request);
-	}
+	lists.wanted = used_requests.values().flat_map(|requests| requests.used.iter().chain(&requests.next)).copied().collect();
+}
 
-	let NodeLists { lists, by_param, used, next } = &mut *lists;
-	let mut cancels = Vec::new();
-	lists.retain(|request, list| {
-		if used.contains(request) || next.contains(request) { return true; }
-		by_param.remove(list.param_id);
-		cancels.push(CancelArgs { param_id: list.param_id, latest: DirtyState::UpToDate, oldest: None });
-		false
-	});
-	if !cancels.is_empty() { requester.cancel(loader, &cancels); }
+fn hold_listed_nodes(node_loader: Single<(&UsedRequests, &HeldLists<SceneNodesData>, &LoadedNodes, &mut HeldNodes)>) {
+	let (requests, lists, loaded, mut held) = node_loader.into_inner();
+	held.wanted = requests.loaders.values().flat_map(|requests| requests.listed(lists)).chain(loaded.0.keys().copied()).collect();
 }
 
 // ============================ Entities ============================
@@ -141,19 +100,22 @@ fn request_lists(lists: Single<(Entity, &mut NodeLists, &HeldNodes)>, loaders: Q
 struct LoadedNodes(FxHashMap<SceneNodeId, (Entity, SceneNodeEntry)>);
 
 impl LoadedNodes {
-	/// Adds or updates the entity of a node and of its ancestors, the data of all of them has to be there.
-	fn load(&mut self, commands: &mut Commands, held: &HeldNodes, id: SceneNodeId, complete: bool) -> Entity {
-		let mut entry = held.entry(id).expect("the data is there");
-		let parent = entry.parent.map(|parent| self.load(commands, held, parent, complete));
+	/// Adds or updates the entity of a node and of its ancestors, the data of all of them has to be there. What unloaded
+	/// nodes do not cover anymore might not be loaded until it is `complete`, so they only grow and stay without children.
+	fn load(&mut self, commands: &mut Commands, held: &HeldNodes, id: SceneNodeId, complete: bool) -> Option<Entity> {
+		let mut entry = held.entry(id)?;
+		let parent = match entry.parent {
+			Some(parent) => Some(self.load(commands, held, parent, complete).filter(|_| !self.0[&parent].1.unloaded)?),
+			None => None,
+		};
 		let Some((entity, loaded)) = self.0.get_mut(&id) else {
 			let mut entity = commands.spawn((SceneNode, id, entry.transform, NodeBounds::new(entry.bounds)));
 			if let Some(parent) = parent { entity.insert(ChildOf(parent)); }
 			if entry.unloaded { entity.insert(UnloadedNode); }
 			self.0.insert(id, (entity.id(), entry));
-			return entity.id();
+			return Some(entity.id());
 		};
-		// What an unloaded node does not cover anymore might not be loaded yet
-		if !complete { (entry.bounds, entry.unloaded) = (loaded.bounds, loaded.unloaded); }
+		if !complete { (entry.bounds, entry.unloaded) = (NodeBounds::union_region(loaded.bounds, entry.bounds), loaded.unloaded); }
 		if entry != *loaded {
 			let mut entity = commands.entity(*entity);
 			if entry.parent != loaded.parent {
@@ -169,29 +131,45 @@ impl LoadedNodes {
 			}
 			*loaded = entry;
 		}
-		*entity
+		Some(*entity)
 	}
 }
 
-fn hold_listed_nodes(loader: Single<(&NodeLists, &LoadedNodes, &mut HeldNodes)>) {
-	let (lists, loaded, mut held) = loader.into_inner();
-	held.wanted = lists.listed().chain(loaded.0.keys().copied()).collect();
-}
-
-/// Loads every node as soon as its data is there. Unloads only when everything that is listed is loaded, so there is
-/// always something in place of a node that was split up.
-fn load_nodes(mut commands: Commands, loader: Single<(&NodeLists, &HeldNodes, &mut LoadedNodes)>) {
-	let (lists, held, mut loaded) = loader.into_inner();
-	let complete = lists.is_complete(held);
-	let mut keep = FxHashSet::default();
-	for id in lists.listed().filter(|&id| matches!(held.world_transform(id), Some(Some(_)))) {
-		loaded.load(&mut commands, held, id, complete);
-		let mut next = Some(id);
-		while let Some(id) = next && keep.insert(id) {
-			next = held.entry(id).and_then(|entry| entry.parent);
+/// Loads every node as soon as its data is there. Unloads only when everything that is listed for the loader is loaded, so
+/// there is always something in place of a node that was split up.
+fn load_nodes(
+	mut commands: Commands,
+	node_loader: Single<(&mut UsedRequests, &mut HeldLists<SceneNodesData>, &mut HeldNodes, &mut LoadedNodes)>,
+	mut loaders: Query<(Entity, &mut LoaderNodes)>,
+) {
+	let (mut requests, mut lists, mut held, mut loaded) = node_loader.into_inner();
+	let changed = [&mut requests.changed, &mut lists.changed, &mut held.changed].map(std::mem::take);
+	if !changed.contains(&true) { return; }
+	let all_complete = requests.loaders.values().all(|requests| requests.is_complete(&lists, &held));
+	let mut keep: FxHashSet<SceneNodeId> = FxHashSet::default();
+	for (loader, mut loader_nodes) in &mut loaders {
+		let mut nodes = FxHashSet::default();
+		let mut complete = true;
+		for id in requests.loaders.get(&loader).into_iter().flat_map(|requests| requests.listed(&lists)) {
+			if nodes.contains(&id) { continue; }
+			match held.with_ancestors(id) {
+				Some(Some(ids)) if loaded.load(&mut commands, &held, id, all_complete).is_some() => nodes.extend(ids),
+				Some(None) => {} // deleted
+				_ => complete = false,
+			}
 		}
+		if !complete {
+			for &id in &loader_nodes.0 {
+				match held.with_ancestors(id) {
+					Some(Some(ids)) if loaded.load(&mut commands, &held, id, false).is_some() => nodes.extend(ids),
+					Some(None) if loaded.0.get(&id).is_none_or(|(_, entry)| !entry.unloaded) => {} // deleted
+					_ => { nodes.insert(id); }
+				}
+			}
+		}
+		keep.extend(&nodes);
+		loader_nodes.set_if_neq(LoaderNodes(nodes));
 	}
-	if !complete { return; }
 	// What changed parents already has the new one, so it is not despawned with the old one
 	loaded.0.retain(|id, (entity, _)| {
 		if !keep.contains(id) { commands.entity(*entity).try_despawn(); }
@@ -199,7 +177,34 @@ fn load_nodes(mut commands: Commands, loader: Single<(&NodeLists, &HeldNodes, &m
 	});
 }
 
-/// Loads the nodes of the [`SceneLoader`]s. The app has to register the sources of [`SceneNodesData`] and [`SceneNodeData`].
+// ============================ Diffs ============================
+
+#[derive(Component, Default)]
+struct SceneNodeDiffApplier {
+	passes: Vec<diff_api::StorageDiffPassDataArgs<SceneNodeData>>,
+}
+
+impl DiffApplyingNode<SceneNodeData> for SceneNodeDiffApplier {
+	fn diff_cost(&self, requests: &[diff_api::CostArgs<'_, SceneNodeData>]) -> SmallVec<[Option<f32>; 4]> {
+		smallvec::smallvec![Some(0.5); requests.len()]
+	}
+
+	fn apply(&mut self, requests: &mut Vec<DiffApplyArgs<SceneNodeData>>) {
+		for DiffApplyArgs { param_id, mut data, diffs, last_applied_tick, .. } in requests.drain(..) {
+			if let Some(entry) = &mut data {
+				for diff in diffs { entry.apply(diff); }
+			}
+			self.passes.push(diff_api::StorageDiffPassDataArgs { param_id, last_applied_tick, data });
+		}
+	}
+}
+
+fn pass_applied_diffs(mut applier: Single<&mut SceneNodeDiffApplier>, mut passer: diff_api::DataPasser<SceneNodeData>) {
+	if !applier.passes.is_empty() { passer.pass_data(&mut applier.passes); }
+}
+
+/// Loads the nodes of the [`SceneLoader`]s. The app has to register the sources of [`SceneNodesData`],
+/// [`SceneChildrenData`] and [`SceneNodeData`].
 #[derive(Default)]
 pub struct SceneLoaderPlugin;
 
@@ -209,10 +214,27 @@ impl Plugin for SceneLoaderPlugin {
 			app.add_plugins(SceneNodePlugin);
 		}
 		app.add_streaming_storage::<SceneNodesData>()
+			.add_streaming_storage::<SceneChildrenData>()
 			.add_ownership_storage::<SceneNodeData>()
-			.register_component_as::<dyn RequesterAPI<SceneNodesData>, NodeLists>()
+			.register_diff_applier::<SceneNodeData, SceneNodeDiffApplier>()
+			.register_component_as::<dyn RequesterAPI<SceneNodesData>, HeldLists<SceneNodesData>>()
 			.register_component_as::<dyn simple_api::RequesterAPI<SceneNodeData>, HeldNodes>()
-			.add_systems(BileDataSchedule, (request_lists, hold_listed_nodes, request_held_nodes, load_nodes).chain().in_set(BileDataSystemSet::Request));
-		app.world_mut().spawn((Name::new("SceneNodeLoader"), NodeLists::default(), HeldNodes::default(), LoadedNodes::default()));
+			.add_systems(BileDataSchedule, (
+				(
+					(choose_requests, cancel_held_lists::<SceneNodesData>, hold_listed_nodes).chain().before(cancel_held_nodes),
+					cancel_held_nodes,
+				).in_set(BileDataSystemSet::Cancel),
+				(request_held_lists::<SceneNodesData>, request_held_nodes).chain().in_set(BileDataSystemSet::Request),
+				pass_applied_diffs.in_set(BileDataSystemSet::PassData),
+				load_nodes.in_set(BileDataSystemSet::Store),
+			));
+		app.world_mut().spawn((
+			Name::new("SceneNodeLoader"),
+			UsedRequests::default(),
+			HeldLists::<SceneNodesData>::default(),
+			HeldNodes::default(),
+			LoadedNodes::default(),
+		));
+		app.world_mut().spawn((Name::new("SceneNodeDiffApplier"), SceneNodeDiffApplier::default()));
 	}
 }
