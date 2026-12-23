@@ -203,11 +203,8 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 		let mut seen_misses: FxSmallSet<8, (ParamId, DirtyState)> = FxSmallSet::default();
 
 		for request in requests.iter() {
-			let (param_id, inserted) = self.params.allocate(request.params);
-			if inserted {
-				self.entries.insert(param_id, Entry::default());
-			}
-			let entry = self.entries.get_mut(param_id).expect("param_id must be allocated");
+			let (param_id, _) = self.params.allocate(request.params);
+			let entry = self.entries.get_or_default(param_id);
 			if let Some((location, dirty_state, _)) = &entry.stored_data
 				&& *dirty_state >= request.allowed_tick
 			{
