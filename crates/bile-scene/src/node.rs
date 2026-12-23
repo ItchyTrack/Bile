@@ -172,6 +172,7 @@ struct LeafNodeBoundsMerger {
 	parts_by_param: IdMap<ParamId, SceneNodeId>,
 	wanted: FxHashMap<SceneNodeId, DirtyState>,
 	needs_restart: Vec<SceneNodeId>,
+	diff_passes: Vec<diff_api::StorageDiffPassDataArgs<NodeBoundsData>>,
 }
 
 impl LeafNodeBoundsMerger {
@@ -184,6 +185,7 @@ impl LeafNodeBoundsMerger {
 			parts_by_param: IdMap::default(),
 			wanted: FxHashMap::default(),
 			needs_restart: Vec::new(),
+			diff_passes: Vec::new(),
 		}
 	}
 }
@@ -287,18 +289,16 @@ impl DiffApplyingNode<NodeBoundsData> for LeafNodeBoundsMerger {
 		smallvec::smallvec![Some(0.5); requests.len()]
 	}
 
-	fn apply(&mut self, requests: &mut Vec<DiffApplyArgs<'_, NodeBoundsData>>) -> SmallVec<[bool; 4]> {
-		let mut out = SmallVec::with_capacity(requests.len());
-		for DiffApplyArgs { data, diffs, .. } in requests.drain(..) {
+	fn apply(&mut self, requests: &mut Vec<DiffApplyArgs<NodeBoundsData>>) {
+		for DiffApplyArgs { param_id, mut data, diffs, last_applied_tick, .. } in requests.drain(..) {
 			for region in diffs {
-				match data {
+				match &mut data {
 					Some(bounds) => { bounds.expand(region); }
-					None => *data = Some(NodeBounds::new(region)),
+					None => data = Some(NodeBounds::new(region)),
 				}
 			}
-			out.push(true);
+			self.diff_passes.push(diff_api::StorageDiffPassDataArgs { param_id, last_applied_tick, data });
 		}
-		out
 	}
 }
 
@@ -448,6 +448,16 @@ fn update_leaf_bounds_wants(
 	}
 }
 
+fn pass_diff_bounds(
+	mut merger: Single<&mut LeafNodeBoundsMerger>,
+	mut passer: diff_api::DataPasser<NodeBoundsData>,
+) {
+	if !merger.diff_passes.is_empty() {
+		passer.pass_data(&mut merger.diff_passes);
+		merger.diff_passes.clear();
+	}
+}
+
 #[derive(Default)]
 pub struct SceneNodePlugin;
 
@@ -474,6 +484,7 @@ impl Plugin for SceneNodePlugin {
 					update_leaf_bounds_wants.in_set(BileDataSystemSet::PropagateDirty),
 					restart_stale_leaf_bounds.in_set(BileDataSystemSet::Request),
 					pass_empty_node_bounds_parts.in_set(BileDataSystemSet::PassData),
+					pass_diff_bounds.in_set(BileDataSystemSet::PassData),
 					update_scene_bvhs.in_set(BileDataSystemSet::UpdateStateTick),
 				),
 			);

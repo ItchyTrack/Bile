@@ -2,12 +2,11 @@ use std::marker::PhantomData;
 
 use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
 use bevy_trait_query::{One, RegisterExt};
-use small_map::FxSmallMap;
 use smallvec::SmallVec;
 use tracy_client::span;
 
 use crate::{DirtyState, ParamId, cancel_range::in_cancel_range, dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam}, id::IdMap, setup::DataType};
-use super::api::{CancelArgs, DynStorageFulfillerParams};
+use super::api::{CancelArgs, CostArgs as RegularCostArgs, DynStorageFulfillerParams};
 
 // ============================ Diff Fulfiller API ============================
 
@@ -44,12 +43,12 @@ pub trait FulfillerAPI<DT: DataType> {
 		fulfiller_params: &mut DynFulfillerParams<DT>,
 		requests: &[CostArgs<'_, DT>],
 	) -> SmallVec<[Option<f32>; 4]>; // None if the diffs can not be applied
-	// Returns the data with the diffs applied, or None and it is passed later
+	// Passes the data back later via DataPasser::pass_data.
 	fn request(
 		&mut self,
 		fulfiller_params: &mut DynFulfillerParams<DT>,
 		requests: &mut Vec<RequestArgs<DT>>,
-	) -> SmallVec<[Option<DT::Data>; 1]>;
+	);
 	fn cancel(
 		&mut self,
 		fulfiller_params: &mut DynFulfillerParams<DT>,
@@ -59,18 +58,19 @@ pub trait FulfillerAPI<DT: DataType> {
 
 // ============================ Diff Applying API ============================
 
-pub struct DiffApplyArgs<'a, DT: DataType> {
+pub struct DiffApplyArgs<DT: DataType> {
 	pub param_id: ParamId,
-	pub params: &'a DT::Params,
-	pub data: &'a mut DT::Data,
+	pub params: DT::Params,
+	pub data: DT::Data,
 	pub diffs: SmallVec<[DT::Diff; 1]>,
+	pub last_applied_tick: u64,
 }
 
 #[bevy_trait_query::queryable]
 pub trait DiffApplyingNode<DT: DataType> {
 	fn diff_cost(&self, requests: &[CostArgs<'_, DT>]) -> SmallVec<[Option<f32>; 4]>; // None if the node can not apply the diffs
-	// Edit the data and return true, or return false and pass the new data later.
-	fn apply(&mut self, requests: &mut Vec<DiffApplyArgs<'_, DT>>) -> SmallVec<[bool; 4]>;
+	// Apply the diffs and pass the new data back via DataPasser::pass_data.
+	fn apply(&mut self, requests: &mut Vec<DiffApplyArgs<DT>>);
 }
 
 pub type DiffApplyingNodes<'w, 's, DT> = Query<'w, 's, (One<&'static mut dyn DiffApplyingNode<DT>>, Entity)>;
@@ -86,13 +86,10 @@ impl<DT: DataType> DynParam<FulfillerParams<DT>> for FulfillerSystemParams<DT> {
 #[derive(Resource)]
 pub struct Fulfiller<DT: DataType> {
 	this_entity: Entity,
-	applying: IdMap<ParamId, FxSmallMap<2, Entity, Option<(DirtyState, u64)>>>, // ParamId -> Diff applying node -> (wanted, last_applied_tick), None if cancelled
 	_marker: PhantomData<fn() -> DT>,
 }
 
 impl<DT: DataType> Fulfiller<DT> {
-	// A node that passes data later is not asked again for the same params until then, so its data is known to have
-	// exactly the diffs it was given
 	fn best_nodes(
 		&self,
 		diff_applying_nodes: &DiffApplyingNodes<DT>,
@@ -100,38 +97,19 @@ impl<DT: DataType> Fulfiller<DT> {
 	) -> SmallVec<[Option<(f32, Entity)>; 8]> {
 		let mut best: SmallVec<[Option<(f32, Entity)>; 8]> = smallvec::smallvec![None; requests.len()];
 		if requests.is_empty() { return best; }
-		let mut node_reqs: SmallVec<[CostArgs<'_, DT>; 8]> = SmallVec::new();
-		let mut node_indices: SmallVec<[usize; 8]> = SmallVec::new();
 		for (node, entity) in diff_applying_nodes.iter() {
-			node_reqs.clear();
-			node_indices.clear();
-			for (i, req) in requests.iter().enumerate() {
-				if self.applying.get(req.param_id).is_some_and(|applying| applying.contains_key(&entity)) {
-					continue;
-				}
-				node_reqs.push(CostArgs { param_id: req.param_id, params: req.params, allowed_tick: req.allowed_tick, diffs: req.diffs });
-				node_indices.push(i);
-			}
-			if node_reqs.is_empty() { continue; }
 			let costs = {
 				let _zone = span!("node_cost");
-				node.diff_cost(&node_reqs)
+				node.diff_cost(requests)
 			};
-			for (orig_idx, cost) in node_indices.iter().copied().zip(costs) {
+			for (best_slot, cost) in best.iter_mut().zip(costs) {
 				let Some(cost) = cost else { continue; };
-				if best[orig_idx].is_none_or(|(best_cost, _)| cost < best_cost) {
-					best[orig_idx] = Some((cost, entity));
+				if best_slot.is_none_or(|(best_cost, _)| cost < best_cost) {
+					*best_slot = Some((cost, entity));
 				}
 			}
 		}
 		best
-	}
-	// If the node was asked for the data and that was not cancelled
-	fn applied(&mut self, source_entity: Entity, param_id: ParamId) -> Option<u64> {
-		let applying = self.applying.get_mut(param_id)?;
-		let last_tick = applying.remove(&source_entity).flatten().map(|(_, tick)| tick);
-		if applying.is_empty() { self.applying.remove(param_id); }
-		last_tick
 	}
 }
 
@@ -149,11 +127,8 @@ impl<DT: DataType> FulfillerAPI<DT> for Fulfiller<DT> {
 		&mut self,
 		fulfiller_params: &mut DynFulfillerParams<DT>,
 		requests: &mut Vec<RequestArgs<DT>>,
-	) -> SmallVec<[Option<DT::Data>; 1]> {
+	) {
 		let mut diff_applying_nodes = fulfiller_params.get::<FulfillerSystemParams<DT>>();
-		let mut out = SmallVec::with_capacity(requests.len());
-		out.resize_with(requests.len(), || None);
-
 		let winners: SmallVec<[Option<(f32, Entity)>; 8]> = {
 			let cost_reqs: Vec<CostArgs<'_, DT>> = requests.iter()
 				.map(|req| CostArgs { param_id: req.param_id, params: &req.params, allowed_tick: req.allowed_tick, diffs: &req.diffs })
@@ -161,56 +136,222 @@ impl<DT: DataType> FulfillerAPI<DT> for Fulfiller<DT> {
 			self.best_nodes(&diff_applying_nodes, &cost_reqs)
 		};
 
-		let mut work: Vec<(Entity, usize, RequestArgs<DT>)> = Vec::new();
-		for (i, (req, winner)) in requests.drain(..).zip(winners).enumerate() {
+		let mut work: Vec<(Entity, RequestArgs<DT>)> = Vec::new();
+		for (req, winner) in requests.drain(..).zip(winners) {
 			let Some((_, entity)) = winner else { continue; };
-			work.push((entity, i, req));
+			work.push((entity, req));
 		}
-		if work.is_empty() { return out; }
-		work.sort_unstable_by_key(|(entity, idx, _)| (*entity, *idx));
+		if work.is_empty() { return; }
+		work.sort_unstable_by_key(|(entity, _)| *entity);
 
+		let mut apply_args: Vec<DiffApplyArgs<DT>> = Vec::new();
 		let mut iter = work.into_iter().peekable();
-		while let Some((entity, first_idx, first_req)) = iter.next() {
-			let mut group: Vec<(usize, RequestArgs<DT>)> = vec![(first_idx, first_req)];
-			while let Some((_, idx, req)) = iter.next_if(|(e, _, _)| *e == entity) {
-				group.push((idx, req));
-			}
-			let mut apply_args: Vec<DiffApplyArgs<'_, DT>> = group.iter_mut()
-				.map(|(_, req)| DiffApplyArgs {
+		while let Some((entity, first_req)) = iter.next() {
+			apply_args.push(DiffApplyArgs {
+				param_id: first_req.param_id,
+				params: first_req.params,
+				data: first_req.data,
+				diffs: first_req.diffs,
+				last_applied_tick: first_req.last_applied_tick,
+			});
+			while let Some((_, req)) = iter.next_if(|(e, _)| *e == entity) {
+				apply_args.push(DiffApplyArgs {
 					param_id: req.param_id,
-					params: &req.params,
-					data: &mut req.data,
-					diffs: std::mem::take(&mut req.diffs),
-				})
-				.collect();
-			let applied = diff_applying_nodes.get_mut(entity).expect("It was just found").0.apply(&mut apply_args);
-			apply_args.clear();
-			drop(apply_args);
-			for (applied, (orig_idx, req)) in applied.into_iter().zip(group) {
-				if applied {
-					out[orig_idx] = Some(req.data);
-				} else {
-					self.applying.get_or_default(req.param_id).insert(entity, Some((req.allowed_tick, req.last_applied_tick)));
-				}
+					params: req.params,
+					data: req.data,
+					diffs: req.diffs,
+					last_applied_tick: req.last_applied_tick,
+				});
 			}
+			diff_applying_nodes.get_mut(entity).expect("It was just found").0.apply(&mut apply_args);
+			apply_args.clear();
 		}
-		out
 	}
 
 	fn cancel(
 		&mut self,
 		_fulfiller_params: &mut DynFulfillerParams<DT>,
-		cancels: &[CancelArgs],
-	) {
-		for cancel in cancels {
-			// A node can not be told to stop. So it is not asked again until it passes its data, which is dropped then.
-			if let Some(map) = self.applying.get_mut(cancel.param_id) {
-				map.retain(|_, wanted| {
-					if wanted.is_some_and(|(wanted, _)| in_cancel_range(wanted, cancel.latest, cancel.oldest)) {
-						*wanted = None;
+		_cancels: &[CancelArgs],
+	) {}
+}
+
+// ============================ Diff Manager ============================
+
+struct DiffEntry<DT: DataType> {
+	in_flight: SmallVec<[(Entity, DirtyState, u64); 2]>, // (diff fulfiller, wanted, last_applied_tick)
+	diffs: Vec<(u64, DT::Diff)>,                         // Unapplied diffs by tick, in arrival order
+	breaks: Vec<(usize, u64)>,                           // Diff-less dirties as (index in diffs, tick)
+}
+
+impl<DT: DataType> Default for DiffEntry<DT> {
+	fn default() -> Self {
+		Self {
+			in_flight: SmallVec::new(),
+			diffs: Vec::new(),
+			breaks: Vec::new(),
+		}
+	}
+}
+
+pub struct DiffManager<DT: DataType> {
+	entries: IdMap<ParamId, DiffEntry<DT>>,
+}
+
+impl<DT: DataType> Default for DiffManager<DT> {
+	fn default() -> Self {
+		Self { entries: IdMap::default() }
+	}
+}
+
+impl<DT: DataType> DiffManager<DT> {
+	pub fn record_dirty(&mut self, param_id: ParamId, last_clean_tick: u64, diff: Option<&DT::Diff>) {
+		let entry = self.entries.get_or_default(param_id);
+		if let Some(diff) = diff {
+			entry.diffs.push((last_clean_tick, diff.clone()));
+		} else if entry.breaks.last().is_none_or(|&(idx, _)| idx != entry.diffs.len()) {
+			entry.breaks.push((entry.diffs.len(), last_clean_tick));
+		}
+	}
+
+	pub fn rebase(&mut self, param_id: ParamId, dirty_state: DirtyState) {
+		let Some(entry) = self.entries.get_mut(param_id) else { return; };
+		entry.in_flight.retain(|&(_, wanted, _)| wanted > dirty_state);
+		match dirty_state {
+			DirtyState::UpToDate => {
+				entry.diffs.clear();
+				entry.breaks.clear();
+			}
+			DirtyState::Dirty { tick } => {
+				let drop_count = entry.diffs.partition_point(|&(t, _)| t < tick);
+				entry.diffs.drain(..drop_count);
+				entry.breaks.retain_mut(|(idx, t)| if *t < tick { false } else { *idx -= drop_count; true });
+				let first = match (entry.breaks.first(), entry.diffs.first()) {
+					(Some(&(0, t)), _) | (_, Some(&(t, _))) => Some(t),
+					_ => None,
+				};
+				if first.is_none_or(|t| t > tick) {
+					if let Some(front) = entry.breaks.first_mut() && front.0 == 0 {
+						front.1 = tick;
+					} else {
+						entry.breaks.insert(0, (0, tick));
 					}
-					true
+				}
+			}
+		}
+	}
+
+	pub fn cancel(&mut self, param_id: ParamId, latest: DirtyState, oldest: Option<u64>) {
+		let Some(entry) = self.entries.get_mut(param_id) else { return; };
+		entry.in_flight.retain(|&(_, wanted, _)| !in_cancel_range(wanted, latest, oldest));
+	}
+
+	pub fn clear_param(&mut self, param_id: ParamId) {
+		self.entries.remove(param_id);
+	}
+
+	pub fn accept_pass(
+		&mut self,
+		fulfiller: Entity,
+		param_id: ParamId,
+		last_applied_tick: u64,
+		stored_dirty_state: DirtyState,
+	) -> Option<DirtyState> {
+		let entry = self.entries.get_mut(param_id)?;
+		let req_pos = entry.in_flight.iter().position(|&(entity, _, tick)| entity == fulfiller && tick == last_applied_tick)?;
+		entry.in_flight.swap_remove(req_pos);
+		let Ok(applied_idx) = entry.diffs.binary_search_by_key(&last_applied_tick, |&(t, _)| t) else {
+			return None;
+		};
+		let drop_count = applied_idx + 1;
+		let dirty_state = match (
+			entry.breaks.iter().find(|&&(idx, _)| idx >= drop_count),
+			entry.diffs.get(drop_count),
+		) {
+			(Some(&(idx, tick)), _) if idx == drop_count => DirtyState::Dirty { tick },
+			(_, Some(&(tick, _))) => DirtyState::Dirty { tick },
+			_ => DirtyState::UpToDate,
+		};
+		if stored_dirty_state > dirty_state {
+			return None;
+		}
+		entry.diffs.drain(..drop_count);
+		entry.breaks.retain_mut(|(idx, _)| if *idx < drop_count { false } else { *idx -= drop_count; true });
+		Some(dirty_state)
+	}
+
+	pub fn dispatch(
+		&mut self,
+		cost_args: &[RegularCostArgs<'_, DT>],
+		best: &mut [Option<(f32, Entity, bool)>],
+		has_data: impl Fn(ParamId) -> bool,
+		get_data: impl Fn(ParamId) -> DT::Data,
+		diff_fulfillers: &mut Query<'_, '_, (Entity, One<&'static mut dyn FulfillerAPI<DT>>)>,
+		diff_fulfiller_params: &mut DynFulfillerParams<'_, '_, DT>,
+	) {
+		if diff_fulfillers.is_empty() { return; }
+		let mut candidates: Vec<(usize, u64)> = Vec::new(); // (miss_idx, last_applied_tick)
+		let mut diff_diffs: Vec<SmallVec<[DT::Diff; 1]>> = Vec::new();
+		for (miss_idx, arg) in cost_args.iter().enumerate() {
+			let Some(entry) = self.entries.get(arg.param_id) else { continue; };
+			let applicable_len = entry.breaks.first().map_or(entry.diffs.len(), |&(idx, _)| idx);
+			let rest_state = entry.breaks.first().map_or(DirtyState::UpToDate, |&(_, tick)| DirtyState::Dirty { tick });
+			if applicable_len == 0 || !rest_state.satisfies(arg.allowed_tick) || !has_data(arg.param_id) {
+				continue;
+			}
+			let last_applied_tick = entry.diffs[applicable_len - 1].0;
+			candidates.push((miss_idx, last_applied_tick));
+			diff_diffs.push(entry.diffs[..applicable_len].iter().map(|(_, diff)| diff.clone()).collect());
+		}
+		if candidates.is_empty() { return; }
+
+		let diff_cost_args: Vec<CostArgs<'_, DT>> = candidates.iter()
+			.zip(&diff_diffs)
+			.map(|(&(miss_idx, _), diffs)| CostArgs {
+				param_id: cost_args[miss_idx].param_id,
+				params: cost_args[miss_idx].params,
+				allowed_tick: cost_args[miss_idx].allowed_tick,
+				diffs,
+			})
+			.collect();
+		for (entity, diff_fulfiller) in diff_fulfillers.iter() {
+			let costs = diff_fulfiller.cost(diff_fulfiller_params, &diff_cost_args);
+			for (&(miss_idx, _), cost) in candidates.iter().zip(costs) {
+				if let Some(cost) = cost && best[miss_idx].is_none_or(|(best_cost, ..)| cost < best_cost) {
+					best[miss_idx] = Some((cost, entity, true));
+				}
+			}
+		}
+		drop(diff_cost_args);
+
+		let mut diff_winners: Vec<(Entity, usize, usize, u64)> = Vec::new(); // (entity, miss_idx, pos, last_applied_tick)
+		for (pos, &(miss_idx, last_applied_tick)) in candidates.iter().enumerate() {
+			if let Some((_, entity, true)) = best[miss_idx] {
+				diff_winners.push((entity, miss_idx, pos, last_applied_tick));
+			}
+		}
+		if diff_winners.is_empty() { return; }
+		diff_winners.sort_by_key(|(entity, ..)| *entity);
+
+		let mut diff_requests: Vec<RequestArgs<DT>> = Vec::new();
+		for chunk in diff_winners.chunk_by(|a, b| a.0 == b.0) {
+			let entity = chunk[0].0;
+			for &(_, miss_idx, pos, last_applied_tick) in chunk {
+				let arg = &cost_args[miss_idx];
+				diff_requests.push(RequestArgs {
+					param_id: arg.param_id,
+					params: arg.params.clone(),
+					allowed_tick: arg.allowed_tick,
+					data: get_data(arg.param_id),
+					diffs: std::mem::take(&mut diff_diffs[pos]),
+					last_applied_tick,
 				});
+			}
+			diff_fulfillers.get_mut(entity).expect("It was just found").1
+				.request(diff_fulfiller_params, &mut diff_requests);
+			diff_requests.clear();
+			for &(_, miss_idx, _, last_applied_tick) in chunk {
+				let arg = &cost_args[miss_idx];
+				self.entries.get_or_default(arg.param_id).in_flight.push((entity, arg.allowed_tick, last_applied_tick));
 			}
 		}
 	}
@@ -238,24 +379,14 @@ pub trait StorageDiffFulfillerAPI<DT: DataType> {
 
 #[derive(SystemParam)]
 pub struct DataPasser<'w, 's, DT: DataType> {
-	diff_fulfiller: ResMut<'w, Fulfiller<DT>>,
+	diff_fulfiller: Res<'w, Fulfiller<DT>>,
 	storage: Single<'w, 's, One<&'static mut dyn StorageDiffFulfillerAPI<DT>>, With<IsResource>>,
 	storage_params: DynStorageFulfillerParams<'w, 's, DT>,
 }
 
 impl<DT: DataType> DataPasser<'_, '_, DT> {
-	// A diff applying node passes the data it did not apply the diffs to right away.
-	pub fn pass_data(&mut self, source_entity: Entity, passes: &mut Vec<(ParamId, DT::Data)>) {
-		let mut out: Vec<StorageDiffPassDataArgs<DT>> = Vec::with_capacity(passes.len());
-		for (param_id, data) in passes.drain(..) {
-			if let Some(last_applied_tick) = self.diff_fulfiller.applied(source_entity, param_id) {
-				out.push(StorageDiffPassDataArgs { param_id, last_applied_tick, data });
-			}
-		}
-		if !out.is_empty() {
-			self.storage.pass_diff_data(&mut self.storage_params, self.diff_fulfiller.this_entity, &mut out);
-			out.clear();
-		}
+	pub fn pass_data(&mut self, passes: &mut Vec<StorageDiffPassDataArgs<DT>>) {
+		self.storage.pass_diff_data(&mut self.storage_params, self.diff_fulfiller.this_entity, passes);
 	}
 }
 
@@ -269,7 +400,7 @@ impl BileRegisterDiff for App {
 	where DT: DataType, C: Component + DiffApplyingNode<DT>,
 	{
 		if !self.world().contains_resource::<Fulfiller<DT>>() {
-			self.insert_resource(Fulfiller::<DT> { this_entity: Entity::PLACEHOLDER, applying: IdMap::default(), _marker: PhantomData });
+			self.insert_resource(Fulfiller::<DT> { this_entity: Entity::PLACEHOLDER, _marker: PhantomData });
 			self.world_mut().resource_mut::<Fulfiller<DT>>().this_entity = self.world().resource_entity::<Fulfiller<DT>>().expect("It was just inserted");
 		}
 		self.register_component_as::<dyn DiffApplyingNode<DT>, C>()
