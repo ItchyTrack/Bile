@@ -177,10 +177,26 @@ impl<DT: DataType> FulfillerAPI<DT> for Fulfiller<DT> {
 
 // ============================ Diff Manager ============================
 
+struct InFlight {
+	fulfiller: Entity,
+	wanted: DirtyState,
+	last_applied_tick: u64,
+	applied_len: usize, // How many of the diffs it applies, later ones can have the same tick
+}
+
 struct DiffEntry<DT: DataType> {
-	in_flight: SmallVec<[(Entity, DirtyState, u64); 2]>, // (diff fulfiller, wanted, last_applied_tick)
+	in_flight: SmallVec<[InFlight; 2]>,
 	diffs: Vec<(u64, DT::Diff)>,                         // Unapplied diffs by tick, in arrival order
 	breaks: Vec<(usize, u64)>,                           // Diff-less dirties as (index in diffs, tick)
+}
+
+impl<DT: DataType> DiffEntry<DT> {
+	fn drop_diffs(&mut self, count: usize) {
+		self.diffs.drain(..count);
+		for in_flight in &mut self.in_flight {
+			in_flight.applied_len = in_flight.applied_len.saturating_sub(count);
+		}
+	}
 }
 
 impl<DT: DataType> Default for DiffEntry<DT> {
@@ -215,7 +231,7 @@ impl<DT: DataType> DiffManager<DT> {
 
 	pub fn rebase(&mut self, param_id: ParamId, dirty_state: DirtyState) {
 		let Some(entry) = self.entries.get_mut(param_id) else { return; };
-		entry.in_flight.retain(|&mut (_, wanted, _)| wanted > dirty_state);
+		entry.in_flight.retain(|in_flight| in_flight.wanted > dirty_state);
 		match dirty_state {
 			DirtyState::UpToDate => {
 				entry.diffs.clear();
@@ -223,7 +239,7 @@ impl<DT: DataType> DiffManager<DT> {
 			}
 			DirtyState::Dirty { tick } => {
 				let drop_count = entry.diffs.partition_point(|&(t, _)| t < tick);
-				entry.diffs.drain(..drop_count);
+				entry.drop_diffs(drop_count);
 				entry.breaks.retain_mut(|(idx, t)| if *t < tick { false } else { *idx -= drop_count; true });
 				let first = match (entry.breaks.first(), entry.diffs.first()) {
 					(Some(&(0, t)), _) | (_, Some(&(t, _))) => Some(t),
@@ -242,7 +258,7 @@ impl<DT: DataType> DiffManager<DT> {
 
 	pub fn cancel(&mut self, param_id: ParamId, latest: DirtyState, oldest: Option<u64>) {
 		let Some(entry) = self.entries.get_mut(param_id) else { return; };
-		entry.in_flight.retain(|&mut (_, wanted, _)| !in_cancel_range(wanted, latest, oldest));
+		entry.in_flight.retain(|in_flight| !in_cancel_range(in_flight.wanted, latest, oldest));
 	}
 
 	pub fn clear_param(&mut self, param_id: ParamId) {
@@ -257,12 +273,9 @@ impl<DT: DataType> DiffManager<DT> {
 		stored_dirty_state: DirtyState,
 	) -> Option<DirtyState> {
 		let entry = self.entries.get_mut(param_id)?;
-		let req_pos = entry.in_flight.iter().position(|&(entity, _, tick)| entity == fulfiller && tick == last_applied_tick)?;
-		entry.in_flight.swap_remove(req_pos);
-		let Ok(applied_idx) = entry.diffs.binary_search_by_key(&last_applied_tick, |&(t, _)| t) else {
-			return None;
-		};
-		let drop_count = applied_idx + 1;
+		let req_pos = entry.in_flight.iter().position(|in_flight| in_flight.fulfiller == fulfiller && in_flight.last_applied_tick == last_applied_tick)?;
+		let drop_count = entry.in_flight.remove(req_pos).applied_len;
+		if drop_count == 0 { return None; }
 		let dirty_state = match (
 			entry.breaks.iter().find(|&&(idx, _)| idx >= drop_count),
 			entry.diffs.get(drop_count),
@@ -274,7 +287,7 @@ impl<DT: DataType> DiffManager<DT> {
 		if stored_dirty_state > dirty_state {
 			return None;
 		}
-		entry.diffs.drain(..drop_count);
+		entry.drop_diffs(drop_count);
 		entry.breaks.retain_mut(|(idx, _)| if *idx < drop_count { false } else { *idx -= drop_count; true });
 		Some(dirty_state)
 	}
@@ -337,6 +350,12 @@ impl<DT: DataType> DiffManager<DT> {
 			let entity = chunk[0].0;
 			for &(_, miss_idx, pos, last_applied_tick) in chunk {
 				let arg = &cost_args[miss_idx];
+				self.entries.get_or_default(arg.param_id).in_flight.push(InFlight {
+					fulfiller: entity,
+					wanted: arg.allowed_tick,
+					last_applied_tick,
+					applied_len: diff_diffs[pos].len(),
+				});
 				diff_requests.push(RequestArgs {
 					param_id: arg.param_id,
 					params: arg.params.clone(),
@@ -349,10 +368,6 @@ impl<DT: DataType> DiffManager<DT> {
 			diff_fulfillers.get_mut(entity).expect("It was just found").1
 				.request(diff_fulfiller_params, &mut diff_requests);
 			diff_requests.clear();
-			for &(_, miss_idx, _, last_applied_tick) in chunk {
-				let arg = &cost_args[miss_idx];
-				self.entries.get_or_default(arg.param_id).in_flight.push((entity, arg.allowed_tick, last_applied_tick));
-			}
 		}
 	}
 }

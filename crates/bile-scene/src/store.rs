@@ -1,8 +1,7 @@
-use std::collections::VecDeque;
-
 use bevy::prelude::*;
+use bevy_trait_query::RegisterExt;
 use bile_data::{
-	BileDataSchedule, BileDataSystemSet, DirtyState, ParamId,
+	BileDataSchedule, BileDataSystemSet, DirtyState,
 	simple::{
 		api::{self as simple_api, SimpleFulfillerAPI},
 		ownership::{
@@ -15,50 +14,361 @@ use bile_data::{
 		gather::{self, BileRegisterGather, ProducingNodeAPI},
 	},
 };
-use rustc_hash::FxHashMap;
+use bile_math::NonZeroRegion;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use crate::{NodeListings, SceneLoaderPlugin, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeId, SceneNodesData, held::HeldNodes};
+use crate::{
+	FoundNodes, NodeBounds, NodeListings, NodeReaders, SceneChildrenData, SceneLoaderPlugin, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeId,
+	SceneNodeRequest, SceneNodesData,
+	groups::{GroupKey, NodeGroups},
+	held::{HeldLists, HeldNodes, cancel_held_lists, cancel_held_nodes, request_held_lists, request_held_nodes},
+};
 
-/// The source of the nodes that were edited. An edit takes the ownership of the node from the source that had it, which
-/// then does not list it anymore. The nodes are only kept in memory.
+/// The source of the nodes that were edited. The nodes are only kept in memory.
+///
+/// An edit takes the ownership of the node from the source that had it, and of its ancestors because their bounds include
+/// it. The nodes in a stored node stay with their source, the store only knows their ids and where they are.
+///
+/// Nodes are only transferred to the store by its edits, because it asks what is in them before.
 #[derive(Component, Default)]
-#[require(HeldNodes)]
+#[require(HeldNodes, HeldLists<SceneChildrenData>)]
 pub struct SceneStore {
 	nodes: FxHashMap<SceneNodeId, StoredNode>,
-	edits: VecDeque<(SceneNodeId, Edit)>, // in order, they wait for the first one's node
-	listings: NodeListings,
-	requested: Vec<(ParamId, SceneNodeId)>,
+	groups: NodeGroups, // the stored nodes and all their children, also those of other sources
+	edits: Vec<(SceneNodeId, Edit)>, // those that change the same nodes are applied in order
+	needed: Needed, // for the edits
+	listings: NodeListings<SceneNodesData>,
+	children: NodeListings<SceneChildrenData>,
+	readers: NodeReaders,
+	told: FxHashMap<SceneNodeId, Option<SceneNodeEntry>>, // what the readers know
 	given: FxHashMap<SceneNodeId, Option<SceneNodeEntry>>, // the new source still has to get the data
+	changed: bool, // since the lists were updated
 }
 
-#[derive(Default)]
 struct StoredNode {
-	data: Option<Option<SceneNodeEntry>>, // None until the other source has given it
-	world_transform: Option<Transform>, // the last known one, None if it is gone
+	entry: Option<SceneNodeEntry>, // None if it was deleted
+	own_bounds: NonZeroRegion, // the ones it had when it was stored, the entry's also include where the children are now
+	handover: Handover,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Handover {
+	Waiting, // for the data from the other source
+	Owned,
+	Done, // the store passed the data itself, only from then on it knows if the data is used and can tell about changes
+}
+
+#[derive(Clone, Copy)]
 enum Edit {
-	Change(SceneNodeDiff),
+	Transform(Transform),
+	Parent(Option<SceneNodeId>, Transform),
 	Delete,
 }
 
 /// The nodes have to be in a source, and must not be unloaded.
 impl SceneStore {
+	/// The `transform` is relative to the parent.
 	pub fn set_transform(&mut self, id: SceneNodeId, transform: Transform) {
-		self.edits.push_back((id, Edit::Change(SceneNodeDiff::Transform(transform))));
+		self.edits.push((id, Edit::Transform(transform)));
 	}
 
 	/// The `transform` is relative to the new parent, which must not be inside of the node.
 	pub fn change_parent(&mut self, id: SceneNodeId, parent: Option<SceneNodeId>, transform: Transform) {
-		self.edits.push_back((id, Edit::Change(SceneNodeDiff::Parent(parent))));
-		self.set_transform(id, transform);
+		self.edits.push((id, Edit::Parent(parent, transform)));
 	}
 
 	/// Also removes the children, except for those that changed parents before.
 	pub fn delete(&mut self, id: SceneNodeId) {
-		self.edits.push_back((id, Edit::Delete));
+		self.edits.push((id, Edit::Delete));
 	}
+}
+
+// ============================ Nodes ============================
+
+impl SceneStore {
+	fn entry(&self, id: SceneNodeId) -> Option<SceneNodeEntry> {
+		if let Some(node) = self.nodes.get(&id) { return node.entry; }
+		let key = self.groups.key(id)?;
+		Some(SceneNodeEntry { parent: key.parent, transform: Transform::IDENTITY, bounds: self.groups.group(key).bounds, unloaded: true })
+	}
+
+	/// Where a stored node is in the world, or what has no parent. `None` if it was deleted.
+	fn world_transform(&self, id: Option<SceneNodeId>) -> Option<Transform> {
+		let Some(id) = id else { return Some(Transform::IDENTITY) };
+		let entry = self.nodes.get(&id)?.entry?;
+		Some(self.world_transform(entry.parent)? * entry.transform)
+	}
+
+	/// Fits the bounds of the node and its ancestors to what is in them, and groups them by where they are.
+	fn update_bounds(&mut self, id: Option<SceneNodeId>) {
+		let mut next = id;
+		while let Some(id) = next {
+			let Some(StoredNode { entry: Some(entry), own_bounds, .. }) = self.nodes.get_mut(&id) else { return };
+			entry.bounds = self.groups.bounds(id).map_or(*own_bounds, |children| NodeBounds::union_region(*own_bounds, children));
+			self.groups.place(id, entry);
+			next = entry.parent;
+		}
+	}
+
+	/// The `children` are all nodes that are directly in it, they stay with their source.
+	fn store(&mut self, id: SceneNodeId, entry: SceneNodeEntry, children: impl IntoIterator<Item = (SceneNodeId, SceneNodeEntry)>) {
+		for (child, child_entry) in children {
+			let child_entry = self.nodes.get(&child).map_or(Some(child_entry), |node| node.entry);
+			let Some(child_entry) = child_entry.filter(|entry| entry.parent == Some(id)) else { continue };
+			self.groups.place(child, &child_entry);
+		}
+		self.nodes.insert(id, StoredNode { entry: Some(entry), own_bounds: entry.bounds, handover: Handover::Waiting });
+		self.update_bounds(Some(id));
+	}
+
+	fn delete_node(&mut self, id: SceneNodeId) {
+		self.groups.remove(id);
+		let Some(node) = self.nodes.get_mut(&id) else { return };
+		node.entry = None;
+		for child in self.groups.children(id) { self.delete_node(child); }
+	}
+
+	fn apply(&mut self, id: SceneNodeId, edit: Edit) {
+		let Some(StoredNode { entry: Some(entry), .. }) = self.nodes.get_mut(&id) else { return };
+		let previous_parent = entry.parent;
+		match edit {
+			Edit::Transform(transform) => entry.transform = transform,
+			Edit::Parent(parent, transform) => (entry.parent, entry.transform) = (parent, transform),
+			Edit::Delete => self.delete_node(id),
+		}
+		self.update_bounds(Some(id));
+		self.update_bounds(previous_parent);
+	}
+
+	/// The children of other sources can still change, like when terrain under them is edited.
+	fn follow_children(&mut self, held: &HeldNodes) {
+		for (id, data) in held.iter() {
+			if self.nodes.contains_key(&id) { continue; }
+			let Some(Some(parent)) = self.groups.parent(id) else { continue };
+			match data.filter(|entry| entry.parent == Some(parent)) {
+				Some(entry) => self.groups.place(id, &entry),
+				None => self.groups.remove(id),
+			}
+			self.update_bounds(Some(parent));
+		}
+	}
+}
+
+// ============================ Search ============================
+
+/// What the store has to know from the other sources.
+#[derive(Default)]
+struct Needed {
+	nodes: FxHashSet<SceneNodeId>,
+	children: FxHashSet<SceneNodeId>,
+}
+
+/// Finds the nodes for a request, in the stored nodes and in what they have from other sources.
+struct Search<'a> {
+	store: &'a SceneStore,
+	held: &'a HeldNodes,
+	children: &'a HeldLists<SceneChildrenData>,
+	all_requests: &'a [SceneNodeRequest],
+	request: SceneNodeRequest,
+	needed: &'a mut Needed,
+	found: FoundNodes,
+}
+
+impl Search<'_> {
+	/// If a request does not allow the unloaded node to be this large.
+	fn is_split(&self, world_transform: &Transform, bounds: NonZeroRegion) -> bool {
+		self.all_requests.iter().any(|request| request.max_size < bounds.size().max_element() && request.overlaps(world_transform, bounds))
+	}
+
+	/// What is in a stored node, or everything without a parent.
+	fn visit_children(&mut self, parent: Option<SceneNodeId>, world_transform: &Transform) {
+		let store = self.store;
+		for key in store.groups.largest(parent) { self.visit_group(key, world_transform); }
+	}
+
+	fn visit_group(&mut self, key: GroupKey, world_transform: &Transform) {
+		let store = self.store;
+		let group = store.groups.group(key);
+		if !self.request.overlaps(world_transform, group.bounds) { return; }
+		if !self.is_split(world_transform, group.bounds) {
+			match store.groups.only_unloaded(key) {
+				Some(id) => self.visit_node(id, world_transform),
+				None => { self.found.nodes.insert(group.id); }
+			}
+			return;
+		}
+		for &id in &group.nodes { self.visit_node(id, world_transform); }
+		for key in store.groups.smaller(key) { self.visit_group(key, world_transform); }
+	}
+
+	fn visit_node(&mut self, id: SceneNodeId, parent_transform: &Transform) {
+		if let Some(node) = self.store.nodes.get(&id) {
+			let Some(entry) = node.entry else { return };
+			let world_transform = *parent_transform * entry.transform;
+			if !self.request.overlaps(&world_transform, entry.bounds) { return; }
+			self.found.nodes.insert(id);
+			// Those of other sources can have moved while nothing followed them
+			for child in self.store.groups.children(id) {
+				if self.store.nodes.contains_key(&child) { continue; }
+				self.needed.nodes.insert(child);
+				self.found.complete &= self.held.data(child).is_some();
+			}
+			self.visit_children(Some(id), &world_transform);
+			return;
+		}
+
+		self.needed.nodes.insert(id);
+		let Some(data) = self.held.data(id) else {
+			self.found.nodes.insert(id);
+			self.found.complete = false;
+			return;
+		};
+		let Some(entry) = data else { return };
+		let world_transform = *parent_transform * entry.transform;
+		if !self.request.overlaps(&world_transform, entry.bounds) { return; }
+		let is_split = entry.unloaded && self.is_split(&world_transform, entry.bounds);
+		if !is_split { self.found.nodes.insert(id); }
+		if !is_split && entry.unloaded { return; }
+		self.needed.children.insert(id);
+		let Some(children) = self.children.nodes(&id) else {
+			self.found.nodes.insert(id); // until it is known what it is split into
+			self.found.complete = false;
+			return;
+		};
+		// An unloaded node is replaced by what is in it, that has the same parent
+		let children_transform = if entry.unloaded { parent_transform } else { &world_transform };
+		for &child in children { self.visit_node(child, children_transform); }
+	}
+}
+
+// ============================ Edits ============================
+
+/// If the nodes that an edit changes are stored.
+enum Preparation {
+	Unknown, // which nodes it changes
+	Waiting,
+	Missing(Vec<(SceneNodeId, SceneNodeEntry)>),
+	Done,
+	Impossible(&'static str),
+}
+
+/// The parents that the nodes have after the edits that were not applied yet.
+type ChangedParents = FxHashMap<SceneNodeId, Option<SceneNodeId>>;
+
+impl SceneStore {
+	fn prepare(
+		&self,
+		needed: &mut Needed,
+		held: &HeldNodes,
+		children: &HeldLists<SceneChildrenData>,
+		changed_parents: &ChangedParents,
+		changes: &mut FxHashSet<SceneNodeId>,
+		(id, edit): (SceneNodeId, Edit),
+	) -> Preparation {
+		let mut waiting = false;
+		let mut missing: Vec<(SceneNodeId, SceneNodeEntry)> = Vec::new();
+		let new_parent = if let Edit::Parent(parent, _) = edit { parent } else { None };
+		for (start, is_new_parent) in [(Some(id), false), (new_parent, true)] {
+			let mut next = start;
+			let mut visited = FxHashSet::default();
+			while let Some(ancestor) = next {
+				if !visited.insert(ancestor) || (is_new_parent && ancestor == id) { return Preparation::Impossible("it would be inside of itself"); }
+				changes.insert(ancestor);
+				let stored = self.nodes.get(&ancestor);
+				if stored.is_none_or(|node| node.handover != Handover::Done) { needed.nodes.insert(ancestor); }
+				let entry = match stored {
+					Some(node) => {
+						waiting |= node.handover != Handover::Done;
+						node.entry
+					}
+					None => match held.data(ancestor) {
+						Some(data) => data,
+						None => return Preparation::Unknown,
+					},
+				};
+				let Some(entry) = entry else { return Preparation::Impossible("it was deleted") };
+				if entry.unloaded { return Preparation::Impossible("it is unloaded"); }
+				if stored.is_none() && !missing.iter().any(|&(id, _)| id == ancestor) { missing.push((ancestor, entry)); }
+				next = changed_parents.get(&ancestor).copied().unwrap_or(entry.parent);
+			}
+		}
+		if missing.is_empty() { return if waiting { Preparation::Waiting } else { Preparation::Done }; }
+
+		// Everything that the store lists from then on has to be known, or it would be missing for a moment
+		for &(id, _) in &missing {
+			needed.children.insert(id);
+			let Some(children) = children.nodes(&id) else {
+				waiting = true;
+				continue;
+			};
+			needed.nodes.extend(children);
+			waiting |= children.iter().any(|&child| held.data(child).is_none());
+		}
+		let requests: Vec<SceneNodeRequest> = self.listings.requests().copied().collect();
+		for &(id, entry) in &missing {
+			let Some(parent_transform) = self.world_transform(entry.parent) else { continue }; // found from the parent, which is missing too
+			for &request in &requests {
+				let mut search = Search {
+					store: self, held, children, all_requests: &requests, request, needed: &mut *needed, found: FoundNodes::from_iter([]),
+				};
+				search.visit_node(id, &parent_transform);
+				waiting |= !search.found.complete;
+			}
+		}
+		if waiting { return Preparation::Waiting; }
+		Preparation::Missing(missing)
+	}
+}
+
+fn apply_edits(
+	mut params: ParamSet<(
+		Single<(Entity, &mut SceneStore, &mut HeldNodes, &mut HeldLists<SceneChildrenData>)>,
+		DataTransferer<SceneNodeData>,
+	)>,
+) {
+	let (store_entity, mut store, mut held, mut children) = params.p0().into_inner();
+	let store = &mut *store;
+	if std::mem::take(&mut held.changed) {
+		store.follow_children(&held);
+		store.changed = true;
+	}
+	store.changed |= std::mem::take(&mut children.changed) | !store.edits.is_empty();
+
+	let mut transfers = Vec::new();
+	let mut needed = Needed::default();
+	let mut changed_parents = ChangedParents::default();
+	let mut waiting: Option<FxHashSet<SceneNodeId>> = Some(FxHashSet::default()); // what the edits that wait change, None if not known
+	for (id, edit) in std::mem::take(&mut store.edits) {
+		let mut changes = FxHashSet::default();
+		let preparation = store.prepare(&mut needed, &held, &children, &changed_parents, &mut changes, (id, edit));
+		let is_next = waiting.as_ref().is_some_and(|waiting| waiting.is_disjoint(&changes));
+		match preparation {
+			Preparation::Done if is_next => {
+				store.apply(id, edit);
+				continue;
+			}
+			Preparation::Impossible(reason) if is_next => {
+				warn!("{id:?} can not be edited, {reason}");
+				continue;
+			}
+			Preparation::Unknown | Preparation::Impossible(_) => waiting = None,
+			Preparation::Missing(missing) => {
+				for (id, entry) in missing {
+					let children = children.nodes(&id).unwrap_or_default();
+					store.store(id, entry, children.iter().filter_map(|&child| Some((child, held.entry(child)?))));
+					held.refresh(id); // so that the store is asked to pass it when it has the data
+					transfers.push(TransferArgs { to: store_entity, params: id });
+				}
+			}
+			Preparation::Waiting | Preparation::Done => {}
+		}
+		if let Some(waiting) = &mut waiting { waiting.extend(changes); }
+		if let Edit::Parent(parent, _) = edit { changed_parents.insert(id, parent); }
+		store.edits.push((id, edit));
+	}
+	store.needed = needed;
+	if !transfers.is_empty() { params.p1().transfer(&mut transfers); }
 }
 
 // ============================ Source ============================
@@ -73,116 +383,144 @@ impl ProducingNodeAPI<SceneNodesData> for SceneStore {
 	}
 }
 
+impl ProducingNodeAPI<SceneChildrenData> for SceneStore {
+	fn request(&mut self, requests: &[streaming_api::RequestArgs<SceneChildrenData>]) {
+		self.children.request(requests);
+	}
+
+	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
+		self.children.cancel(cancels);
+	}
+}
+
 impl SimpleFulfillerAPI<SceneNodeData> for SceneStore {
 	fn cost(&self, requests: &[simple_api::CostArgs<'_, SceneNodeData>]) -> SmallVec<[Option<f32>; 4]> {
-		requests.iter()
-			.map(|request| self.nodes.get(request.params).is_some_and(|node| node.data.is_some()).then_some(1.0))
-			.collect()
+		let is_owned = |id: SceneNodeId| match self.nodes.get(&id) {
+			Some(node) => node.handover != Handover::Waiting,
+			None => self.groups.key(id).is_some() || self.readers.contains(id), // of a group that is gone
+		};
+		requests.iter().map(|request| is_owned(*request.params).then_some(1.0)).collect()
 	}
 
 	fn request(&mut self, requests: &mut Vec<simple_api::RequestArgs<SceneNodeData>>) {
-		self.requested.extend(requests.drain(..).map(|request| (request.param_id, request.params)));
+		for request in requests.iter() {
+			let entry = self.entry(request.params);
+			self.told.entry(request.params).or_insert(entry);
+		}
+		self.readers.request(requests);
 	}
 
-	fn cancel(&mut self, _: &[simple_api::CancelArgs]) {} // Every request is answered in the same update
+	fn cancel(&mut self, cancels: &[simple_api::CancelArgs]) {
+		self.readers.cancel(cancels);
+	}
 }
 
 impl SimpleOwnershipFulfillerAPI<SceneNodeData> for SceneStore {
 	fn lose_ownership(&mut self, params: &[&SceneNodeId]) {
+		self.readers.give(params);
 		for &&id in params {
-			if let Some(data) = self.nodes.remove(&id).and_then(|node| node.data) { self.given.insert(id, data); }
+			let Some(node) = self.nodes.remove(&id) else { continue };
+			self.given.insert(id, node.entry);
+			// The new source lists what is in it, and it too if it is not in a stored node
+			for child in self.groups.children(id) { self.groups.remove(child); }
+			if self.groups.parent(id) == Some(None) { self.groups.remove(id); }
 		}
+		self.changed = true;
 	}
 
 	fn gain_ownership(&mut self, gains: &mut Vec<GainOwnershipArgs<SceneNodeData>>) {
-		for gain in gains.drain(..) {
-			self.nodes.entry(gain.params).or_default().data = Some(gain.data.flatten());
+		for GainOwnershipArgs { params: id, data, .. } in gains.drain(..) {
+			self.given.remove(&id);
+			let node = self.nodes.get_mut(&id).expect("Nodes are only transferred to the store by its edits");
+			node.handover = Handover::Owned;
+			match data.flatten() {
+				Some(entry) => {
+					(node.entry, node.own_bounds) = (Some(entry), entry.bounds);
+					self.update_bounds(Some(id));
+				}
+				None => self.delete_node(id),
+			}
 		}
+		self.changed = true;
 	}
 }
 
-fn apply_edits(
-	mut params: ParamSet<(
-		Single<(Entity, &mut SceneStore, &mut HeldNodes)>,
-		DataTransferer<SceneNodeData>,
-		simple_api::DataDirtier<SceneNodeData>,
-	)>,
+fn update_lists(
+	store: Single<(&mut SceneStore, &mut HeldNodes, &mut HeldLists<SceneChildrenData>)>,
+	mut dirtier: gather::DataDirtier<SceneNodesData>,
 ) {
-	let (store_entity, mut store, mut held) = params.p0().into_inner();
-	let SceneStore { nodes, edits, .. } = &mut *store;
+	let (mut store, mut held, mut children) = store.into_inner();
+	if !store.changed && !store.listings.changed() { return; }
 
-	let mut transfers = Vec::new();
-	edits.retain(|&(id, _)| {
-		if nodes.contains_key(&id) || held.world_transform(id).is_none() { return true; }
-		let Some(entry) = held.entry(id) else { return false };
-		if entry.unloaded {
-			warn!("{id:?} can not be edited, it is unloaded");
-			return false;
-		}
-		nodes.insert(id, StoredNode::default());
-		transfers.push(TransferArgs { to: store_entity, params: id });
-		true
+	let mut listings = std::mem::take(&mut store.listings);
+	let mut needed = std::mem::take(&mut store.needed);
+	let requests: Vec<SceneNodeRequest> = listings.requests().copied().collect();
+	listings.update(&mut dirtier, |&request| {
+		let mut search = Search {
+			store: &store, held: &held, children: &children, all_requests: &requests, request, needed: &mut needed, found: FoundNodes::from_iter([]),
+		};
+		search.visit_children(None, &Transform::IDENTITY);
+		search.found
 	});
-
-	let mut diffs: Vec<(ParamId, Option<SceneNodeDiff>)> = Vec::new();
-	while let Some((id, _)) = edits.front()
-		&& let Some(StoredNode { data: Some(data), .. }) = nodes.get_mut(id)
-		&& let Some(param_id) = held.param_id(*id)
-		&& let Some((_, edit)) = edits.pop_front()
-	{
-		let Some(entry) = data else { continue };
-		match edit {
-			Edit::Change(diff) => {
-				entry.apply(diff);
-				diffs.push((param_id, Some(diff)));
-			}
-			Edit::Delete => {
-				*data = None;
-				diffs.push((param_id, None));
-			}
-		}
-	}
-	held.wanted = nodes.keys().copied().chain(edits.iter().map(|&(id, _)| id)).collect();
-
-	if !transfers.is_empty() { params.p1().transfer(&mut transfers); }
-	if !diffs.is_empty() {
-		let mut dirtier = params.p2();
-		let last_clean_tick = dirtier.current_tick();
-		let dirtied: Vec<_> = diffs.iter().map(|(param_id, diff)| simple_api::DirtyDataArgs { param_id: *param_id, last_clean_tick, diff: diff.as_ref() }).collect();
-		dirtier.mark_dirty(&dirtied);
-	}
+	store.listings = listings;
+	(held.wanted, children.wanted) = (needed.nodes, needed.children);
 }
 
-fn update_lists(store: Single<(&mut SceneStore, &HeldNodes)>, mut dirtier: gather::DataDirtier<SceneNodesData>) {
-	let (mut store, held) = store.into_inner();
-	let SceneStore { nodes, listings, .. } = &mut *store;
-	for (&id, node) in nodes.iter_mut() {
-		if let Some(world_transform) = held.world_transform(id) { node.world_transform = world_transform; }
-	}
-	listings.update(&mut dirtier, |request| {
-		nodes.iter()
-			.filter(|&(&id, node)| {
-				let entry = node.data.unwrap_or_else(|| held.entry(id));
-				node.world_transform.zip(entry).is_some_and(|(world_transform, entry)| request.overlaps(&world_transform, entry.bounds))
-			})
-			.map(|(&id, _)| id)
-			.collect()
+fn update_children_lists(mut store: Single<&mut SceneStore>, mut dirtier: gather::DataDirtier<SceneChildrenData>) {
+	if !store.changed && !store.children.changed() { return; }
+	let mut listings = std::mem::take(&mut store.children);
+	listings.update(&mut dirtier, |&id| match store.groups.key(id) {
+		Some(key) => store.groups.group(key).nodes.iter().copied()
+			.chain(store.groups.smaller(key).map(|key| store.groups.group(key).id)).collect(),
+		None if store.nodes.contains_key(&id) => store.groups.children(id).into_iter().collect(),
+		None => FoundNodes::from_iter([]),
 	});
+	store.children = listings;
 }
 
-fn pass_lists(store: Single<(Entity, &mut SceneStore)>, mut passer: gather::DataPasser<SceneNodesData>) {
-	let (entity, mut store) = store.into_inner();
-	store.listings.answer(entity, &mut passer);
-}
-
-fn pass_nodes(store: Single<(Entity, &mut SceneStore)>, mut passer: simple_api::DataPasser<SceneNodeData>) {
-	let (entity, mut store) = store.into_inner();
-	let mut passes = Vec::new();
-	for (param_id, id) in std::mem::take(&mut store.requested) {
-		let Some(data) = store.given.remove(&id).or_else(|| store.nodes.get(&id)?.data) else { continue };
-		passes.push(simple_api::StoragePassDataArgs { param_id, dirty_state: DirtyState::UpToDate, data });
+fn dirty_nodes(mut store: Single<&mut SceneStore>, mut dirtier: simple_api::DataDirtier<SceneNodeData>) {
+	if !std::mem::take(&mut store.changed) { return; }
+	let mut told = std::mem::take(&mut store.told);
+	told.retain(|&id, _| store.readers.contains(id));
+	let mut diffs = Vec::new();
+	for (id, param_id) in store.readers.iter() {
+		let Some(told) = told.get_mut(&id) else { continue };
+		let entry = store.entry(id);
+		if entry == *told { continue; }
+		match (entry, *told) {
+			(Some(entry), Some(told)) => {
+				if entry.parent != told.parent { diffs.push((param_id, Some(SceneNodeDiff::Parent(entry.parent)))); }
+				if entry.transform != told.transform { diffs.push((param_id, Some(SceneNodeDiff::Transform(entry.transform)))); }
+				if entry.bounds != told.bounds { diffs.push((param_id, Some(SceneNodeDiff::Bounds(entry.bounds)))); }
+				if entry.unloaded != told.unloaded { diffs.push((param_id, Some(SceneNodeDiff::Unloaded(entry.unloaded)))); }
+			}
+			_ => diffs.push((param_id, None)),
+		}
+		*told = entry;
 	}
-	if !passes.is_empty() { passer.pass_data(entity, &mut passes); }
+	store.told = told;
+	if diffs.is_empty() { return; }
+	let last_clean_tick = dirtier.current_tick();
+	let dirtied: Vec<_> = diffs.iter().map(|(param_id, diff)| simple_api::DirtyDataArgs { param_id: *param_id, last_clean_tick, diff: diff.as_ref() }).collect();
+	dirtier.mark_dirty(&dirtied);
+}
+
+fn pass_stored(
+	store: Single<(Entity, &mut SceneStore)>,
+	mut lists: gather::DataPasser<SceneNodesData>,
+	mut children_lists: gather::DataPasser<SceneChildrenData>,
+	mut nodes: simple_api::DataPasser<SceneNodeData>,
+) {
+	let (entity, mut store) = store.into_inner();
+	store.listings.answer(entity, &mut lists);
+	store.children.answer(entity, &mut children_lists);
+	let mut readers = std::mem::take(&mut store.readers);
+	readers.answer(entity, &mut nodes, |id| {
+		if let Some(node) = store.nodes.get_mut(&id) { node.handover = Handover::Done; }
+		let data = store.given.remove(&id).unwrap_or_else(|| store.entry(id));
+		Some((data, DirtyState::UpToDate))
+	});
+	store.readers = readers;
 }
 
 /// Adds a [`SceneStore`], so that nodes can be edited.
@@ -195,10 +533,14 @@ impl Plugin for SceneStorePlugin {
 			app.add_plugins(SceneLoaderPlugin);
 		}
 		app.register_producer_gather::<SceneNodesData, SceneStore>()
+			.register_producer_gather::<SceneChildrenData, SceneStore>()
 			.register_ownership_fulfiller::<SceneNodeData, SceneStore>()
+			.register_component_as::<dyn streaming_api::RequesterAPI<SceneChildrenData>, HeldLists<SceneChildrenData>>()
 			.add_systems(BileDataSchedule, (
-				(apply_edits, update_lists).chain().in_set(BileDataSystemSet::PropagateDirty),
-				(pass_lists, pass_nodes).in_set(BileDataSystemSet::PassData),
+				(apply_edits, update_lists, update_children_lists, dirty_nodes).chain().in_set(BileDataSystemSet::PropagateDirty),
+				cancel_held_lists::<SceneChildrenData>.before(cancel_held_nodes).in_set(BileDataSystemSet::Cancel),
+				request_held_lists::<SceneChildrenData>.before(request_held_nodes).in_set(BileDataSystemSet::Request),
+				pass_stored.in_set(BileDataSystemSet::PassData),
 			));
 		app.world_mut().spawn((Name::new("SceneStore"), SceneStore::default()));
 	}
