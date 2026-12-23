@@ -215,7 +215,7 @@ impl<DT: DataType> DiffManager<DT> {
 
 	pub fn rebase(&mut self, param_id: ParamId, dirty_state: DirtyState) {
 		let Some(entry) = self.entries.get_mut(param_id) else { return; };
-		entry.in_flight.retain(|&(_, wanted, _)| wanted > dirty_state);
+		entry.in_flight.retain(|&mut (_, wanted, _)| wanted > dirty_state);
 		match dirty_state {
 			DirtyState::UpToDate => {
 				entry.diffs.clear();
@@ -242,7 +242,7 @@ impl<DT: DataType> DiffManager<DT> {
 
 	pub fn cancel(&mut self, param_id: ParamId, latest: DirtyState, oldest: Option<u64>) {
 		let Some(entry) = self.entries.get_mut(param_id) else { return; };
-		entry.in_flight.retain(|&(_, wanted, _)| !in_cancel_range(wanted, latest, oldest));
+		entry.in_flight.retain(|&mut (_, wanted, _)| !in_cancel_range(wanted, latest, oldest));
 	}
 
 	pub fn clear_param(&mut self, param_id: ParamId) {
