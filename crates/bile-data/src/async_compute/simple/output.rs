@@ -350,7 +350,7 @@ where
 		requests.iter().map(|_| Some(1.0)).collect()
 	}
 
-	fn request(&mut self, requests: &mut [Option<simple_api::RequestArgs<DT>>]) {
+	fn request(&mut self, requests: &mut Vec<simple_api::RequestArgs<DT>>) {
 		for req in requests {
 			let Some(simple_api::RequestArgs { param_id, params, allowed_tick }) = req.take() else { continue };
 			self.events.push(SimpleEvent::Request(param_id, params, allowed_tick));
@@ -956,7 +956,7 @@ fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
 
 struct SimplePassScratch<DT: DataType> {
 	messages: Vec<SimpleOutputMsg<DT>>,
-	passes: Vec<Option<simple_api::StoragePassDataArgs<DT>>>,
+	passes: Vec<simple_api::StoragePassDataArgs<DT>>,
 	batches: Vec<(Entity, std::ops::Range<usize>)>,
 }
 
@@ -1013,11 +1013,11 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 							if let Some(old_deps) = entry.delivered_deps.replace(run.deps) {
 								discard_simple_delivered::<DT, Q>(entry_id, old_deps, &mut node.dep_tracker, &mut node.to_release);
 							}
-							passes.push(Some(simple_api::StoragePassDataArgs {
+							passes.push(simple_api::StoragePassDataArgs {
 								param_id: entry.param_id,
 								dirty_state: run.dirty_state,
 								data,
-							}));
+							});
 						} else {
 							Q::untrack_held(&run.deps, &entry_id, false, &mut node.dep_tracker);
 							node.to_release.push(run.deps);

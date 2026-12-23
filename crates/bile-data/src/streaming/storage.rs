@@ -126,7 +126,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 			(entity, i)
 		}).collect();
 		by_fulfiller.sort_unstable_by_key(|&(entity, idx)| (entity, idx));
-		let mut send_batch: SmallVec<[Option<RequestArgs<DT>>; 8]> = SmallVec::new();
+		let mut send_batch: Vec<RequestArgs<DT>> = Vec::default();
 		for group in by_fulfiller.chunk_by(|a, b| a.0 == b.0) {
 			let entity = group[0].0;
 			send_batch.clear();
@@ -205,14 +205,14 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 	fn push(&mut self,
 		storage_params: &mut DynStorageFulfillerParams<DT>,
-		pushes: &mut [Option<StoragePushArgs<DT>>],
+		pushes: &mut Vec<StoragePushArgs<DT>>,
 	) {
 		let _zone = span!("streaming::Storage::push");
 		let mut remaining: SmallVec<[usize; 8]> = smallvec::smallvec![0; pushes.len()];
 		let mut deliveries: SmallVec<[(Entity, usize, ParamId); 8]> = SmallVec::new();
 		for (push_idx, push) in pushes.iter_mut().enumerate() {
 			let Some(StoragePushArgs { stream_id, .. }) = push.as_ref() else { continue; };
-			let Some(slot) = self.streams.get_mut(*stream_id) else {
+			let Some(slot) = self.streams.get_mut(stream_id) else {
 				push.take();
 				continue;
 			};
@@ -230,7 +230,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		if deliveries.is_empty() { return; }
 		deliveries.sort_unstable_by_key(|&(requester, idx, _)| (requester, idx));
 		let (mut requester_apis, mut requester_params) = storage_params.get::<StorageFulfillerSystemParams<DT>>();
-		let mut send_batch: SmallVec<[Option<PushArgs<DT>>; 8]> = SmallVec::new();
+		let mut send_batch: Vec<PushArgs<DT>> = Vec::default();
 		for group in deliveries.chunk_by(|a, b| a.0 == b.0) {
 			let requester = group[0].0;
 			let Ok(mut requester_api) = requester_apis.get_mut(requester) else { continue; };
@@ -242,9 +242,9 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 					(stream_id, dirty_state, data)
 				} else {
 					let StoragePushArgs { stream_id, dirty_state, data } = pushes[push_idx].as_ref().expect("Remaining count matches deliveries");
-					(*stream_id, *dirty_state, data.clone())
+					(stream_id, dirty_state, data.clone())
 				};
-				send_batch.push(Some(PushArgs { stream_id, param_id, dirty_state, data }));
+				send_batch.push(PushArgs { stream_id, param_id, dirty_state, data });
 			}
 			requester_api.push(&mut requester_params, &mut send_batch);
 		}

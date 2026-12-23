@@ -33,21 +33,21 @@ pub trait OwnershipFulfillerAPI<DT: DataType>: FulfillerAPI<DT> {
 	fn gain_ownership(
 		&mut self,
 		ownership_params: &mut DynOwnershipFulfillerParams<DT>,
-		gains: &mut [Option<GainOwnershipArgs<DT>>],
+		gains: &mut Vec<GainOwnershipArgs<DT>>,
 	);
 }
 
 /// [`OwnershipFulfillerAPI`] for nodes that do not need [`DynOwnershipFulfillerParams`].
 pub trait SimpleOwnershipFulfillerAPI<DT: DataType>: SimpleFulfillerAPI<DT> {
 	fn lose_ownership(&mut self, params: &[&DT::Params]);
-	fn gain_ownership(&mut self, gains: &mut [Option<GainOwnershipArgs<DT>>]);
+	fn gain_ownership(&mut self, gains: &mut Vec<GainOwnershipArgs<DT>>);
 }
 
 impl<DT: DataType, T: SimpleOwnershipFulfillerAPI<DT>> OwnershipFulfillerAPI<DT> for T {
 	fn lose_ownership(&mut self, _ownership_params: &mut DynOwnershipFulfillerParams<DT>, params: &[&DT::Params]) {
 		SimpleOwnershipFulfillerAPI::lose_ownership(self, params);
 	}
-	fn gain_ownership(&mut self, _ownership_params: &mut DynOwnershipFulfillerParams<DT>, gains: &mut [Option<GainOwnershipArgs<DT>>]) {
+	fn gain_ownership(&mut self, _ownership_params: &mut DynOwnershipFulfillerParams<DT>, gains: &mut Vec<GainOwnershipArgs<DT>>) {
 		SimpleOwnershipFulfillerAPI::gain_ownership(self, gains);
 	}
 }
@@ -72,7 +72,7 @@ pub trait StorageOwnershipAPI<DT: DataType> {
 	fn transfer(
 		&mut self,
 		storage_params: &mut DynStorageOwnershipParams<DT>,
-		transfers: &mut [Option<TransferArgs<DT>>],
+		transfers: &mut Vec<TransferArgs<DT>>,
 	);
 }
 
@@ -83,7 +83,7 @@ pub struct DataTransferer<'w, 's, DT: DataType> {
 }
 
 impl<DT: DataType> DataTransferer<'_, '_, DT> {
-	pub fn transfer(&mut self, transfers: &mut [Option<TransferArgs<DT>>]) {
+	pub fn transfer(&mut self, transfers: &mut Vec<TransferArgs<DT>>) {
 		let _zone = span!("simple::ownership::DataTransferer::transfer");
 		self.storage.transfer(&mut self.storage_params, transfers);
 	}

@@ -235,23 +235,22 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 			if !diff_winners.is_empty() {
 				diff_winners.sort_by_key(|(entity, ..)| *entity);
 				let (mut diff_fulfillers, mut diff_fulfiller_params) = fulfiller_set.p1();
-				let mut diff_requests: SmallVec<[Option<diff_api::RequestArgs<DT>>; 4]> = SmallVec::new();
+				let mut diff_requests: Vec<diff_api::RequestArgs<DT>> = Vec::default();
 				for chunk in diff_winners.chunk_by(|a, b| a.0 == b.0) {
 					let entity = chunk[0].0;
 					diff_requests.clear();
 					for &(_, idx, pos) in chunk {
-						let arg = &cost_args[idx];
-						let entry = self.entries.get(arg.param_id).expect("stored entry must have entry");
+						let entry = self.entries.get(cost_args[idx].param_id).expect("stored entry must have entry");
 						let data = entry.stored_data.as_ref().expect("stored entry must have data").0.clone();
 						let last_applied_tick = entry.diffs[miss_diffs_lens[idx] - 1].0;
-						diff_requests.push(Some(diff_api::RequestArgs {
-							param_id: arg.param_id,
-							params: arg.params.clone(),
-							allowed_tick: arg.allowed_tick,
+						diff_requests.push(diff_api::RequestArgs {
+							param_id: cost_args[idx].param_id,
+							params: cost_args[idx].params.clone(),
+							allowed_tick: cost_args[idx].allowed_tick,
 							data,
 							diffs: std::mem::take(&mut diff_diffs[pos]),
 							last_applied_tick,
-						}));
+						});
 					}
 					let applied = diff_fulfillers.get_mut(entity).expect("It was just found").1
 						.request(&mut diff_fulfiller_params, &mut diff_requests);
@@ -283,17 +282,16 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 			if !reg_winners.is_empty() {
 				reg_winners.sort_by_key(|(entity, _)| *entity);
 				let (mut fulfillers, mut fulfiller_params) = fulfiller_set.p0();
-				let mut reg_requests: SmallVec<[Option<RequestArgs<DT>>; 8]> = SmallVec::new();
+				let mut reg_requests: Vec<RequestArgs<DT>> = Vec::default();
 				for chunk in reg_winners.chunk_by(|a, b| a.0 == b.0) {
 					let entity = chunk[0].0;
 					reg_requests.clear();
 					reg_requests.extend(chunk.iter().map(|&(_, idx)| {
-						let arg = &cost_args[idx];
-						Some(RequestArgs {
-							param_id: arg.param_id,
-							params: arg.params.clone(),
-							allowed_tick: arg.allowed_tick,
-						})
+						RequestArgs {
+							param_id: cost_args[idx].param_id,
+							params: cost_args[idx].params.clone(),
+							allowed_tick: cost_args[idx].allowed_tick,
+						}
 					}));
 					fulfillers.get_mut(entity).expect("It was just found").1.request(&mut fulfiller_params, &mut reg_requests);
 					for &(_, miss_idx) in chunk {
@@ -440,33 +438,26 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		&mut self,
 		storage_params: &mut DynStorageFulfillerParams<DT>,
 		fulfiller: Entity,
-		passes: &mut [Option<StoragePassDataArgs<DT>>],
+		passes: &mut Vec<StoragePassDataArgs<DT>>,
 	) {
 		let _zone = span!("simple::Storage::pass_data");
 		let mut deliveries: SmallVec<[(Entity, ParamId); 8]> = SmallVec::new();
-		for pass_slot in passes.iter_mut() {
-			let Some(pass) = pass_slot.as_ref() else { panic!("This should not happen.") };
-			let param_id = pass.param_id;
+		for StoragePassDataArgs::<DT> { param_id, dirty_state, data } in passes.drain(..) {
 			let Some(entry) = self.entries.get_mut(param_id) else {
-				*pass_slot = None;
 				continue;
 			};
 			let Some((passed_on, used)) = entry.fulfillers.get_mut(&fulfiller) else {
-				*pass_slot = None;
 				continue;
 			};
-			let dirty_state = pass.dirty_state;
 			let count = passed_on.partition_point(|&w| w <= dirty_state);
 			if count > 0 {
 				*used = Some(passed_on[count - 1]);
 				passed_on.drain(..count);
 			}
 			if entry.stored_data.as_ref().is_some_and(|&(_, stored, _)| stored > dirty_state) {
-				*pass_slot = None;
 				continue;
 			}
-			let pass = pass_slot.take().expect("just checked Some");
-			entry.stored_data = Some((pass.data, dirty_state, fulfiller));
+			entry.stored_data = Some((data, dirty_state, fulfiller));
 			if let Some((_, wanted)) = entry.diffing.take() {
 				self.fell_short.push((param_id, wanted));
 			}
@@ -561,24 +552,19 @@ impl<DT: DataType> diff_api::StorageDiffFulfillerAPI<DT> for Storage<DT> {
 		&mut self,
 		storage_params: &mut DynStorageFulfillerParams<DT>,
 		fulfiller: Entity,
-		passes: &mut [Option<diff_api::StorageDiffPassDataArgs<DT>>],
+		passes: &mut Vec<diff_api::StorageDiffPassDataArgs<DT>>,
 	) {
 		let _zone = span!("simple::Storage::pass_diff_data");
 		let mut deliveries: SmallVec<[(Entity, ParamId); 8]> = SmallVec::new();
-		for pass_slot in passes.iter_mut() {
-			let Some(pass) = pass_slot.as_ref() else { panic!("This should not happen.") };
-			let param_id = pass.param_id;
+		for diff_api::StorageDiffPassDataArgs::<DT> { param_id, last_applied_tick, data } in passes.drain(..) {
 			let Some(entry) = self.entries.get_mut(param_id) else {
-				*pass_slot = None;
 				continue;
 			};
 			if !entry.diffing.is_some_and(|(diff_fulfiller, _)| diff_fulfiller == fulfiller) {
-				*pass_slot = None;
 				continue;
 			}
 			let (_, wanted) = entry.diffing.take().expect("It was just found");
-			let Ok(applied_idx) = entry.diffs.binary_search_by_key(&pass.last_applied_tick, |&(t, _)| t) else {
-				*pass_slot = None;
+			let Ok(applied_idx) = entry.diffs.binary_search_by_key(&last_applied_tick, |&(t, _)| t) else {
 				continue;
 			};
 			let drop_count = applied_idx + 1;
@@ -590,12 +576,10 @@ impl<DT: DataType> diff_api::StorageDiffFulfillerAPI<DT> for Storage<DT> {
 				(_, Some(&(tick, _))) => DirtyState::Dirty { tick },
 				_ => DirtyState::UpToDate,
 			};
-			let Some((data, stored, _)) = &mut entry.stored_data else {
-				*pass_slot = None;
+			let Some((stored_data, stored_dirty_state, _)) = &mut entry.stored_data else {
 				continue;
 			};
-			if *stored > dirty_state {
-				*pass_slot = None;
+			if *stored_dirty_state > dirty_state {
 				continue;
 			}
 			entry.diffs.drain(..drop_count);
@@ -603,9 +587,8 @@ impl<DT: DataType> diff_api::StorageDiffFulfillerAPI<DT> for Storage<DT> {
 			if !dirty_state.satisfies(wanted) {
 				self.fell_short.push((param_id, wanted));
 			}
-			let pass = pass_slot.take().expect("just checked Some");
-			*data = pass.data;
-			*stored = dirty_state;
+			*stored_data = data;
+			*stored_dirty_state = dirty_state;
 			entry.requesters.retain(|&requester, (waiting, usage)| {
 				let count = waiting.partition_point(|&w| w <= dirty_state);
 				if count > 0 {
@@ -794,26 +777,24 @@ fn request_again<DT: DataType>(
 	if !diff_winners.is_empty() {
 		diff_winners.sort_by_key(|(entity, ..)| *entity);
 		let (mut diff_fulfillers, mut diff_fulfiller_params) = fulfiller_set.p1();
-		let mut diff_requests: SmallVec<[Option<diff_api::RequestArgs<DT>>; 4]> = SmallVec::new();
+		let mut diff_requests: Vec<diff_api::RequestArgs<DT>> = Vec::default();
 		for chunk in diff_winners.chunk_by(|a, b| a.0 == b.0) {
 			let entity = chunk[0].0;
 			diff_requests.clear();
 			for &(_, idx, pos) in chunk {
-				let arg = &cost_args[idx];
-				let entry = storage.entries.get(arg.param_id).expect("stored entry must have entry");
+				let entry = storage.entries.get(cost_args[idx].param_id).expect("stored entry must have entry");
 				let data = entry.stored_data.as_ref().expect("stored entry must have data").0.clone();
 				let last_applied_tick = entry.diffs[miss_diffs_lens[idx] - 1].0;
-				diff_requests.push(Some(diff_api::RequestArgs {
-					param_id: arg.param_id,
-					params: arg.params.clone(),
-					allowed_tick: arg.allowed_tick,
+				diff_requests.push(diff_api::RequestArgs {
+					param_id: cost_args[idx].param_id,
+					params: cost_args[idx].params.clone(),
+					allowed_tick: cost_args[idx].allowed_tick,
 					data,
 					diffs: std::mem::take(&mut diff_diffs[pos]),
 					last_applied_tick,
-				}));
+				});
 			}
-			let applied = diff_fulfillers.get_mut(entity).expect("It was just found").1
-				.request(&mut diff_fulfiller_params, &mut diff_requests);
+			let applied = diff_fulfillers.get_mut(entity).expect("It was just found").1.request(&mut diff_fulfiller_params, &mut diff_requests);
 			for (&(_, miss_idx, _), applied_data) in chunk.iter().zip(applied) {
 				let param_id = cost_args[miss_idx].param_id;
 				let allowed_tick = cost_args[miss_idx].allowed_tick;
@@ -841,20 +822,16 @@ fn request_again<DT: DataType>(
 	if !reg_winners.is_empty() {
 		reg_winners.sort_by_key(|(entity, _)| *entity);
 		let (mut fulfillers, mut fulfiller_params) = fulfiller_set.p0();
-		let mut reg_requests: SmallVec<[Option<RequestArgs<DT>>; 8]> = SmallVec::new();
+		let mut reg_requests: Vec<RequestArgs<DT>> = Vec::default();
 		for chunk in reg_winners.chunk_by(|a, b| a.0 == b.0) {
 			let entity = chunk[0].0;
 			reg_requests.clear();
-			reg_requests.extend(chunk.iter().map(|&(_, idx)| {
-				let arg = &cost_args[idx];
-				Some(RequestArgs {
-					param_id: arg.param_id,
-					params: arg.params.clone(),
-					allowed_tick: arg.allowed_tick,
-				})
+			reg_requests.extend(chunk.iter().map(|&(_, idx)| RequestArgs {
+					param_id: cost_args[idx].param_id,
+					params: cost_args[idx].params.clone(),
+					allowed_tick: cost_args[idx].allowed_tick,
 			}));
-			fulfillers.get_mut(entity).expect("It was just found").1
-				.request(&mut fulfiller_params, &mut reg_requests);
+			fulfillers.get_mut(entity).expect("It was just found").1.request(&mut fulfiller_params, &mut reg_requests);
 			for &(_, miss_idx) in chunk {
 				let param_id = cost_args[miss_idx].param_id;
 				let allowed_tick = cost_args[miss_idx].allowed_tick;

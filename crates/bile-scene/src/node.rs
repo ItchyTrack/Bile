@@ -212,7 +212,7 @@ impl simple_api::FulfillerAPI<NodeBoundsData> for LeafNodeBoundsMerger {
 		smallvec::smallvec![Some(1.0); requests.len()]
 	}
 
-	fn request(&mut self, fulfiller_params: &mut simple_api::DynFulfillerParams<NodeBoundsData>, requests: &mut [Option<simple_api::RequestArgs<NodeBoundsData>>]) {
+	fn request(&mut self, fulfiller_params: &mut simple_api::DynFulfillerParams<NodeBoundsData>, requests: &mut Vec<simple_api::RequestArgs<NodeBoundsData>>) {
 		let mut cancelled: SmallVec<[ParamId; 8]> = SmallVec::new();
 		let mut to_request: SmallVec<[SceneNodeId; 8]> = SmallVec::new();
 		for request in requests {
@@ -288,7 +288,7 @@ impl DiffApplyingNode<NodeBoundsData> for LeafNodeBoundsMerger {
 		smallvec::smallvec![Some(0.5); requests.len()]
 	}
 
-	fn apply(&mut self, requests: &mut [Option<DiffApplyArgs<'_, NodeBoundsData>>]) -> SmallVec<[bool; 4]> {
+	fn apply(&mut self, requests: &mut Vec<DiffApplyArgs<'_, NodeBoundsData>>) -> SmallVec<[bool; 4]> {
 		let mut out = SmallVec::with_capacity(requests.len());
 		for req in requests {
 			let Some(DiffApplyArgs { data, diffs, .. }) = req.take() else {
@@ -311,7 +311,7 @@ impl streaming_api::RequesterAPI<NodeBoundsParts> for LeafNodeBoundsMerger {
 	fn push(
 		&mut self,
 		_requester_params: &mut streaming_api::DynRequesterParams<NodeBoundsParts>,
-		pushes: &mut [Option<streaming_api::PushArgs<NodeBoundsParts>>],
+		pushes: &mut Vec<streaming_api::PushArgs<NodeBoundsParts>>,
 	) {
 		for push in pushes {
 			let Some(streaming_api::PushArgs { stream_id, param_id: parts_param_id, dirty_state, data: region }) = push.take() else { continue };
@@ -344,7 +344,7 @@ impl streaming_api::RequesterAPI<NodeBoundsParts> for LeafNodeBoundsMerger {
 			}
 		}
 		if !finished_data.is_empty() {
-			let mut passes: SmallVec<[Option<simple_api::StoragePassDataArgs<NodeBoundsData>>; 8]> = finished_data.into_iter()
+			let mut passes: Vec<simple_api::StoragePassDataArgs<NodeBoundsData>>; 8]> = finished_data.into_iter()
 				.map(|(param_id, data)| Some(simple_api::StoragePassDataArgs {
 					param_id,
 					dirty_state: DirtyState::UpToDate,

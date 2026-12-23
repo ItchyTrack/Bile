@@ -175,7 +175,7 @@ pub trait StorageFulfillerAPI<DT: DataType> {
 		&mut self,
 		storage_params: &mut DynStorageFulfillerParams<DT>,
 		fulfiller: Entity,
-		passes: &mut [Option<StoragePassDataArgs<DT>>],
+		passes: &mut Vec<StoragePassDataArgs<DT>>,
 	);
 	fn dirty_data(
 		&mut self,
@@ -191,7 +191,7 @@ pub struct DataPasser<'w, 's, DT: DataType> {
 }
 
 impl<DT: DataType> DataPasser<'_, '_, DT> {
-	pub fn pass_data(&mut self, fulfiller: Entity, passes: &mut [Option<StoragePassDataArgs<DT>>]) {
+	pub fn pass_data(&mut self, fulfiller: Entity, passes: &mut Vec<StoragePassDataArgs<DT>>) {
 		let _zone = span!("simple::DataPasser::pass_data");
 		self.storage.pass_data(&mut self.storage_params, fulfiller, passes);
 	}
@@ -249,7 +249,7 @@ pub trait FulfillerAPI<DT: DataType> {
 	fn request(
 		&mut self,
 		fulfiller_params: &mut DynFulfillerParams<DT>,
-		requests: &mut [Option<RequestArgs<DT>>],
+		requests: &mut Vec<RequestArgs<DT>>,
 	);
 	fn cancel(
 		&mut self,
@@ -261,7 +261,7 @@ pub trait FulfillerAPI<DT: DataType> {
 /// [`FulfillerAPI`] for nodes that do not need [`DynFulfillerParams`].
 pub trait SimpleFulfillerAPI<DT: DataType>: 'static {
 	fn cost(&self, requests: &[CostArgs<'_, DT>]) -> SmallVec<[Option<f32>; 4]>;
-	fn request(&mut self, requests: &mut [Option<RequestArgs<DT>>]);
+	fn request(&mut self, requests: &mut Vec<RequestArgs<DT>>);
 	fn cancel(&mut self, cancels: &[CancelArgs]);
 }
 
@@ -269,7 +269,7 @@ impl<DT: DataType, T: SimpleFulfillerAPI<DT>> FulfillerAPI<DT> for T {
 	fn cost(&self, _fulfiller_params: &mut DynFulfillerParams<DT>, requests: &[CostArgs<'_, DT>]) -> SmallVec<[Option<f32>; 4]> {
 		SimpleFulfillerAPI::cost(self, requests)
 	}
-	fn request(&mut self, _fulfiller_params: &mut DynFulfillerParams<DT>, requests: &mut [Option<RequestArgs<DT>>]) {
+	fn request(&mut self, _fulfiller_params: &mut DynFulfillerParams<DT>, requests: &mut Vec<RequestArgs<DT>>) {
 		SimpleFulfillerAPI::request(self, requests);
 	}
 	fn cancel(&mut self, _fulfiller_params: &mut DynFulfillerParams<DT>, cancels: &[CancelArgs]) {

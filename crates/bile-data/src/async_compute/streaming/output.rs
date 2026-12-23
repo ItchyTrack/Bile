@@ -207,7 +207,7 @@ fn stream_push_part<DT: DataType>(
 	entry: &mut StreamEntryState,
 	data: DT::Data,
 	run_dirty: DirtyState,
-	pushes: &mut Vec<Option<streaming_api::StoragePushArgs<DT>>>,
+	pushes: &mut Vec<streaming_api::StoragePushArgs<DT>>,
 	finishes: &mut Vec<streaming_api::StreamId>,
 ) -> bool {
 	let mut touched = false;
@@ -217,11 +217,11 @@ fn stream_push_part<DT: DataType>(
 			let stream_id = entry.streams[i].stream_id;
 			entry.streams[i].passed = true;
 			touched = true;
-			pushes.push(Some(streaming_api::StoragePushArgs {
+			pushes.push(streaming_api::StoragePushArgs {
 				stream_id,
 				dirty_state: run_dirty,
 				data: data.clone(),
-			}));
+			});
 			i += 1;
 		} else if entry.streams[i].passed {
 			let stream = entry.streams.swap_remove(i);
@@ -1120,7 +1120,7 @@ where
 	}
 
 
-	fn request(&mut self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, requests: &mut [Option<streaming_api::RequestArgs<DT>>]) {
+	fn request(&mut self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, requests: &mut Vec<streaming_api::RequestArgs<DT>>) {
 		for req in requests {
 			let Some(streaming_api::RequestArgs { stream_id, param_id, params, allowed_tick }) = req.take() else { continue };
 			self.core.events.push(StreamEvent::Request(stream_id, param_id, params, allowed_tick));

@@ -78,7 +78,7 @@ fn remove_in_flight_param(
 }
 
 impl<DT: DataType> streaming_api::SimpleRequesterAPI<DT> for StreamQuerySlot<DT> {
-	fn push(&mut self, pushes: &mut [Option<streaming_api::PushArgs<DT>>]) {
+	fn push(&mut self, pushes: &mut Vec<streaming_api::PushArgs<DT>>) {
 		for push in pushes {
 			let Some(push) = push.take() else { continue };
 			let Some(gathering) = self.in_flight.get_mut(&push.stream_id).filter(|g| !g.finished) else { continue };
