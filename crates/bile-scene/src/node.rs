@@ -100,6 +100,16 @@ fn on_remove_scene_node_id(
 #[require(Transform, crate::SceneBvh)]
 pub struct SceneNode;
 
+/// A [`SceneNode`] with something in it that is not loaded. It has no children, and its [`NodeBounds`] cover what is not loaded.
+#[derive(Component, Default, Debug)]
+#[require(SceneNode)]
+pub struct UnloadedNode;
+
+/// What comes out of this [`UnloadedNode`] moves together with it. A parent is added for them and the node,
+/// otherwise they are added next to the node. Only used at the time the first nodes come out of it.
+#[derive(Component, Default, Debug)]
+pub struct KeepChildren;
+
 /// Per-source bounds streamed for a leaf [`SceneNodeId`], merged into [`NodeBoundsData`].
 pub struct NodeBoundsParts;
 

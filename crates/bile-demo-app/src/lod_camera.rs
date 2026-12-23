@@ -92,7 +92,7 @@ fn draw_regions(
 	}
 }
 
-fn region_transform(region: Region) -> Transform {
+pub fn region_transform(region: Region) -> Transform {
 	let size = region.size().as_vec3();
 	Transform::from_translation(region.min().as_vec3() + size / 2.0).with_scale(size)
 }
