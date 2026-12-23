@@ -14,5 +14,5 @@ pub use node::{
 	NodeBoundsData, NodeBoundsParts, SceneNode, SceneNodeId, SceneNodeIndex, SceneNodePlugin, UnloadedNode,
 };
 pub use query::{SceneQuery, SceneRaycastHit, effective_max_distance, invert_unit_transform};
-pub use source::{NodeListings, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeRequest, SceneNodesData, SceneNodesDiff, as_of_now};
+pub use source::{NodeListings, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeRequest, SceneNodesData, SceneNodesDiff};
 pub use store::{SceneStore, SceneStorePlugin};

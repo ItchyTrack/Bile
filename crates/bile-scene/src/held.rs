@@ -5,7 +5,7 @@ use bile_data::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::{SceneNodeData, SceneNodeEntry, SceneNodeId, as_of_now};
+use crate::{SceneNodeData, SceneNodeEntry, SceneNodeId, source::as_of_now};
 
 /// Requests the data of nodes and of all their ancestors, from the sources that own them.
 #[derive(Component, Default)]

@@ -98,7 +98,7 @@ impl SceneNodeEntry {
 
 /// The data with everything that has happened until now. Unlike [`DirtyState::UpToDate`] this is also passed while the
 /// data is changed all the time.
-pub fn as_of_now(tick: &StateTick) -> DirtyState {
+pub(crate) fn as_of_now(tick: &StateTick) -> DirtyState {
 	DirtyState::Dirty { tick: tick.current_tick() + 1 }
 }
 
