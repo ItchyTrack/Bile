@@ -30,7 +30,7 @@ use super::api::{
 struct Entry<DT: DataType> {
 	stored_data: Option<(DT::Data, DirtyState, Entity)>,
 	requesters: FxSmallMap<2, Entity, (SmallVec<[DirtyState; 2]>, Option<DirtyState>)>,
-	fulfillers: FxSmallMap<2, Entity, (SmallVec<[DirtyState; 2]>, Option<DirtyState>)>,
+	fulfillers: FxSmallMap<2, Entity, SmallVec<[DirtyState; 2]>>,
 }
 
 impl<DT: DataType> Default for Entry<DT> {
@@ -209,7 +209,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 			} else {
 				entry.requesters.insert(requester, (smallvec::smallvec![request.allowed_tick], None));
 			}
-			let in_flight = entry.fulfillers.iter().any(|(_, (passed_on, _))| passed_on.contains(&request.allowed_tick));
+			let in_flight = entry.fulfillers.iter().any(|(_, passed_on)| passed_on.contains(&request.allowed_tick));
 			if in_flight {
 				continue;
 			}
@@ -280,12 +280,12 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 						let param_id = cost_args[miss_idx].param_id;
 						let allowed_tick = cost_args[miss_idx].allowed_tick;
 						let entry = self.entries.get_mut(param_id).expect("param_id must be allocated");
-						if let Some((passed_on, _)) = entry.fulfillers.get_mut(&entity) {
+						if let Some(passed_on) = entry.fulfillers.get_mut(&entity) {
 							if let Err(pos) = passed_on.binary_search(&allowed_tick) {
 								passed_on.insert(pos, allowed_tick);
 							}
 						} else {
-							entry.fulfillers.insert(entity, (smallvec::smallvec![allowed_tick], None));
+							entry.fulfillers.insert(entity, smallvec::smallvec![allowed_tick]);
 						}
 					}
 				}
@@ -326,14 +326,14 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 						);
 					} else {
 						let Entry { requesters, fulfillers, stored_data, .. } = entry;
-						let source = stored_data.as_ref().map(|&(_, _, source)| source);
+						let source = stored_data.as_ref().map(|&(_, dirty_state, source)| (dirty_state, source));
 						let unwaited = |dirty_state: &DirtyState| in_cancel_range(*dirty_state, latest, oldest) && !requesters.iter().any(|(_, (waiting, _))| waiting.contains(dirty_state));
-						if fulfillers.iter().any(|(_, (passed_on, used))| used.is_some() || !passed_on.iter().all(unwaited)) {
-							fulfillers.retain(|&fulfiller, (passed_on, used)| {
+						if fulfillers.iter().any(|(_, passed_on)| !passed_on.iter().all(unwaited)) {
+							fulfillers.retain(|&fulfiller, passed_on| {
 								cancelled.clear();
 								cancelled.extend(passed_on.iter().copied().filter(unwaited));
-								if source == Some(fulfiller) && used.is_none() && cancelled.len() == passed_on.len() { cancelled.clear(); }
-								let held = passed_on.iter().copied().filter(|dirty_state| !cancelled.contains(dirty_state)).chain(*used);
+								let held = passed_on.iter().copied().filter(|dirty_state| !cancelled.contains(dirty_state))
+									.chain(source.filter(|&(_, s)| s == fulfiller).map(|(d, _)| d));
 								cancel_ranges.clear();
 								for_each_unheld_range(held, latest, oldest, |l, o| {
 									if cancelled.iter().any(|&dirty_state| in_cancel_range(dirty_state, l, o)) {
@@ -342,7 +342,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 								});
 								passed_on.retain(|dirty_state| !cancel_ranges.iter().any(|&(l, o)| in_cancel_range(*dirty_state, l, o)));
 								cancel_grouped.extend(cancel_ranges.drain(..).map(|(l, o)| (fulfiller, param_id, l, o)));
-								!passed_on.is_empty() || used.is_some()
+								!passed_on.is_empty() || source.is_some_and(|(_, s)| s == fulfiller)
 							});
 						}
 						self.diffs.cancel(param_id, latest, oldest);
@@ -410,14 +410,24 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 				continue;
 			}
 			let Some(entry) = self.entries.get_mut(param_id) else { continue; };
-			let Some((passed_on, used)) = entry.fulfillers.get_mut(&fulfiller) else { continue; };
+			let Some(passed_on) = entry.fulfillers.get_mut(&fulfiller) else { continue; };
 			let count = passed_on.partition_point(|&w| w <= dirty_state);
 			if count > 0 {
-				*used = Some(passed_on[count - 1]);
 				passed_on.drain(..count);
 			}
-			if entry.stored_data.as_ref().is_some_and(|&(_, stored, _)| stored > dirty_state) { continue; }
-			entry.stored_data = Some((data, dirty_state, fulfiller));
+			let empty = passed_on.is_empty();
+			if entry.stored_data.as_ref().is_some_and(|&(_, stored, _)| stored > dirty_state) {
+				if empty && entry.stored_data.as_ref().is_none_or(|&(_, _, source)| source != fulfiller) {
+					entry.fulfillers.remove(&fulfiller);
+				}
+				continue;
+			}
+			if let Some((_, _, old_source)) = entry.stored_data.replace((data, dirty_state, fulfiller))
+				&& old_source != fulfiller
+				&& entry.fulfillers.get(&old_source).is_some_and(SmallVec::is_empty)
+			{
+				entry.fulfillers.remove(&old_source);
+			}
 			self.diffs.rebase(param_id, dirty_state);
 			entry.requesters.retain(|&requester, (waiting, usage)| {
 				let count = waiting.partition_point(|&w| w <= dirty_state);
@@ -603,12 +613,12 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 						for (req, cost) in group.drain(..).zip(costs) {
 							if cost.is_some() {
 								let entry = self.entries.get_mut(req.param_id).expect("param_id must be allocated");
-								if let Some((passed_on, _)) = entry.fulfillers.get_mut(&to) {
+								if let Some(passed_on) = entry.fulfillers.get_mut(&to) {
 									if let Err(pos) = passed_on.binary_search(&req.allowed_tick) {
 										passed_on.insert(pos, req.allowed_tick);
 									}
 								} else {
-									entry.fulfillers.insert(to, (smallvec::smallvec![req.allowed_tick], None));
+									entry.fulfillers.insert(to, smallvec::smallvec![req.allowed_tick]);
 								}
 								send_reqs.push(req);
 							} else {
@@ -660,7 +670,7 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 					entry.fulfillers.remove(&previous_to);
 					for (_, (req_waiting, _)) in entry.requesters.iter() {
 						for &dirty_state in req_waiting {
-							let in_flight = entry.fulfillers.iter().any(|(_, (passed_on, _))| passed_on.contains(&dirty_state));
+							let in_flight = entry.fulfillers.iter().any(|(_, passed_on)| passed_on.contains(&dirty_state));
 							if !in_flight && !waiting.contains(&dirty_state) {
 								waiting.push(dirty_state);
 							}
@@ -701,7 +711,7 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 					if let Some(entry) = self.entries.get_mut(param_id) {
 						for (_, (req_waiting, _)) in entry.requesters.iter() {
 							for &dirty_state in req_waiting {
-								let in_flight = entry.fulfillers.iter().any(|(_, (passed_on, _))| passed_on.contains(&dirty_state));
+								let in_flight = entry.fulfillers.iter().any(|(_, passed_on)| passed_on.contains(&dirty_state));
 								if !in_flight && !waiting.contains(&dirty_state) {
 									waiting.push(dirty_state);
 								}
@@ -728,11 +738,11 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 						self.diffs.clear_param(param_id);
 					}
 					let removed = entry.fulfillers.remove(&from);
-					had_up_to_date = removed.as_ref().is_some_and(|(passed_on, _)| passed_on.contains(&DirtyState::UpToDate));
-					had_older = removed.as_ref().is_some_and(|(passed_on, _)| passed_on.iter().any(|&s| s != DirtyState::UpToDate));
+					had_up_to_date = removed.as_ref().is_some_and(|passed_on| passed_on.contains(&DirtyState::UpToDate));
+					had_older = removed.as_ref().is_some_and(|passed_on| passed_on.iter().any(|&s| s != DirtyState::UpToDate));
 					for (_, (req_waiting, _)) in entry.requesters.iter() {
 						for &dirty_state in req_waiting {
-							let in_flight = entry.fulfillers.iter().any(|(_, (passed_on, _))| passed_on.contains(&dirty_state));
+							let in_flight = entry.fulfillers.iter().any(|(_, passed_on)| passed_on.contains(&dirty_state));
 							if !in_flight && !to_rerequest.contains(&dirty_state) {
 								to_rerequest.push(dirty_state);
 							}
@@ -833,12 +843,12 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 					for (req, cost) in group.drain(..).zip(costs) {
 						if cost.is_some() {
 							let entry = self.entries.get_mut(req.param_id).expect("param_id must be allocated");
-							if let Some((passed_on, _)) = entry.fulfillers.get_mut(&to) {
+							if let Some(passed_on) = entry.fulfillers.get_mut(&to) {
 								if let Err(pos) = passed_on.binary_search(&req.allowed_tick) {
 									passed_on.insert(pos, req.allowed_tick);
 								}
 							} else {
-								entry.fulfillers.insert(to, (smallvec::smallvec![req.allowed_tick], None));
+								entry.fulfillers.insert(to, smallvec::smallvec![req.allowed_tick]);
 							}
 							send_reqs.push(req);
 						}
@@ -872,12 +882,12 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 					for (req, cost) in group.drain(..).zip(costs) {
 						if cost.is_some() {
 							let entry = self.entries.get_mut(req.param_id).expect("param_id must be allocated");
-							if let Some((passed_on, _)) = entry.fulfillers.get_mut(&to) {
+							if let Some(passed_on) = entry.fulfillers.get_mut(&to) {
 								if let Err(pos) = passed_on.binary_search(&req.allowed_tick) {
 									passed_on.insert(pos, req.allowed_tick);
 								}
 							} else {
-								entry.fulfillers.insert(to, (smallvec::smallvec![req.allowed_tick], None));
+								entry.fulfillers.insert(to, smallvec::smallvec![req.allowed_tick]);
 							}
 							send_reqs.push(req);
 						} else if let Some(transfer) = self.transfers.get_mut(req.param_id) {
@@ -971,12 +981,12 @@ pub(super) fn finish_transfers<DT: DataType>(
 				for (req, cost) in group.drain(..).zip(costs) {
 					if cost.is_some() {
 						let entry = storage.entries.get_mut(req.param_id).expect("param_id must be allocated");
-						if let Some((passed_on, _)) = entry.fulfillers.get_mut(&to) {
+						if let Some(passed_on) = entry.fulfillers.get_mut(&to) {
 							if let Err(pos) = passed_on.binary_search(&req.allowed_tick) {
 								passed_on.insert(pos, req.allowed_tick);
 							}
 						} else {
-							entry.fulfillers.insert(to, (smallvec::smallvec![req.allowed_tick], None));
+							entry.fulfillers.insert(to, smallvec::smallvec![req.allowed_tick]);
 						}
 						send_reqs.push(req);
 					} else {
