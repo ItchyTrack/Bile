@@ -110,7 +110,8 @@ fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
 
 struct GatherPassScratch<DT: DataType> {
 	poll: StreamPollScratch<DT>,
-	pushes: Vec<Option<streaming_api::StoragePushArgs<DT>>>,
+	pushes: Vec<streaming_api::StoragePushArgs<DT>>,
+	push_batch: Vec<streaming_api::StoragePushArgs<DT>>,
 	finishes: Vec<streaming_api::StreamId>,
 	push_batches: Vec<(Entity, std::ops::Range<usize>)>,
 	finish_batches: Vec<(Entity, std::ops::Range<usize>)>,
@@ -121,6 +122,7 @@ impl<DT: DataType> Default for GatherPassScratch<DT> {
 		Self {
 			poll: StreamPollScratch::default(),
 			pushes: Vec::new(),
+			push_batch: Vec::new(),
 			finishes: Vec::new(),
 			push_batches: Vec::new(),
 			finish_batches: Vec::new(),
@@ -141,7 +143,7 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	let GatherPassScratch { poll, pushes, finishes, push_batches, finish_batches } = &mut *scratch;
+	let GatherPassScratch { poll, pushes, push_batch, finishes, push_batches, finish_batches } = &mut *scratch;
 	pushes.clear();
 	finishes.clear();
 	push_batches.clear();
@@ -163,8 +165,10 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 	if push_batches.is_empty() && finish_batches.is_empty() { return; }
 
 	let mut passer = params.p1();
-	for (source_entity, range) in push_batches.drain(..) {
-		passer.push(source_entity, &mut pushes[range]);
+	for (source_entity, range) in push_batches.drain(..).rev() {
+		push_batch.extend(pushes.drain(range));
+		passer.push(source_entity, push_batch);
+		push_batch.clear();
 	}
 	for (source_entity, range) in finish_batches.drain(..) {
 		passer.finish(source_entity, &finishes[range]);

@@ -378,6 +378,7 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 					}
 					let applied = diff_fulfillers.get_mut(entity).expect("It was just found").1
 						.request(&mut diff_fulfiller_params, &mut diff_requests);
+					diff_requests.clear();
 					for (&(_, miss_idx, _), applied_data) in chunk.iter().zip(applied) {
 						let param_id = cost_args[miss_idx].param_id;
 						let allowed_tick = cost_args[miss_idx].allowed_tick;
@@ -419,6 +420,7 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 					}));
 					fulfillers.get_mut(entity).expect("It was just found").1
 						.request(&mut fulfiller_params, &mut reg_requests);
+					reg_requests.clear();
 					for &(_, miss_idx) in chunk {
 						let param_id = cost_args[miss_idx].param_id;
 						let allowed_tick = cost_args[miss_idx].allowed_tick;
@@ -595,7 +597,6 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 			if entry.stored_data.as_ref().is_some_and(|&(_, stored, _)| stored > dirty_state) {
 				continue;
 			}
-			let pass = pass_slot.take().expect("just checked Some");
 			entry.stored_data = Some((Location::Column(data), dirty_state, Some(fulfiller)));
 			self.moved.insert(param_id);
 			self.unsatisfied.insert(param_id);
@@ -697,11 +698,11 @@ impl<DT: ComponentData> diff_api::StorageDiffFulfillerAPI<DT> for ComponentStora
 		passes: &mut Vec<diff_api::StorageDiffPassDataArgs<DT>>,
 	) {
 		let mut deliveries: SmallVec<[(Entity, ParamId); 8]> = SmallVec::new();
-		for StorageDiffPassDataArgs::<DT> { param_id, last_applied_tick, data } in passes.drain(..) {
+		for diff_api::StorageDiffPassDataArgs::<DT> { param_id, last_applied_tick, data } in passes.drain(..) {
 			let Some(entry) = self.entries.get_mut(param_id) else { continue; };
 			if !entry.diffing.is_some_and(|(diff_fulfiller, _)| diff_fulfiller == fulfiller) { continue; }
 			let (_, wanted) = entry.diffing.take().expect("It was just found");
-			let Ok(applied_idx) = entry.diffs.binary_search_by_key(&pass.last_applied_tick, |&(t, _)| t) else { continue; };
+			let Ok(applied_idx) = entry.diffs.binary_search_by_key(&last_applied_tick, |&(t, _)| t) else { continue; };
 			let drop_count = applied_idx + 1;
 			let dirty_state = match (
 				entry.breaks.iter().find(|&&(idx, _)| idx >= drop_count),
@@ -718,8 +719,7 @@ impl<DT: ComponentData> diff_api::StorageDiffFulfillerAPI<DT> for ComponentStora
 			if !dirty_state.satisfies(wanted) {
 				self.fell_short.push((param_id, wanted));
 			}
-			let pass = pass_slot.take().expect("just checked Some");
-			*store_data_location = Location::Column(pass.data);
+			*store_data_location = Location::Column(data);
 			*stored_data = dirty_state;
 			self.moved.insert(param_id);
 			self.unsatisfied.insert(param_id);
@@ -964,6 +964,7 @@ fn request_again<DT: ComponentData>(
 			}
 			let applied = diff_fulfillers.get_mut(entity).expect("It was just found").1
 				.request(&mut diff_fulfiller_params, &mut diff_requests);
+			diff_requests.clear();
 			for (&(_, miss_idx, _), applied_data) in chunk.iter().zip(applied) {
 				let param_id = cost_args[miss_idx].param_id;
 				let allowed_tick = cost_args[miss_idx].allowed_tick;
@@ -997,15 +998,14 @@ fn request_again<DT: ComponentData>(
 		for chunk in reg_winners.chunk_by(|a, b| a.0 == b.0) {
 			let entity = chunk[0].0;
 			reg_requests.clear();
-			reg_requests.extend(chunk.iter().map(|&(_, idx)| {
-				Some(RequestArgs {
-					param_id: cost_args[idx].param_id,
-					params: cost_args[idx].params.clone(),
-					allowed_tick: cost_args[idx].allowed_tick,
-				})
+			reg_requests.extend(chunk.iter().map(|&(_, idx)| RequestArgs {
+				param_id: cost_args[idx].param_id,
+				params: cost_args[idx].params.clone(),
+				allowed_tick: cost_args[idx].allowed_tick,
 			}));
 			fulfillers.get_mut(entity).expect("It was just found").1
 				.request(&mut fulfiller_params, &mut reg_requests);
+			reg_requests.clear();
 			for &(_, miss_idx) in chunk {
 				let param_id = cost_args[miss_idx].param_id;
 				let allowed_tick = cost_args[miss_idx].allowed_tick;

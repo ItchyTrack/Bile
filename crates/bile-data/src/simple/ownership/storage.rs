@@ -341,6 +341,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 					}
 					let applied = diff_fulfillers.get_mut(entity).expect("It was just found").1
 						.request(&mut diff_fulfiller_params, &mut diff_requests);
+					diff_requests.clear();
 					for (&(_, miss_idx, _), applied_data) in chunk.iter().zip(applied) {
 						let param_id = cost_args[miss_idx].param_id;
 						let allowed_tick = cost_args[miss_idx].allowed_tick;
@@ -380,6 +381,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 					}));
 					fulfillers.get_mut(entity).expect("It was just found").1
 						.request(&mut fulfiller_params, &mut reg_requests);
+					reg_requests.clear();
 					for &(_, miss_idx) in chunk {
 						let param_id = cost_args[miss_idx].param_id;
 						let allowed_tick = cost_args[miss_idx].allowed_tick;
@@ -744,67 +746,75 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 			taken.push((param_id, TransferArgs { to, params }));
 		}
 		if !completed_now.is_empty() {
-			let mut gains: Vec<(Entity, Option<GainOwnershipArgs<DT>>)> = Vec::with_capacity(completed_now.len());
-			let mut waiting: Vec<(Entity, Option<RequestArgs<DT>>)> = Vec::new();
+			let mut gains: Vec<(Entity, GainOwnershipArgs<DT>)> = Vec::with_capacity(completed_now.len());
+			let mut waiting: Vec<(Entity, RequestArgs<DT>)> = Vec::new();
 			let mut maybe_unused: SmallVec<[ParamId; 8]> = SmallVec::new();
 			for (param_id, item) in completed_now {
 				let params = self.params.get(param_id).cloned().expect("ParamId must be allocated during transfer");
 				for allowed_tick in item.waiting {
-					waiting.push((item.to, Some(RequestArgs {
+					waiting.push((item.to, RequestArgs {
 						param_id,
 						params: params.clone(),
 						allowed_tick,
-					})));
+					}));
 				}
-				gains.push((item.to, Some(GainOwnershipArgs {
+				gains.push((item.to, GainOwnershipArgs {
 					params,
 					dirty_state: item.dirty_state,
 					data: Some(item.data),
-				})));
+				}));
 				maybe_unused.push(param_id);
 			}
 			gains.sort_by_key(|(to, _)| *to);
-			let mut batch: Vec<GainOwnershipArgs<DT>> = Vec::default();
-			for chunk in gains.chunk_by_mut(|a, b| a.0 == b.0) {
-				let to = chunk[0].0;
-				let Ok((_, mut to_node)) = fulfillers.get_mut(to) else { continue; };
+			let mut batch: Vec<GainOwnershipArgs<DT>> = Vec::new();
+			let mut iter = gains.into_iter().peekable();
+			while let Some((to, first)) = iter.next() {
+				batch.push(first);
+				while let Some((_, arg)) = iter.next_if(|(e, _)| *e == to) {
+					batch.push(arg);
+				}
+				if let Ok((_, mut to_node)) = fulfillers.get_mut(to) {
+					to_node.gain_ownership(&mut ownership_params, &mut batch);
+				}
 				batch.clear();
-				batch.extend(chunk.iter_mut().map(|(_, arg)| arg.take()));
-				to_node.gain_ownership(&mut ownership_params, &mut batch);
 			}
 			if !waiting.is_empty() {
 				waiting.sort_by_key(|(to, _)| *to);
-				let mut send_reqs: Vec<RequestArgs<DT>> = Vec::default();
-				for chunk in waiting.chunk_by_mut(|a, b| a.0 == b.0) {
-					let to = chunk[0].0;
-					let Ok((_, mut to_node)) = fulfillers.get_mut(to) else { continue; };
-					let cost_reqs: SmallVec<[CostArgs<'_, DT>; 8]> = chunk.iter()
-						.map(|(_, req)| {
-							let req = req.as_ref().expect("Waiting entry populated");
-							CostArgs { param_id: req.param_id, params: &req.params, allowed_tick: req.allowed_tick }
-						})
-						.collect();
-					let costs = to_node.cost(&mut fulfiller_params, &cost_reqs);
-					drop(cost_reqs);
-					send_reqs.clear();
-					for ((_, req_opt), cost) in chunk.iter_mut().zip(costs) {
-						let req = req_opt.take().expect("Waiting entry populated");
-						if cost.is_some() {
-							let entry = self.entries.get_mut(req.param_id).expect("param_id must be allocated");
-							if let Some((passed_on, _)) = entry.fulfillers.get_mut(&to) {
-								if let Err(pos) = passed_on.binary_search(&req.allowed_tick) {
-									passed_on.insert(pos, req.allowed_tick);
-								}
-							} else {
-								entry.fulfillers.insert(to, (smallvec::smallvec![req.allowed_tick], None));
-							}
-							send_reqs.push(req);
-						} else {
-							debug_assert!(false, "new owner must accept requests after gain_ownership");
-						}
+				let mut group: Vec<RequestArgs<DT>> = Vec::new();
+				let mut send_reqs: Vec<RequestArgs<DT>> = Vec::new();
+				let mut iter = waiting.into_iter().peekable();
+				while let Some((to, first)) = iter.next() {
+					group.push(first);
+					while let Some((_, req)) = iter.next_if(|(e, _)| *e == to) {
+						group.push(req);
 					}
-					if !send_reqs.is_empty() {
-						to_node.request(&mut fulfiller_params, &mut send_reqs);
+					if let Ok((_, mut to_node)) = fulfillers.get_mut(to) {
+						let cost_reqs: SmallVec<[CostArgs<'_, DT>; 8]> = group.iter()
+							.map(|req| CostArgs { param_id: req.param_id, params: &req.params, allowed_tick: req.allowed_tick })
+							.collect();
+						let costs = to_node.cost(&mut fulfiller_params, &cost_reqs);
+						drop(cost_reqs);
+						for (req, cost) in group.drain(..).zip(costs) {
+							if cost.is_some() {
+								let entry = self.entries.get_mut(req.param_id).expect("param_id must be allocated");
+								if let Some((passed_on, _)) = entry.fulfillers.get_mut(&to) {
+									if let Err(pos) = passed_on.binary_search(&req.allowed_tick) {
+										passed_on.insert(pos, req.allowed_tick);
+									}
+								} else {
+									entry.fulfillers.insert(to, (smallvec::smallvec![req.allowed_tick], None));
+								}
+								send_reqs.push(req);
+							} else {
+								debug_assert!(false, "new owner must accept requests after gain_ownership");
+							}
+						}
+						if !send_reqs.is_empty() {
+							to_node.request(&mut fulfiller_params, &mut send_reqs);
+							send_reqs.clear();
+						}
+					} else {
+						group.clear();
 					}
 				}
 			}
@@ -823,9 +833,9 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 		let mut lose_batches: Vec<(Entity, DT::Params)> = Vec::new();
 		let mut cancel_batches: Vec<(Entity, ParamId)> = Vec::new();
 		let mut from_req_batches: Vec<(Entity, ParamId, DT::Params)> = Vec::new();
-		let mut gain_batches: Vec<(Entity, Option<GainOwnershipArgs<DT>>)> = Vec::new();
-		let mut to_waiting_after_gain: Vec<(Entity, Option<RequestArgs<DT>>)> = Vec::new();
-		let mut to_waiting_pending: Vec<(Entity, Option<RequestArgs<DT>>)> = Vec::new();
+		let mut gain_batches: Vec<(Entity, GainOwnershipArgs<DT>)> = Vec::new();
+		let mut to_waiting_after_gain: Vec<(Entity, RequestArgs<DT>)> = Vec::new();
+		let mut to_waiting_pending: Vec<(Entity, RequestArgs<DT>)> = Vec::new();
 		let mut probe_items: Vec<(Entity, ParamId, DT::Params)> = Vec::new();
 		let mut immediate_gain_ids: SmallVec<[ParamId; 4]> = SmallVec::new();
 
@@ -854,7 +864,7 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 					}
 				}
 				to_waiting_pending.extend(waiting.into_iter().map(|allowed_tick| {
-					(to, Some(RequestArgs { param_id, params: params.clone(), allowed_tick }))
+					(to, RequestArgs { param_id, params: params.clone(), allowed_tick })
 				}));
 				continue;
 			}
@@ -896,13 +906,13 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 							}
 						}
 					}
-					gain_batches.push((to, Some(GainOwnershipArgs {
+					gain_batches.push((to, GainOwnershipArgs {
 						params: params.clone(),
 						dirty_state: DirtyState::UpToDate,
 						data: None,
-					})));
+					}));
 					to_waiting_after_gain.extend(waiting.into_iter().map(|allowed_tick| {
-						(to, Some(RequestArgs { param_id, params: params.clone(), allowed_tick }))
+						(to, RequestArgs { param_id, params: params.clone(), allowed_tick })
 					}));
 					immediate_gain_ids.push(param_id);
 					continue;
@@ -938,7 +948,7 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 				lose_batches.push((from, params.clone()));
 				self.transfers.insert(param_id, PendingTransfer { from, to, waiting: Vec::new() });
 				to_waiting_pending.extend(to_rerequest.into_iter().map(|allowed_tick| {
-					(to, Some(RequestArgs { param_id, params: params.clone(), allowed_tick }))
+					(to, RequestArgs { param_id, params: params.clone(), allowed_tick })
 				}));
 			}
 		}
@@ -972,6 +982,7 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 					allowed_tick: DirtyState::UpToDate,
 				}));
 				from_node.request(&mut fulfiller_params, &mut opt_reqs);
+				opt_reqs.clear();
 			}
 		}
 
@@ -989,86 +1000,98 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 
 		if !gain_batches.is_empty() {
 			gain_batches.sort_by_key(|(to, _)| *to);
-			let mut batch: Vec<GainOwnershipArgs<DT>> = Vec::default();
-			for chunk in gain_batches.chunk_by_mut(|a, b| a.0 == b.0) {
-				let to = chunk[0].0;
-				let Ok((_, mut to_node)) = fulfillers.get_mut(to) else { continue; };
+			let mut batch: Vec<GainOwnershipArgs<DT>> = Vec::new();
+			let mut iter = gain_batches.into_iter().peekable();
+			while let Some((to, first)) = iter.next() {
+				batch.push(first);
+				while let Some((_, arg)) = iter.next_if(|(e, _)| *e == to) {
+					batch.push(arg);
+				}
+				if let Ok((_, mut to_node)) = fulfillers.get_mut(to) {
+					to_node.gain_ownership(&mut ownership_params, &mut batch);
+				}
 				batch.clear();
-				batch.extend(chunk.iter_mut().map(|(_, arg)| arg.take()));
-				to_node.gain_ownership(&mut ownership_params, &mut batch);
 			}
 		}
 
 		if !to_waiting_after_gain.is_empty() {
 			to_waiting_after_gain.sort_by_key(|(to, _)| *to);
-			let mut send_reqs: Vec<RequestArgs<DT>> = Vec::default();
-			for chunk in to_waiting_after_gain.chunk_by_mut(|a, b| a.0 == b.0) {
-				let to = chunk[0].0;
-				let Ok((_, mut to_node)) = fulfillers.get_mut(to) else { continue; };
-				let cost_reqs: SmallVec<[CostArgs<'_, DT>; 8]> = chunk.iter()
-					.map(|(_, req)| {
-						let req = req.as_ref().expect("Waiting entry populated");
-						CostArgs { param_id: req.param_id, params: &req.params, allowed_tick: req.allowed_tick }
-					})
-					.collect();
-				let costs = to_node.cost(&mut fulfiller_params, &cost_reqs);
-				drop(cost_reqs);
-				send_reqs.clear();
-				for ((_, req_opt), cost) in chunk.iter_mut().zip(costs) {
-					let req = req_opt.take().expect("Waiting entry populated");
-					if cost.is_some() {
-						let entry = self.entries.get_mut(req.param_id).expect("param_id must be allocated");
-						if let Some((passed_on, _)) = entry.fulfillers.get_mut(&to) {
-							if let Err(pos) = passed_on.binary_search(&req.allowed_tick) {
-								passed_on.insert(pos, req.allowed_tick);
-							}
-						} else {
-							entry.fulfillers.insert(to, (smallvec::smallvec![req.allowed_tick], None));
-						}
-						send_reqs.push(req);
-					}
+			let mut group: Vec<RequestArgs<DT>> = Vec::new();
+			let mut send_reqs: Vec<RequestArgs<DT>> = Vec::new();
+			let mut iter = to_waiting_after_gain.into_iter().peekable();
+			while let Some((to, first)) = iter.next() {
+				group.push(first);
+				while let Some((_, req)) = iter.next_if(|(e, _)| *e == to) {
+					group.push(req);
 				}
-				if !send_reqs.is_empty() {
-					to_node.request(&mut fulfiller_params, &mut send_reqs);
+				if let Ok((_, mut to_node)) = fulfillers.get_mut(to) {
+					let cost_reqs: SmallVec<[CostArgs<'_, DT>; 8]> = group.iter()
+						.map(|req| CostArgs { param_id: req.param_id, params: &req.params, allowed_tick: req.allowed_tick })
+						.collect();
+					let costs = to_node.cost(&mut fulfiller_params, &cost_reqs);
+					drop(cost_reqs);
+					for (req, cost) in group.drain(..).zip(costs) {
+						if cost.is_some() {
+							let entry = self.entries.get_mut(req.param_id).expect("param_id must be allocated");
+							if let Some((passed_on, _)) = entry.fulfillers.get_mut(&to) {
+								if let Err(pos) = passed_on.binary_search(&req.allowed_tick) {
+									passed_on.insert(pos, req.allowed_tick);
+								}
+							} else {
+								entry.fulfillers.insert(to, (smallvec::smallvec![req.allowed_tick], None));
+							}
+							send_reqs.push(req);
+						}
+					}
+					if !send_reqs.is_empty() {
+						to_node.request(&mut fulfiller_params, &mut send_reqs);
+						send_reqs.clear();
+					}
+				} else {
+					group.clear();
 				}
 			}
 		}
 
 		if !to_waiting_pending.is_empty() {
 			to_waiting_pending.sort_by_key(|(to, _)| *to);
-			let mut send_reqs: Vec<RequestArgs<DT>> = Vec::default();
-			for chunk in to_waiting_pending.chunk_by_mut(|a, b| a.0 == b.0) {
-				let to = chunk[0].0;
-				let Ok((_, mut to_node)) = fulfillers.get_mut(to) else { continue; };
-				let cost_reqs: SmallVec<[CostArgs<'_, DT>; 8]> = chunk.iter()
-					.map(|(_, req)| {
-						let req = req.as_ref().expect("Waiting entry populated");
-						CostArgs { param_id: req.param_id, params: &req.params, allowed_tick: req.allowed_tick }
-					})
-					.collect();
-				let costs = to_node.cost(&mut fulfiller_params, &cost_reqs);
-				drop(cost_reqs);
-				send_reqs.clear();
-				for ((_, req_opt), cost) in chunk.iter_mut().zip(costs) {
-					let req = req_opt.take().expect("Waiting entry populated");
-					if cost.is_some() {
-						let entry = self.entries.get_mut(req.param_id).expect("param_id must be allocated");
-						if let Some((passed_on, _)) = entry.fulfillers.get_mut(&to) {
-							if let Err(pos) = passed_on.binary_search(&req.allowed_tick) {
-								passed_on.insert(pos, req.allowed_tick);
+			let mut group: Vec<RequestArgs<DT>> = Vec::new();
+			let mut send_reqs: Vec<RequestArgs<DT>> = Vec::new();
+			let mut iter = to_waiting_pending.into_iter().peekable();
+			while let Some((to, first)) = iter.next() {
+				group.push(first);
+				while let Some((_, req)) = iter.next_if(|(e, _)| *e == to) {
+					group.push(req);
+				}
+				if let Ok((_, mut to_node)) = fulfillers.get_mut(to) {
+					let cost_reqs: SmallVec<[CostArgs<'_, DT>; 8]> = group.iter()
+						.map(|req| CostArgs { param_id: req.param_id, params: &req.params, allowed_tick: req.allowed_tick })
+						.collect();
+					let costs = to_node.cost(&mut fulfiller_params, &cost_reqs);
+					drop(cost_reqs);
+					for (req, cost) in group.drain(..).zip(costs) {
+						if cost.is_some() {
+							let entry = self.entries.get_mut(req.param_id).expect("param_id must be allocated");
+							if let Some((passed_on, _)) = entry.fulfillers.get_mut(&to) {
+								if let Err(pos) = passed_on.binary_search(&req.allowed_tick) {
+									passed_on.insert(pos, req.allowed_tick);
+								}
+							} else {
+								entry.fulfillers.insert(to, (smallvec::smallvec![req.allowed_tick], None));
 							}
-						} else {
-							entry.fulfillers.insert(to, (smallvec::smallvec![req.allowed_tick], None));
-						}
-						send_reqs.push(req);
-					} else if let Some(transfer) = self.transfers.get_mut(req.param_id) {
-						if !transfer.waiting.contains(&req.allowed_tick) {
-							transfer.waiting.push(req.allowed_tick);
+							send_reqs.push(req);
+						} else if let Some(transfer) = self.transfers.get_mut(req.param_id) {
+							if !transfer.waiting.contains(&req.allowed_tick) {
+								transfer.waiting.push(req.allowed_tick);
+							}
 						}
 					}
-				}
-				if !send_reqs.is_empty() {
-					to_node.request(&mut fulfiller_params, &mut send_reqs);
+					if !send_reqs.is_empty() {
+						to_node.request(&mut fulfiller_params, &mut send_reqs);
+						send_reqs.clear();
+					}
+				} else {
+					group.clear();
 				}
 			}
 		}
@@ -1331,67 +1354,75 @@ pub(super) fn finish_transfers<DT: DataType>(
 	let storage = &mut *storage;
 	let completed: Vec<_> = storage.completed_transfers.drain().collect();
 	if completed.is_empty() { return; }
-	let mut gains: Vec<(Entity, Option<GainOwnershipArgs<DT>>)> = Vec::with_capacity(completed.len());
-	let mut waiting: Vec<(Entity, Option<RequestArgs<DT>>)> = Vec::new();
+	let mut gains: Vec<(Entity, GainOwnershipArgs<DT>)> = Vec::with_capacity(completed.len());
+	let mut waiting: Vec<(Entity, RequestArgs<DT>)> = Vec::new();
 	let mut maybe_unused: SmallVec<[ParamId; 8]> = SmallVec::new();
 	for (param_id, item) in completed {
 		let params = storage.params.get(param_id).cloned().expect("ParamId must be allocated during transfer");
 		for allowed_tick in item.waiting {
-			waiting.push((item.to, Some(RequestArgs {
+			waiting.push((item.to, RequestArgs {
 				param_id,
 				params: params.clone(),
 				allowed_tick,
-			})));
+			}));
 		}
-		gains.push((item.to, Some(GainOwnershipArgs {
+		gains.push((item.to, GainOwnershipArgs {
 			params,
 			dirty_state: item.dirty_state,
 			data: Some(item.data),
-		})));
+		}));
 		maybe_unused.push(param_id);
 	}
 	gains.sort_by_key(|(to, _)| *to);
-	let mut batch: Vec<GainOwnershipArgs<DT>> = Vec::default();
-	for chunk in gains.chunk_by_mut(|a, b| a.0 == b.0) {
-		let to = chunk[0].0;
-		let Ok((_, mut to_node)) = fulfillers.get_mut(to) else { continue; };
+	let mut batch: Vec<GainOwnershipArgs<DT>> = Vec::new();
+	let mut iter = gains.into_iter().peekable();
+	while let Some((to, first)) = iter.next() {
+		batch.push(first);
+		while let Some((_, arg)) = iter.next_if(|(e, _)| *e == to) {
+			batch.push(arg);
+		}
+		if let Ok((_, mut to_node)) = fulfillers.get_mut(to) {
+			to_node.gain_ownership(&mut ownership_params, &mut batch);
+		}
 		batch.clear();
-		batch.extend(chunk.iter_mut().map(|(_, arg)| arg.take()));
-		to_node.gain_ownership(&mut ownership_params, &mut batch);
 	}
 	if !waiting.is_empty() {
 		waiting.sort_by_key(|(to, _)| *to);
-		let mut send_reqs: Vec<RequestArgs<DT>> = Vec::default();
-		for chunk in waiting.chunk_by_mut(|a, b| a.0 == b.0) {
-			let to = chunk[0].0;
-			let Ok((_, mut to_node)) = fulfillers.get_mut(to) else { continue; };
-			let cost_reqs: SmallVec<[CostArgs<'_, DT>; 8]> = chunk.iter()
-				.map(|(_, req)| {
-					let req = req.as_ref().expect("Waiting entry populated");
-					CostArgs { param_id: req.param_id, params: &req.params, allowed_tick: req.allowed_tick }
-				})
-				.collect();
-			let costs = to_node.cost(&mut fulfiller_params, &cost_reqs);
-			drop(cost_reqs);
-			send_reqs.clear();
-			for ((_, req_opt), cost) in chunk.iter_mut().zip(costs) {
-				let req = req_opt.take().expect("Waiting entry populated");
-				if cost.is_some() {
-					let entry = storage.entries.get_mut(req.param_id).expect("param_id must be allocated");
-					if let Some((passed_on, _)) = entry.fulfillers.get_mut(&to) {
-						if let Err(pos) = passed_on.binary_search(&req.allowed_tick) {
-							passed_on.insert(pos, req.allowed_tick);
-						}
-					} else {
-						entry.fulfillers.insert(to, (smallvec::smallvec![req.allowed_tick], None));
-					}
-					send_reqs.push(Some(req));
-				} else {
-					debug_assert!(false, "new owner must accept requests after gain_ownership");
-				}
+		let mut group: Vec<RequestArgs<DT>> = Vec::new();
+		let mut send_reqs: Vec<RequestArgs<DT>> = Vec::new();
+		let mut iter = waiting.into_iter().peekable();
+		while let Some((to, first)) = iter.next() {
+			group.push(first);
+			while let Some((_, req)) = iter.next_if(|(e, _)| *e == to) {
+				group.push(req);
 			}
-			if !send_reqs.is_empty() {
-				to_node.request(&mut fulfiller_params, &mut send_reqs);
+			if let Ok((_, mut to_node)) = fulfillers.get_mut(to) {
+				let cost_reqs: SmallVec<[CostArgs<'_, DT>; 8]> = group.iter()
+					.map(|req| CostArgs { param_id: req.param_id, params: &req.params, allowed_tick: req.allowed_tick })
+					.collect();
+				let costs = to_node.cost(&mut fulfiller_params, &cost_reqs);
+				drop(cost_reqs);
+				for (req, cost) in group.drain(..).zip(costs) {
+					if cost.is_some() {
+						let entry = storage.entries.get_mut(req.param_id).expect("param_id must be allocated");
+						if let Some((passed_on, _)) = entry.fulfillers.get_mut(&to) {
+							if let Err(pos) = passed_on.binary_search(&req.allowed_tick) {
+								passed_on.insert(pos, req.allowed_tick);
+							}
+						} else {
+							entry.fulfillers.insert(to, (smallvec::smallvec![req.allowed_tick], None));
+						}
+						send_reqs.push(req);
+					} else {
+						debug_assert!(false, "new owner must accept requests after gain_ownership");
+					}
+				}
+				if !send_reqs.is_empty() {
+					to_node.request(&mut fulfiller_params, &mut send_reqs);
+					send_reqs.clear();
+				}
+			} else {
+				group.clear();
 			}
 		}
 	}

@@ -215,8 +215,7 @@ impl simple_api::FulfillerAPI<NodeBoundsData> for LeafNodeBoundsMerger {
 	fn request(&mut self, fulfiller_params: &mut simple_api::DynFulfillerParams<NodeBoundsData>, requests: &mut Vec<simple_api::RequestArgs<NodeBoundsData>>) {
 		let mut cancelled: SmallVec<[ParamId; 8]> = SmallVec::new();
 		let mut to_request: SmallVec<[SceneNodeId; 8]> = SmallVec::new();
-		for request in requests {
-			let Some(simple_api::RequestArgs { param_id: data_param_id, params: id, allowed_tick }) = request.take() else { continue };
+		for simple_api::RequestArgs { param_id: data_param_id, params: id, allowed_tick } in requests.drain(..) {
 			if let Some(prev) = self.data_param_ids.insert(id, data_param_id) && prev != data_param_id {
 				self.data_by_param.remove(prev);
 			}
@@ -290,11 +289,7 @@ impl DiffApplyingNode<NodeBoundsData> for LeafNodeBoundsMerger {
 
 	fn apply(&mut self, requests: &mut Vec<DiffApplyArgs<'_, NodeBoundsData>>) -> SmallVec<[bool; 4]> {
 		let mut out = SmallVec::with_capacity(requests.len());
-		for req in requests {
-			let Some(DiffApplyArgs { data, diffs, .. }) = req.take() else {
-				out.push(false);
-				continue;
-			};
+		for DiffApplyArgs { data, diffs, .. } in requests.drain(..) {
 			for region in diffs {
 				match data {
 					Some(bounds) => { bounds.expand(region); }
@@ -313,8 +308,7 @@ impl streaming_api::RequesterAPI<NodeBoundsParts> for LeafNodeBoundsMerger {
 		_requester_params: &mut streaming_api::DynRequesterParams<NodeBoundsParts>,
 		pushes: &mut Vec<streaming_api::PushArgs<NodeBoundsParts>>,
 	) {
-		for push in pushes {
-			let Some(streaming_api::PushArgs { stream_id, param_id: parts_param_id, dirty_state, data: region }) = push.take() else { continue };
+		for streaming_api::PushArgs { stream_id, param_id: parts_param_id, dirty_state, data: region } in pushes.drain(..) {
 			let Some(&id) = self.parts_by_param.get(parts_param_id) else { continue };
 			let Some(gathering) = self.gathering.get_mut(&id).filter(|g| g.stream == stream_id && !g.finished) else { continue };
 			gathering.stale |= dirty_state != DirtyState::UpToDate;
@@ -344,14 +338,15 @@ impl streaming_api::RequesterAPI<NodeBoundsParts> for LeafNodeBoundsMerger {
 			}
 		}
 		if !finished_data.is_empty() {
-			let mut passes: Vec<simple_api::StoragePassDataArgs<NodeBoundsData>>; 8]> = finished_data.into_iter()
-				.map(|(param_id, data)| Some(simple_api::StoragePassDataArgs {
+			let mut passes: Vec<simple_api::StoragePassDataArgs<NodeBoundsData>> = finished_data.into_iter()
+				.map(|(param_id, data)| simple_api::StoragePassDataArgs {
 					param_id,
 					dirty_state: DirtyState::UpToDate,
 					data,
-				}))
+				})
 				.collect();
 			requester_params.get::<MergerRequesterParams>().p0().pass_data(self.self_entity, &mut passes);
+			passes.clear();
 		}
 	}
 
