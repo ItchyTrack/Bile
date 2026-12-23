@@ -126,21 +126,21 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 			(entity, i)
 		}).collect();
 		by_fulfiller.sort_unstable_by_key(|&(entity, idx)| (entity, idx));
-		let mut send_batch: Vec<RequestArgs<DT>> = Vec::default();
+		let mut send_batch: Vec<RequestArgs<DT>> = Vec::new();
 		for group in by_fulfiller.chunk_by(|a, b| a.0 == b.0) {
 			let entity = group[0].0;
-			send_batch.clear();
 			send_batch.extend(group.iter().map(|&(_, i)| {
 				let (stream_id, param_id, allowed_tick) = misses[i];
-				Some(RequestArgs {
+				RequestArgs {
 					stream_id,
 					param_id,
 					params: cost_args[i].params.clone(),
 					allowed_tick,
-				})
+				}
 			}));
 			fulfillers.get_mut(entity).expect("It was just found").1
 				.request(&mut fulfiller_params, &mut send_batch);
+			send_batch.clear();
 		}
 		out
 	}
@@ -208,45 +208,35 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		pushes: &mut Vec<StoragePushArgs<DT>>,
 	) {
 		let _zone = span!("streaming::Storage::push");
-		let mut remaining: SmallVec<[usize; 8]> = smallvec::smallvec![0; pushes.len()];
-		let mut deliveries: SmallVec<[(Entity, usize, ParamId); 8]> = SmallVec::new();
-		for (push_idx, push) in pushes.iter_mut().enumerate() {
-			let Some(StoragePushArgs { stream_id, .. }) = push.as_ref() else { continue; };
-			let Some(slot) = self.streams.get_mut(stream_id) else {
-				push.take();
-				continue;
-			};
+		let mut deliveries: Vec<(Entity, usize, PushArgs<DT>)> = Vec::new();
+		for (push_idx, StoragePushArgs { stream_id, dirty_state, data }) in pushes.drain(..).enumerate() {
+			let Some(slot) = self.streams.get_mut(stream_id) else { continue; };
 			slot.passed = true;
-			if slot.requesters.is_empty() {
-				push.take();
-				continue;
-			}
-			remaining[push_idx] = slot.requesters.len();
 			let param_id = slot.param_id;
+			let mut prev_requester = None;
 			for &requester in slot.requesters.iter() {
-				deliveries.push((requester, push_idx, param_id));
+				if let Some(prev) = prev_requester.replace(requester) {
+					deliveries.push((prev, push_idx, PushArgs { stream_id, param_id, dirty_state, data: data.clone() }));
+				}
+			}
+			if let Some(last) = prev_requester {
+				deliveries.push((last, push_idx, PushArgs { stream_id, param_id, dirty_state, data }));
 			}
 		}
 		if deliveries.is_empty() { return; }
-		deliveries.sort_unstable_by_key(|&(requester, idx, _)| (requester, idx));
+		deliveries.sort_unstable_by_key(|entry| (entry.0, entry.1));
 		let (mut requester_apis, mut requester_params) = storage_params.get::<StorageFulfillerSystemParams<DT>>();
-		let mut send_batch: Vec<PushArgs<DT>> = Vec::default();
-		for group in deliveries.chunk_by(|a, b| a.0 == b.0) {
-			let requester = group[0].0;
-			let Ok(mut requester_api) = requester_apis.get_mut(requester) else { continue; };
-			send_batch.clear();
-			for &(_, push_idx, param_id) in group {
-				remaining[push_idx] -= 1;
-				let (stream_id, dirty_state, data) = if remaining[push_idx] == 0 {
-					let StoragePushArgs { stream_id, dirty_state, data } = pushes[push_idx].take().expect("Remaining count matches deliveries");
-					(stream_id, dirty_state, data)
-				} else {
-					let StoragePushArgs { stream_id, dirty_state, data } = pushes[push_idx].as_ref().expect("Remaining count matches deliveries");
-					(stream_id, dirty_state, data.clone())
-				};
-				send_batch.push(PushArgs { stream_id, param_id, dirty_state, data });
+		let mut send_batch: Vec<PushArgs<DT>> = Vec::new();
+		let mut iter = deliveries.into_iter().peekable();
+		while let Some((requester, _, first_push)) = iter.next() {
+			send_batch.push(first_push);
+			while let Some((_, _, push)) = iter.next_if(|entry| entry.0 == requester) {
+				send_batch.push(push);
 			}
-			requester_api.push(&mut requester_params, &mut send_batch);
+			if let Ok(mut requester_api) = requester_apis.get_mut(requester) {
+				requester_api.push(&mut requester_params, &mut send_batch);
+			}
+			send_batch.clear();
 		}
 	}
 

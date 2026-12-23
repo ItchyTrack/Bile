@@ -155,48 +155,40 @@ impl<DT: DataType> FulfillerAPI<DT> for Fulfiller<DT> {
 		out.resize_with(requests.len(), || None);
 
 		let winners: SmallVec<[Option<(f32, Entity)>; 8]> = {
-			let mut cost_reqs: SmallVec<[CostArgs<'_, DT>; 8]> = SmallVec::with_capacity(requests.len());
-			let mut orig_indices: SmallVec<[usize; 8]> = SmallVec::with_capacity(requests.len());
-			for (i, req) in requests.iter().enumerate() {
-				cost_reqs.push(CostArgs { param_id: req.param_id, params: &req.params, allowed_tick: req.allowed_tick, diffs: &req.diffs });
-				orig_indices.push(i);
-			}
-			let best = self.best_nodes(&diff_applying_nodes, &cost_reqs);
-			let mut winners = smallvec::smallvec![None; requests.len()];
-			for (orig_idx, winner) in orig_indices.into_iter().zip(best) {
-				winners[orig_idx] = winner;
-			}
-			winners
+			let cost_reqs: Vec<CostArgs<'_, DT>> = requests.iter()
+				.map(|req| CostArgs { param_id: req.param_id, params: &req.params, allowed_tick: req.allowed_tick, diffs: &req.diffs })
+				.collect();
+			self.best_nodes(&diff_applying_nodes, &cost_reqs)
 		};
 
-		let mut work: SmallVec<[(Entity, usize, Option<RequestArgs<DT>>); 8]> = SmallVec::new();
-		for (i, winner) in winners.into_iter().enumerate() {
+		let mut work: Vec<(Entity, usize, RequestArgs<DT>)> = Vec::new();
+		for (i, (req, winner)) in requests.drain(..).zip(winners).enumerate() {
 			let Some((_, entity)) = winner else { continue; };
-			if let Some(req) = requests[i].take() {
-				work.push((entity, i, Some(req)));
-			}
+			work.push((entity, i, req));
 		}
 		if work.is_empty() { return out; }
 		work.sort_unstable_by_key(|(entity, idx, _)| (*entity, *idx));
 
-		for group in work.chunk_by_mut(|a, b| a.0 == b.0) {
-			let entity = group[0].0;
-			let mut apply_args: SmallVec<[Option<DiffApplyArgs<'_, DT>>; 8]> = SmallVec::with_capacity(group.len());
-			for (_, _, item) in group.iter_mut() {
-				let req = item.as_mut().expect("Work entry is populated");
-				apply_args.push(Some(DiffApplyArgs {
+		let mut iter = work.into_iter().peekable();
+		while let Some((entity, first_idx, first_req)) = iter.next() {
+			let mut group: Vec<(usize, RequestArgs<DT>)> = vec![(first_idx, first_req)];
+			while let Some((_, idx, req)) = iter.next_if(|(e, _, _)| *e == entity) {
+				group.push((idx, req));
+			}
+			let mut apply_args: Vec<DiffApplyArgs<'_, DT>> = group.iter_mut()
+				.map(|(_, req)| DiffApplyArgs {
 					param_id: req.param_id,
 					params: &req.params,
 					data: &mut req.data,
 					diffs: std::mem::take(&mut req.diffs),
-				}));
-			}
+				})
+				.collect();
 			let applied = diff_applying_nodes.get_mut(entity).expect("It was just found").0.apply(&mut apply_args);
+			apply_args.clear();
 			drop(apply_args);
-			for (applied, (_, orig_idx, item)) in applied.into_iter().zip(group.iter_mut()) {
-				let req = item.take().expect("Work entry is populated");
+			for (applied, (orig_idx, req)) in applied.into_iter().zip(group) {
 				if applied {
-					out[*orig_idx] = Some(req.data);
+					out[orig_idx] = Some(req.data);
 				} else {
 					self.applying.get_or_default(req.param_id).insert(entity, Some((req.allowed_tick, req.last_applied_tick)));
 				}
@@ -255,14 +247,14 @@ impl<DT: DataType> DataPasser<'_, '_, DT> {
 	// A diff applying node passes the data it did not apply the diffs to right away.
 	pub fn pass_data(&mut self, source_entity: Entity, passes: &mut Vec<(ParamId, DT::Data)>) {
 		let mut out: Vec<StorageDiffPassDataArgs<DT>> = Vec::with_capacity(passes.len());
-		for slot in passes.iter_mut() {
-			let Some((param_id, data)) = slot.take() else { continue; };
+		for (param_id, data) in passes.drain(..) {
 			if let Some(last_applied_tick) = self.diff_fulfiller.applied(source_entity, param_id) {
 				out.push(StorageDiffPassDataArgs { param_id, last_applied_tick, data });
 			}
 		}
 		if !out.is_empty() {
 			self.storage.pass_diff_data(&mut self.storage_params, self.diff_fulfiller.this_entity, &mut out);
+			out.clear();
 		}
 	}
 }

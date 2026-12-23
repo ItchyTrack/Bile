@@ -139,8 +139,7 @@ impl SimpleFulfillerAPI<Heightmap> for HeightmapSource {
 	}
 
 	fn request(&mut self, requests: &mut Vec<RequestArgs<Heightmap>>) {
-		for request in requests {
-			let Some(RequestArgs { param_id, params, allowed_tick }) = request.take() else { continue; };
+		for RequestArgs { param_id, params, allowed_tick } in requests.drain(..) {
 			self.by_param.insert(param_id, params);
 			let entry = self.live.entry(params).or_insert_with(|| (param_id, BTreeSet::new(), None));
 			entry.0 = param_id;
@@ -174,11 +173,7 @@ impl simple::diff::DiffApplyingNode<Heightmap> for HeightmapSource {
 
 	fn apply(&mut self, requests: &mut Vec<DiffApplyArgs<'_, Heightmap>>) -> SmallVec<[bool; 4]> {
 		let mut out = SmallVec::with_capacity(requests.len());
-		for req in requests {
-			let Some(DiffApplyArgs { data: heights, diffs, .. }) = req.take() else {
-				out.push(false);
-				continue;
-			};
+		for DiffApplyArgs { data: heights, diffs, .. } in requests.drain(..) {
 			let heights = Arc::make_mut(heights);
 			for (index, value) in heights.values.iter_mut().enumerate() {
 				let position = heights.min + Vec2::new((index % SAMPLES) as f32, (index / SAMPLES) as f32) * heights.step;
@@ -225,7 +220,7 @@ fn finish_heightmaps(source: Single<(Entity, &mut HeightmapSource)>, mut passer:
 	let (entity, mut source) = source.into_inner();
 	let finished: Vec<_> = source.tasks.extract_if(.., |(_, task, _)| task.is_finished()).collect();
 	if finished.is_empty() { return; }
-	let mut passes: Vec<StoragePassDataArgs<Heightmap>>; 8]> = SmallVec::with_capacity(finished.len());
+	let mut passes: Vec<StoragePassDataArgs<Heightmap>> = Vec::with_capacity(finished.len());
 	let mut keys_states: SmallVec<[(TileKey, DirtyState); 8]> = SmallVec::with_capacity(finished.len());
 	for (tile_key, task, dirty_state) in finished {
 		let Some(&(param_id, ..)) = source.live.get(&tile_key) else { continue; };
@@ -238,6 +233,7 @@ fn finish_heightmaps(source: Single<(Entity, &mut HeightmapSource)>, mut passer:
 	}
 	if passes.is_empty() { return; }
 	passer.pass_data(entity, &mut passes);
+	passes.clear();
 	for (tile_key, dirty_state) in keys_states {
 		let Some((_, waiting, used)) = source.live.get_mut(&tile_key) else { continue; };
 		if let Some(&wanted) = btree_drain::set_drain_range(waiting, ..=dirty_state).last() { *used = Some(wanted); }

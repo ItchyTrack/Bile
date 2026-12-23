@@ -351,8 +351,7 @@ where
 	}
 
 	fn request(&mut self, requests: &mut Vec<simple_api::RequestArgs<DT>>) {
-		for req in requests {
-			let Some(simple_api::RequestArgs { param_id, params, allowed_tick }) = req.take() else { continue };
+		for simple_api::RequestArgs { param_id, params, allowed_tick } in requests.drain(..) {
 			self.events.push(SimpleEvent::Request(param_id, params, allowed_tick));
 		}
 	}
@@ -957,6 +956,7 @@ fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
 struct SimplePassScratch<DT: DataType> {
 	messages: Vec<SimpleOutputMsg<DT>>,
 	passes: Vec<simple_api::StoragePassDataArgs<DT>>,
+	batch: Vec<simple_api::StoragePassDataArgs<DT>>,
 	batches: Vec<(Entity, std::ops::Range<usize>)>,
 }
 
@@ -965,6 +965,7 @@ impl<DT: DataType> Default for SimplePassScratch<DT> {
 		Self {
 			messages: Vec::new(),
 			passes: Vec::new(),
+			batch: Vec::new(),
 			batches: Vec::new(),
 		}
 	}
@@ -983,7 +984,7 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	let SimplePassScratch { messages, passes, batches } = &mut *scratch;
+	let SimplePassScratch { messages, passes, batch, batches } = &mut *scratch;
 	passes.clear();
 	batches.clear();
 	{
@@ -1049,8 +1050,10 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 	if batches.is_empty() { return; }
 
 	let mut passer = params.p1();
-	for (fulfiller, range) in batches.drain(..) {
-		passer.pass_data(fulfiller, &mut passes[range]);
+	for (fulfiller, range) in batches.drain(..).rev() {
+		batch.extend(passes.drain(range));
+		passer.pass_data(fulfiller, batch);
+		batch.clear();
 	}
 	passes.clear();
 }

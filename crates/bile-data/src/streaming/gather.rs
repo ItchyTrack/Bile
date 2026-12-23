@@ -81,19 +81,14 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 		requests: &mut Vec<RequestArgs<DT>>,
 	) {
 		let _zone = span!("streaming::GatherFulfiller::request");
-		let mut batch: SmallVec<[RequestArgs<DT>; 8]> = SmallVec::new();
-		for req in requests {
-			let Some(req) = req.take() else { continue; };
-			batch.push(req);
-		}
-		if batch.is_empty() { return; }
+		if requests.is_empty() { return; }
 		let mut producing_nodes = fulfiller_params.get::<GatherSystemParams<DT>>();
 		let mut entities: SmallVec<[Entity; 8]> = SmallVec::new();
 		for (entity, mut node) in &mut producing_nodes {
-			node.request(&batch);
+			node.request(requests);
 			entities.push(entity);
 		}
-		for RequestArgs { stream_id, param_id, allowed_tick, .. } in batch {
+		for RequestArgs { stream_id, param_id, allowed_tick, .. } in requests.drain(..) {
 			let nodes = entities.iter().map(|&entity| (entity, true)).collect();
 			self.streams.insert(stream_id, GatherStream {
 				allowed_tick,
@@ -156,16 +151,8 @@ impl<DT: DataType> DataPasser<'_, '_, DT> {
 	// Only from a node that was asked for a part of the stream, until it finished its part
 	pub fn push(&mut self, source_entity: Entity, pushes: &mut Vec<StoragePushArgs<DT>>) {
 		let _zone = span!("streaming::GatherDataPasser::push");
-		let mut any = false;
-		for slot in pushes.iter_mut() {
-			let Some(push) = slot.as_ref() else { continue; };
-			if self.gather.is_streaming(source_entity, push.stream_id) {
-				any = true;
-			} else {
-				*slot = None;
-			}
-		}
-		if any {
+		pushes.retain(|push| self.gather.is_streaming(source_entity, push.stream_id));
+		if !pushes.is_empty() {
 			self.storage.push(&mut self.storage_params, pushes);
 		}
 	}

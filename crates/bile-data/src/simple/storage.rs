@@ -254,6 +254,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 					}
 					let applied = diff_fulfillers.get_mut(entity).expect("It was just found").1
 						.request(&mut diff_fulfiller_params, &mut diff_requests);
+					diff_requests.clear();
 					for (&(_, miss_idx, _), applied_data) in chunk.iter().zip(applied) {
 						let param_id = cost_args[miss_idx].param_id;
 						let allowed_tick = cost_args[miss_idx].allowed_tick;
@@ -294,6 +295,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 						}
 					}));
 					fulfillers.get_mut(entity).expect("It was just found").1.request(&mut fulfiller_params, &mut reg_requests);
+					reg_requests.clear();
 					for &(_, miss_idx) in chunk {
 						let param_id = cost_args[miss_idx].param_id;
 						let allowed_tick = cost_args[miss_idx].allowed_tick;
@@ -795,6 +797,7 @@ fn request_again<DT: DataType>(
 				});
 			}
 			let applied = diff_fulfillers.get_mut(entity).expect("It was just found").1.request(&mut diff_fulfiller_params, &mut diff_requests);
+			diff_requests.clear();
 			for (&(_, miss_idx, _), applied_data) in chunk.iter().zip(applied) {
 				let param_id = cost_args[miss_idx].param_id;
 				let allowed_tick = cost_args[miss_idx].allowed_tick;
@@ -832,6 +835,7 @@ fn request_again<DT: DataType>(
 					allowed_tick: cost_args[idx].allowed_tick,
 			}));
 			fulfillers.get_mut(entity).expect("It was just found").1.request(&mut fulfiller_params, &mut reg_requests);
+			reg_requests.clear();
 			for &(_, miss_idx) in chunk {
 				let param_id = cost_args[miss_idx].param_id;
 				let allowed_tick = cost_args[miss_idx].allowed_tick;

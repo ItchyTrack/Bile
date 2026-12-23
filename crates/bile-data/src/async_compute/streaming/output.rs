@@ -1048,7 +1048,7 @@ impl<DT: DataType> Default for StreamPollScratch<DT> {
 pub(crate) fn stream_poll_node<DT, Q, Map, Func>(
 	core: &mut StreamCore<DT, Q, Map, Func>,
 	scratch: &mut StreamPollScratch<DT>,
-	pushes: &mut Vec<Option<streaming_api::StoragePushArgs<DT>>>,
+	pushes: &mut Vec<streaming_api::StoragePushArgs<DT>>,
 	finishes: &mut Vec<streaming_api::StreamId>,
 ) where
 	DT: DataType,
@@ -1121,8 +1121,7 @@ where
 
 
 	fn request(&mut self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, requests: &mut Vec<streaming_api::RequestArgs<DT>>) {
-		for req in requests {
-			let Some(streaming_api::RequestArgs { stream_id, param_id, params, allowed_tick }) = req.take() else { continue };
+		for streaming_api::RequestArgs { stream_id, param_id, params, allowed_tick } in requests.drain(..) {
 			self.core.events.push(StreamEvent::Request(stream_id, param_id, params, allowed_tick));
 		}
 	}
@@ -1196,7 +1195,7 @@ fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
 
 struct StreamPassScratch<DT: DataType> {
 	poll: StreamPollScratch<DT>,
-	pushes: Vec<Option<streaming_api::StoragePushArgs<DT>>>,
+	pushes: Vec<streaming_api::StoragePushArgs<DT>>,
 	finishes: Vec<streaming_api::StreamId>,
 }
 
