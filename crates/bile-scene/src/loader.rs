@@ -13,21 +13,21 @@ use crate::{
 	SceneNodesDiff, SceneQuery, UnloadedNode, invert_unit_transform,
 };
 
-/// A part of the world where no unloaded node larger than `max_size` should remain.
+/// No unloaded node larger than `max_size` should remain in the `region`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SceneRegion {
+pub struct UnloadedSizeLimit {
 	/// In world space. Every change is a new request to the sources, so move it in steps.
 	pub region: NonZeroRegion,
 	pub max_size: u32,
 }
 
-/// Keeps `root` loaded and what is inside of its unloaded nodes in the `regions`. The regions are shared, unloaded
-/// nodes in them are split up no matter which loader has loaded the node.
+/// Keeps `root` loaded, and expands its unloaded nodes that are over one of the `limits`. The limits are shared, they
+/// count for every unloaded node no matter which loader has loaded it.
 #[derive(Component, Clone, Debug)]
 pub struct SceneLoader {
 	/// Not inside of the root of another loader.
 	pub root: SceneNodeId,
-	pub regions: Vec<SceneRegion>,
+	pub limits: Vec<UnloadedSizeLimit>,
 }
 
 /// The nodes that are loaded for all the [`SceneLoader`]s, and their entities.
@@ -37,10 +37,10 @@ struct LoadedNodes {
 	by_param: IdMap<ParamId, SceneNodeId>,
 }
 
-/// What is inside of the loaded nodes. Not in the same component as the nodes, so that a source can pass both at once.
+/// What the unloaded nodes are expanded to. Not in the same component as the nodes, so that a source can pass both at once.
 #[derive(Component, Default)]
-struct NodeLists {
-	lists: FxHashMap<SceneNodeRequest, NodeList>,
+struct NodeExpansions {
+	expansions: FxHashMap<SceneNodeRequest, NodeExpansion>,
 	by_param: IdMap<ParamId, SceneNodeRequest>,
 }
 
@@ -52,11 +52,11 @@ struct LoadedNode {
 	parent: Option<Entity>,
 	entity: Option<Entity>, // None if there is no data, or other nodes are in its place
 	group: Option<Entity>,  // added between the node and its parent to keep what came out of it together
-	wanted: Vec<SceneNodeRequest>,
-	shown: Vec<SceneNodeRequest>, // the last wanted requests that were all answered
+	wanted_requests: Vec<SceneNodeRequest>,
+	shown_requests: Vec<SceneNodeRequest>, // the last wanted requests that were all answered
 }
 
-struct NodeList {
+struct NodeExpansion {
 	param_id: ParamId,
 	stream_id: streaming_api::StreamId,
 	nodes: FxHashSet<SceneNodeId>,
@@ -85,35 +85,35 @@ impl simple_api::SimpleRequesterAPI<SceneNodeData> for LoadedNodes {
 	}
 }
 
-impl streaming_api::SimpleRequesterAPI<SceneNodesData> for NodeLists {
+impl streaming_api::SimpleRequesterAPI<SceneNodesData> for NodeExpansions {
 	fn push(&mut self, pushes: &mut Vec<streaming_api::PushArgs<SceneNodesData>>) {
 		for streaming_api::PushArgs { stream_id, param_id, dirty_state, data: id } in pushes.drain(..) {
-			let Some(list) = self.streaming(stream_id, param_id) else { continue };
-			list.incoming.insert(id);
-			list.stale |= dirty_state != DirtyState::UpToDate;
+			let Some(expansion) = self.streaming(stream_id, param_id) else { continue };
+			expansion.incoming.insert(id);
+			expansion.stale |= dirty_state != DirtyState::UpToDate;
 		}
 	}
 
 	fn finish(&mut self, finishes: &[streaming_api::FinishArgs]) {
 		for &streaming_api::FinishArgs { stream_id, param_id } in finishes {
-			let Some(list) = self.streaming(stream_id, param_id) else { continue };
-			let nodes = std::mem::take(&mut list.incoming);
-			list.streaming = false;
-			if list.stale { continue; } // it is requested again, until then the last answer is better
-			list.nodes = nodes;
-			list.answered = true;
+			let Some(expansion) = self.streaming(stream_id, param_id) else { continue };
+			let nodes = std::mem::take(&mut expansion.incoming);
+			expansion.streaming = false;
+			if expansion.stale { continue; } // it is requested again, until then the last answer is better
+			expansion.nodes = nodes;
+			expansion.answered = true;
 		}
 	}
 
 	fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<'_, SceneNodesData>]) {
 		for &streaming_api::DirtyDataArgs { param_id, diff, .. } in dirtied {
-			let Some(list) = self.by_param.get(param_id).and_then(|request| self.lists.get_mut(request)) else { continue };
+			let Some(expansion) = self.by_param.get(param_id).and_then(|request| self.expansions.get_mut(request)) else { continue };
 			match diff {
-				Some(&SceneNodesDiff::Added(id)) => { list.nodes.insert(id); }
-				Some(SceneNodesDiff::Removed(id)) => { list.nodes.remove(id); }
-				None => list.stale = true,
+				Some(&SceneNodesDiff::Added(id)) => { expansion.nodes.insert(id); }
+				Some(SceneNodesDiff::Removed(id)) => { expansion.nodes.remove(id); }
+				None => expansion.stale = true,
 			}
-			list.stale |= list.streaming; // the stream can be from before or after the diff
+			expansion.stale |= expansion.streaming; // the stream can be from before or after the diff
 		}
 	}
 }
@@ -134,8 +134,8 @@ impl LoadedNodes {
 				parent: None,
 				entity: None,
 				group: None,
-				wanted: Vec::new(),
-				shown: Vec::new(),
+				wanted_requests: Vec::new(),
+				shown_requests: Vec::new(),
 			});
 			node.stale = false;
 			if let Some((data, dirty_state)) = data {
@@ -145,21 +145,21 @@ impl LoadedNodes {
 	}
 }
 
-impl NodeLists {
-	fn streaming(&mut self, stream_id: streaming_api::StreamId, param_id: ParamId) -> Option<&mut NodeList> {
-		self.lists.get_mut(self.by_param.get(param_id)?).filter(|list| list.streaming && list.stream_id == stream_id)
+impl NodeExpansions {
+	fn streaming(&mut self, stream_id: streaming_api::StreamId, param_id: ParamId) -> Option<&mut NodeExpansion> {
+		self.expansions.get_mut(self.by_param.get(param_id)?).filter(|expansion| expansion.streaming && expansion.stream_id == stream_id)
 	}
 
 	fn request(&mut self, requester: &mut streaming_api::Requester<SceneNodesData>, loader: Entity, request: SceneNodeRequest) {
-		if let Some(list) = self.lists.get(&request) {
-			if list.streaming || !list.stale { return; }
-			requester.cancel(loader, &[streaming_api::CancelArgs { param_id: list.param_id, latest: DirtyState::UpToDate, oldest: None }]);
-			self.by_param.remove(list.param_id);
+		if let Some(expansion) = self.expansions.get(&request) {
+			if expansion.streaming || !expansion.stale { return; }
+			requester.cancel(loader, &[streaming_api::CancelArgs { param_id: expansion.param_id, latest: DirtyState::UpToDate, oldest: None }]);
+			self.by_param.remove(expansion.param_id);
 		}
 		let requests = [streaming_api::StorageRequestArgs { params: &request, allowed_tick: DirtyState::UpToDate }];
 		for (stream_id, param_id) in requester.request(loader, &requests) {
 			self.by_param.insert(param_id, request);
-			let list = self.lists.entry(request).or_insert_with(|| NodeList {
+			let expansion = self.expansions.entry(request).or_insert_with(|| NodeExpansion {
 				param_id,
 				stream_id,
 				nodes: FxHashSet::default(),
@@ -168,7 +168,7 @@ impl NodeLists {
 				stale: false,
 				answered: false,
 			});
-			(list.param_id, list.stream_id, list.streaming, list.stale) = (param_id, stream_id, true, false);
+			(expansion.param_id, expansion.stream_id, expansion.streaming, expansion.stale) = (param_id, stream_id, true, false);
 		}
 	}
 }
@@ -210,7 +210,7 @@ impl LoadedNode {
 	}
 
 	/// The parent of the node and of what came out of it.
-	fn frame(&self) -> Option<Entity> {
+	fn contents_parent(&self) -> Option<Entity> {
 		self.group.or(self.parent)
 	}
 
@@ -223,11 +223,11 @@ impl LoadedNode {
 	}
 
 	/// The requests for what is inside of this node. None if it is not known yet where the node is.
-	fn wanted_requests(&self, id: SceneNodeId, regions: &[SceneRegion], scene: &SceneQuery) -> Option<Vec<SceneNodeRequest>> {
+	fn find_wanted_requests(&self, id: SceneNodeId, limits: &[UnloadedSizeLimit], scene: &SceneQuery) -> Option<Vec<SceneNodeRequest>> {
 		let mut wanted = Vec::new();
 		let Some(entry) = self.entry.filter(|entry| entry.unloaded) else { return Some(wanted) };
 		let to_local = invert_unit_transform(&self.world_transform(scene)?)?;
-		for &SceneRegion { region, max_size } in regions {
+		for &UnloadedSizeLimit { region, max_size } in limits {
 			if entry.bounds.size().max_element() <= max_size { continue; }
 			let (min, max) = region.to_aabb();
 			let (min, max) = aabb_of_transformed_aabb(&to_local, min, max);
@@ -275,7 +275,7 @@ impl LoadedNode {
 	fn spawn_entity(&self, commands: &mut Commands, id: SceneNodeId, entry: SceneNodeEntry) -> Entity {
 		let transform = if self.group.is_some() { Transform::IDENTITY } else { entry.transform };
 		let mut entity = commands.spawn((SceneNode, id, transform, NodeBounds::new(entry.bounds)));
-		if let Some(frame) = self.frame() { entity.insert(ChildOf(frame)); }
+		if let Some(contents_parent) = self.contents_parent() { entity.insert(ChildOf(contents_parent)); }
 		if entry.unloaded { entity.insert(UnloadedNode); }
 		if entry.keep_children { entity.insert(KeepChildren); }
 		entity.id()
@@ -301,54 +301,54 @@ impl LoadedNode {
 /// Visits everything that should be loaded, starting at the roots. What is not visited is unloaded.
 fn load_scenes(
 	mut commands: Commands,
-	loader: Single<(Entity, &mut LoadedNodes, &mut NodeLists)>,
+	loader: Single<(Entity, &mut LoadedNodes, &mut NodeExpansions)>,
 	loaders: Query<&SceneLoader>,
 	scene: SceneQuery,
 	transforms: Query<&Transform>,
 	// Both can reach the same source
 	mut requesters: ParamSet<(simple_api::Requester<SceneNodeData>, streaming_api::Requester<SceneNodesData>)>,
 ) {
-	let (loader, mut loaded, mut lists) = loader.into_inner();
-	let regions: Vec<SceneRegion> = loaders.iter().flat_map(|loader| loader.regions.iter().copied()).collect();
+	let (loader, mut loaded, mut expansions) = loader.into_inner();
+	let limits: Vec<UnloadedSizeLimit> = loaders.iter().flat_map(|loader| loader.limits.iter().copied()).collect();
 	let mut queue: Vec<(SceneNodeId, Option<Entity>)> = loaders.iter().map(|loader| (loader.root, None)).collect();
 	let mut visited_nodes: FxHashSet<SceneNodeId> = FxHashSet::default();
-	let mut visited_lists: FxHashSet<SceneNodeRequest> = FxHashSet::default();
+	let mut visited_requests: FxHashSet<SceneNodeRequest> = FxHashSet::default();
 
 	while let Some((id, parent)) = queue.pop() {
 		if !visited_nodes.insert(id) { continue; }
 		loaded.request(&mut requesters.p0(), loader, id);
-		let wanted = loaded.nodes[&id].wanted_requests(id, &regions, &scene);
+		let wanted = loaded.nodes[&id].find_wanted_requests(id, &limits, &scene);
 		for &request in wanted.iter().flatten() {
-			lists.request(&mut requesters.p1(), loader, request);
+			expansions.request(&mut requesters.p1(), loader, request);
 		}
 
-		let lists = &lists.lists;
+		let expansions = &expansions.expansions;
 		let node = loaded.nodes.get_mut(&id).expect("the node was just requested");
 		node.set_parent(&mut commands, parent);
-		if let Some(wanted) = wanted { node.wanted = wanted; }
-		if node.wanted.iter().all(|request| lists[request].answered) {
-			node.shown = node.wanted.clone();
+		if let Some(wanted) = wanted { node.wanted_requests = wanted; }
+		if node.wanted_requests.iter().all(|request| expansions[request].answered) {
+			node.shown_requests = node.wanted_requests.clone();
 		}
-		if let Some(entry) = node.entry && entry.keep_children && node.group.is_none() && !node.shown.is_empty() {
+		if let Some(entry) = node.entry && entry.keep_children && node.group.is_none() && !node.shown_requests.is_empty() {
 			let transform = node.entity.and_then(|entity| transforms.get(entity).ok()).copied().unwrap_or(entry.transform);
 			node.add_group(&mut commands, transform);
 		}
-		let visible = node.shown.iter().all(|request| lists[request].nodes.contains(&id));
+		let visible = node.shown_requests.iter().all(|request| expansions[request].nodes.contains(&id));
 		node.update_entity(&mut commands, id, visible);
 
-		let frame = node.frame();
-		queue.extend(node.shown.iter().flat_map(|request| &lists[request].nodes).map(|&id| (id, frame)));
-		visited_lists.extend(node.wanted.iter().chain(&node.shown));
+		let contents_parent = node.contents_parent();
+		queue.extend(node.shown_requests.iter().flat_map(|request| &expansions[request].nodes).map(|&id| (id, contents_parent)));
+		visited_requests.extend(node.wanted_requests.iter().chain(&node.shown_requests));
 	}
 
 	// What moved already has its new parent, so it is not despawned with the old one
 	let LoadedNodes { nodes, by_param: node_by_param } = &mut *loaded;
-	let NodeLists { lists, by_param: list_by_param } = &mut *lists;
-	let mut list_cancels = Vec::new();
-	lists.retain(|request, list| {
-		if visited_lists.contains(request) { return true; }
-		list_by_param.remove(list.param_id);
-		list_cancels.push(streaming_api::CancelArgs { param_id: list.param_id, latest: DirtyState::UpToDate, oldest: None });
+	let NodeExpansions { expansions, by_param: expansion_by_param } = &mut *expansions;
+	let mut expansion_cancels = Vec::new();
+	expansions.retain(|request, expansion| {
+		if visited_requests.contains(request) { return true; }
+		expansion_by_param.remove(expansion.param_id);
+		expansion_cancels.push(streaming_api::CancelArgs { param_id: expansion.param_id, latest: DirtyState::UpToDate, oldest: None });
 		false
 	});
 	let mut node_cancels = Vec::new();
@@ -362,7 +362,7 @@ fn load_scenes(
 		if let Some(entity) = node.group.or(node.entity) { commands.entity(entity).try_despawn(); }
 		false
 	});
-	if !list_cancels.is_empty() { requesters.p1().cancel(loader, &list_cancels); }
+	if !expansion_cancels.is_empty() { requesters.p1().cancel(loader, &expansion_cancels); }
 	if !node_cancels.is_empty() { requesters.p0().cancel(loader, &node_cancels); }
 }
 
@@ -377,9 +377,9 @@ impl Plugin for SceneLoaderPlugin {
 		}
 		app.add_streaming_storage::<SceneNodesData>()
 			.add_ownership_storage::<SceneNodeData>()
-			.register_component_as::<dyn streaming_api::RequesterAPI<SceneNodesData>, NodeLists>()
+			.register_component_as::<dyn streaming_api::RequesterAPI<SceneNodesData>, NodeExpansions>()
 			.register_component_as::<dyn simple_api::RequesterAPI<SceneNodeData>, LoadedNodes>()
 			.add_systems(BileDataSchedule, load_scenes.in_set(BileDataSystemSet::Request));
-		app.world_mut().spawn((Name::new("SceneNodeLoader"), LoadedNodes::default(), NodeLists::default()));
+		app.world_mut().spawn((Name::new("SceneNodeLoader"), LoadedNodes::default(), NodeExpansions::default()));
 	}
 }

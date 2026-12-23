@@ -18,7 +18,7 @@ use bile_data::{
 use bile_math::NonZeroRegion;
 use bile_scene::{
 	NodeBounds, SceneLoader, SceneLoaderPlugin, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeId, SceneNodeIndex, SceneNodesData, SceneNodesDiff,
-	SceneRegion, UnloadedNode,
+	UnloadedNode, UnloadedSizeLimit,
 };
 use smallvec::SmallVec;
 
@@ -33,23 +33,23 @@ const TREE: SceneNodeId = SceneNodeId(5);
 struct TestSource {
 	entries: HashMap<SceneNodeId, SceneNodeEntry>,
 	contents: HashMap<SceneNodeId, Vec<SceneNodeId>>,
-	lists: HashMap<ParamId, SceneNodeId>,
+	expansions: HashMap<ParamId, SceneNodeId>,
 	nodes: HashMap<SceneNodeId, ParamId>,
-	pending_lists: Vec<(StreamId, SceneNodeId)>,
+	pending_expansions: Vec<(StreamId, SceneNodeId)>,
 	pending_nodes: Vec<(ParamId, SceneNodeId)>,
-	list_diffs: Vec<(SceneNodeId, SceneNodesDiff)>,
+	expansion_diffs: Vec<(SceneNodeId, SceneNodesDiff)>,
 	node_diffs: Vec<(SceneNodeId, Option<SceneNodeDiff>)>,
 }
 
 impl ProducingNodeAPI<SceneNodesData> for TestSource {
 	fn request(&mut self, requests: &[streaming_api::RequestArgs<SceneNodesData>]) {
 		for request in requests {
-			self.lists.insert(request.param_id, request.params.node_id);
-			self.pending_lists.push((request.stream_id, request.params.node_id));
+			self.expansions.insert(request.param_id, request.params.node_id);
+			self.pending_expansions.push((request.stream_id, request.params.node_id));
 		}
 	}
 	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
-		for cancel in cancels { self.lists.remove(&cancel.param_id); }
+		for cancel in cancels { self.expansions.remove(&cancel.param_id); }
 	}
 }
 
@@ -73,12 +73,12 @@ impl SimpleOwnershipFulfillerAPI<SceneNodeData> for TestSource {
 	fn gain_ownership(&mut self, _: &mut Vec<GainOwnershipArgs<SceneNodeData>>) {}
 }
 
-fn dirty_test_data(source: Single<&mut TestSource>, mut lists: gather::DataDirtier<SceneNodesData>, mut nodes: simple_api::DataDirtier<SceneNodeData>) {
+fn dirty_test_data(source: Single<&mut TestSource>, mut expansions: gather::DataDirtier<SceneNodesData>, mut nodes: simple_api::DataDirtier<SceneNodeData>) {
 	let mut source = source.into_inner();
-	let last_clean_tick = lists.current_tick();
-	for (id, diff) in std::mem::take(&mut source.list_diffs) {
-		for (&param_id, _) in source.lists.iter().filter(|(_, listed)| **listed == id) {
-			lists.mark_dirty(&[streaming_api::DirtyDataArgs { param_id, last_clean_tick, diff: Some(&diff) }]);
+	let last_clean_tick = expansions.current_tick();
+	for (id, diff) in std::mem::take(&mut source.expansion_diffs) {
+		for (&param_id, _) in source.expansions.iter().filter(|(_, expanded)| **expanded == id) {
+			expansions.mark_dirty(&[streaming_api::DirtyDataArgs { param_id, last_clean_tick, diff: Some(&diff) }]);
 		}
 	}
 	for (id, diff) in std::mem::take(&mut source.node_diffs) {
@@ -87,14 +87,14 @@ fn dirty_test_data(source: Single<&mut TestSource>, mut lists: gather::DataDirti
 	}
 }
 
-fn pass_test_data(source: Single<(Entity, &mut TestSource)>, mut lists: gather::DataPasser<SceneNodesData>, mut nodes: simple_api::DataPasser<SceneNodeData>) {
+fn pass_test_data(source: Single<(Entity, &mut TestSource)>, mut expansions: gather::DataPasser<SceneNodesData>, mut nodes: simple_api::DataPasser<SceneNodeData>) {
 	let (entity, mut source) = source.into_inner();
-	for (stream_id, id) in std::mem::take(&mut source.pending_lists) {
+	for (stream_id, id) in std::mem::take(&mut source.pending_expansions) {
 		let mut pushes = source.contents[&id].iter()
 			.map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: DirtyState::UpToDate, data })
 			.collect();
-		lists.push(entity, &mut pushes);
-		lists.finish(entity, &[stream_id]);
+		expansions.push(entity, &mut pushes);
+		expansions.finish(entity, &[stream_id]);
 	}
 	let mut passes = std::mem::take(&mut source.pending_nodes).into_iter()
 		.map(|(param_id, id)| simple_api::StoragePassDataArgs { param_id, dirty_state: DirtyState::UpToDate, data: source.entries.get(&id).copied() })
@@ -124,15 +124,15 @@ fn app() -> App {
 		contents: [(ROOT, vec![PLANET, FIELD]), (PLANET, vec![HOUSE]), (FIELD, vec![FIELD, TREE])].into(),
 		..default()
 	});
-	app.world_mut().spawn(SceneLoader { root: ROOT, regions: Vec::new() });
+	app.world_mut().spawn(SceneLoader { root: ROOT, limits: Vec::new() });
 	app
 }
 
-fn load(app: &mut App, regions: &[(i32, u32, u32)]) {
-	let regions = regions.iter()
-		.map(|&(x, size, max_size)| SceneRegion { region: NonZeroRegion::new(IVec3::new(x, 0, 0), UVec3::splat(size)).unwrap(), max_size })
+fn load(app: &mut App, limits: &[(i32, u32, u32)]) {
+	let limits = limits.iter()
+		.map(|&(x, size, max_size)| UnloadedSizeLimit { region: NonZeroRegion::new(IVec3::new(x, 0, 0), UVec3::splat(size)).unwrap(), max_size })
 		.collect();
-	app.world_mut().query::<&mut SceneLoader>().single_mut(app.world_mut()).unwrap().regions = regions;
+	app.world_mut().query::<&mut SceneLoader>().single_mut(app.world_mut()).unwrap().limits = limits;
 	settle(app);
 }
 
@@ -224,7 +224,7 @@ fn moved_node_keeps_its_entity() {
 	let mut source = source(&mut app);
 	source.contents.insert(PLANET, vec![]);
 	source.contents.insert(FIELD, vec![FIELD, TREE, HOUSE]);
-	source.list_diffs = vec![(PLANET, SceneNodesDiff::Removed(HOUSE)), (FIELD, SceneNodesDiff::Added(HOUSE))];
+	source.expansion_diffs = vec![(PLANET, SceneNodesDiff::Removed(HOUSE)), (FIELD, SceneNodesDiff::Added(HOUSE))];
 	let transform = Transform::from_xyz(120.0, 0.0, 0.0);
 	source.entries.get_mut(&HOUSE).unwrap().transform = transform;
 	source.node_diffs = vec![(HOUSE, Some(SceneNodeDiff::Transform(transform)))];

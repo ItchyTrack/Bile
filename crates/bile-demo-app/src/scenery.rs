@@ -17,7 +17,7 @@ use bile_data::{
 };
 use bile_math::NonZeroRegion;
 use bile_scene::{
-	NodeBounds, SceneLoader, SceneLoaderPlugin, SceneNode, SceneNodeData, SceneNodeEntry, SceneNodeId, SceneNodesData, SceneRegion, UnloadedNode,
+	NodeBounds, SceneLoader, SceneLoaderPlugin, SceneNode, SceneNodeData, SceneNodeEntry, SceneNodeId, SceneNodesData, UnloadedNode, UnloadedSizeLimit,
 };
 use smallvec::SmallVec;
 
@@ -113,17 +113,17 @@ fn hash(cell: UVec2, salt: u32) -> f32 {
 #[derive(Component, Default)]
 struct ScenerySource {
 	given: HashSet<SceneNodeId>,
-	pending_lists: Vec<(StreamId, ParamId, SceneNodeId)>,
+	pending_expansions: Vec<(StreamId, ParamId, SceneNodeId)>,
 	pending_nodes: Vec<(ParamId, SceneryNode)>,
 }
 
 impl ProducingNodeAPI<SceneNodesData> for ScenerySource {
 	fn request(&mut self, requests: &[streaming_api::RequestArgs<SceneNodesData>]) {
-		self.pending_lists.extend(requests.iter().map(|request| (request.stream_id, request.param_id, request.params.node_id)));
+		self.pending_expansions.extend(requests.iter().map(|request| (request.stream_id, request.param_id, request.params.node_id)));
 	}
 
 	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
-		self.pending_lists.retain(|(_, param_id, _)| !cancels.iter().any(|cancel| cancel.param_id == *param_id && cancel.latest == DirtyState::UpToDate));
+		self.pending_expansions.retain(|(_, param_id, _)| !cancels.iter().any(|cancel| cancel.param_id == *param_id && cancel.latest == DirtyState::UpToDate));
 	}
 }
 
@@ -156,22 +156,22 @@ impl SimpleOwnershipFulfillerAPI<SceneNodeData> for ScenerySource {
 fn pass_scenery(
 	source: Single<(Entity, &mut ScenerySource)>,
 	field: Res<HeightField>,
-	mut lists: gather::DataPasser<SceneNodesData>,
+	mut expansions: gather::DataPasser<SceneNodesData>,
 	mut nodes: simple_api::DataPasser<SceneNodeData>,
 ) {
 	let (entity, mut source) = source.into_inner();
-	let pending_lists = std::mem::take(&mut source.pending_lists);
-	if !pending_lists.is_empty() {
-		let mut pushes: Vec<_> = pending_lists.iter()
+	let pending_expansions = std::mem::take(&mut source.pending_expansions);
+	if !pending_expansions.is_empty() {
+		let mut pushes: Vec<_> = pending_expansions.iter()
 			.flat_map(|&(stream_id, _, id)| {
 				let contents = SceneryNode::from_id(id).map(SceneryNode::contents).unwrap_or_default();
 				contents.into_iter().map(move |node| streaming_api::StoragePushArgs { stream_id, dirty_state: DirtyState::UpToDate, data: node.id() })
 			})
 			.filter(|push| !source.given.contains(&push.data))
 			.collect();
-		lists.push(entity, &mut pushes);
-		let finishes: Vec<StreamId> = pending_lists.iter().map(|&(stream_id, ..)| stream_id).collect();
-		lists.finish(entity, &finishes);
+		expansions.push(entity, &mut pushes);
+		let finishes: Vec<StreamId> = pending_expansions.iter().map(|&(stream_id, ..)| stream_id).collect();
+		expansions.finish(entity, &finishes);
 	}
 	if !source.pending_nodes.is_empty() {
 		let mut passes = source.pending_nodes.drain(..)
@@ -194,18 +194,18 @@ fn setup_scenery(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut m
 		meshes: ROCK_RADII.map(|radius| meshes.add(Sphere::new(radius as f32).mesh().ico(1).unwrap())),
 		material: materials.add(StandardMaterial { base_color: Color::srgb(0.45, 0.43, 0.4), perceptual_roughness: 1.0, ..default() }),
 	});
-	commands.spawn(SceneLoader { root: SceneryNode::ROOT.id(), regions: Vec::new() });
+	commands.spawn(SceneLoader { root: SceneryNode::ROOT.id(), limits: Vec::new() });
 }
 
 fn follow_camera(settings: Res<LodCameraSettings>, camera: Single<&GlobalTransform, With<LodCamera>>, mut loader: Single<&mut SceneLoader>) {
 	if settings.frozen { return; }
 	let center = (camera.translation() / CELL_SIZE as f32).round().as_ivec3() * CELL_SIZE as i32;
-	let region = |radius: u32, max_size| SceneRegion {
+	let limit = |radius: u32, max_size| UnloadedSizeLimit {
 		region: NonZeroRegion::new(center - radius as i32, UVec3::splat(radius * 2)).unwrap(),
 		max_size,
 	};
-	let regions = vec![region(CELL_SIZE * 2, 0), region(CELL_SIZE * 8, CELL_SIZE * 2)];
-	if loader.regions != regions { loader.regions = regions; }
+	let limits = vec![limit(CELL_SIZE * 2, 0), limit(CELL_SIZE * 8, CELL_SIZE * 2)];
+	if loader.limits != limits { loader.limits = limits; }
 }
 
 fn add_rock_meshes(mut commands: Commands, assets: Res<RockAssets>, nodes: Query<(Entity, &SceneNodeId), Added<SceneNodeId>>) {

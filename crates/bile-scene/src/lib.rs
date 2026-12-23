@@ -7,7 +7,7 @@ mod source;
 
 pub use bounds::NodeBounds;
 pub use bvh::{DerivedNodeBounds, RootSceneBvh, SceneBvh, update_scene_bvhs};
-pub use loader::{SceneLoader, SceneLoaderPlugin, SceneRegion};
+pub use loader::{SceneLoader, SceneLoaderPlugin, UnloadedSizeLimit};
 pub use node::{
 	KeepChildren, NodeBoundsData, NodeBoundsParts, SceneNode, SceneNodeId, SceneNodeIndex, SceneNodePlugin, UnloadedNode,
 };
