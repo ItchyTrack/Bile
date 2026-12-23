@@ -1,6 +1,9 @@
+use std::collections::BTreeSet;
+
 use bevy::prelude::*;
 use bile_data::{
 	DataType, DirtyState, ParamId, StateTick,
+	cancel_range::in_cancel_range,
 	streaming::{
 		api::{CancelArgs, DirtyDataArgs, RequestArgs, StoragePushArgs, StreamId},
 		gather::{DataDirtier, DataPasser},
@@ -33,7 +36,10 @@ impl SceneNodeRequest {
 ///
 /// A source has one tree of nodes that it shows to all the requests, so its unloaded nodes have to be small enough for
 /// every request they overlap, not only for the one they are listed for. When a new request splits an unloaded node, the
-/// other requests get the change as diffs. The parents of a node do not have to be listed.
+/// other requests get the change as diffs.
+///
+/// The parents of a node do not have to be listed, and loaded nodes outside of the region can be. If a parent belongs to
+/// another source, the node still has to be listed for where that parent is now.
 pub struct SceneNodesData;
 
 impl DataType for SceneNodesData {
@@ -65,6 +71,7 @@ pub struct SceneNodeEntry {
 	pub parent: Option<SceneNodeId>,
 	/// Relative to the parent, never scaled.
 	pub transform: Transform,
+	/// A [`SceneQuery`](crate::SceneQuery) does not find children outside of these.
 	pub bounds: NonZeroRegion,
 	/// See [`UnloadedNode`](crate::UnloadedNode).
 	pub unloaded: bool,
@@ -105,22 +112,26 @@ pub struct NodeListings {
 
 struct Listing {
 	request: SceneNodeRequest,
+	allowed_ticks: BTreeSet<DirtyState>, // of the requests that were not canceled
 	unanswered: Vec<StreamId>,
 	listed: Option<FxHashSet<SceneNodeId>>, // None until the first update
 }
 
 impl NodeListings {
 	pub fn request(&mut self, requests: &[RequestArgs<SceneNodesData>]) {
-		for &RequestArgs { stream_id, param_id, params, .. } in requests {
-			self.listings.entry(param_id)
-				.or_insert_with(|| Listing { request: params, unanswered: Vec::new(), listed: None })
-				.unanswered.push(stream_id);
+		for &RequestArgs { stream_id, param_id, params, allowed_tick } in requests {
+			let listing = self.listings.entry(param_id)
+				.or_insert_with(|| Listing { request: params, allowed_ticks: BTreeSet::new(), unanswered: Vec::new(), listed: None });
+			listing.allowed_ticks.insert(allowed_tick);
+			listing.unanswered.push(stream_id);
 		}
 	}
 
 	pub fn cancel(&mut self, cancels: &[CancelArgs]) {
-		for cancel in cancels {
-			if cancel.latest == DirtyState::UpToDate { self.listings.remove(&cancel.param_id); }
+		for &CancelArgs { param_id, latest, oldest } in cancels {
+			let Some(Listing { allowed_ticks, .. }) = self.listings.get_mut(&param_id) else { continue };
+			allowed_ticks.retain(|&allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
+			if allowed_ticks.is_empty() { self.listings.remove(&param_id); }
 		}
 	}
 

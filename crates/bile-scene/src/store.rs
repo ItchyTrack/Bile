@@ -29,6 +29,7 @@ pub struct SceneStore {
 	edits: VecDeque<(SceneNodeId, Edit)>, // in order, they wait for the first one's node
 	listings: NodeListings,
 	requested: Vec<(ParamId, SceneNodeId)>,
+	given: FxHashMap<SceneNodeId, Option<SceneNodeEntry>>, // the new source still has to get the data
 }
 
 #[derive(Default)]
@@ -88,7 +89,9 @@ impl SimpleFulfillerAPI<SceneNodeData> for SceneStore {
 
 impl SimpleOwnershipFulfillerAPI<SceneNodeData> for SceneStore {
 	fn lose_ownership(&mut self, params: &[&SceneNodeId]) {
-		for id in params { self.nodes.remove(id); }
+		for &&id in params {
+			if let Some(data) = self.nodes.remove(&id).and_then(|node| node.data) { self.given.insert(id, data); }
+		}
 	}
 
 	fn gain_ownership(&mut self, gains: &mut Vec<GainOwnershipArgs<SceneNodeData>>) {
@@ -175,7 +178,7 @@ fn pass_nodes(store: Single<(Entity, &mut SceneStore)>, mut passer: simple_api::
 	let (entity, mut store) = store.into_inner();
 	let mut passes = Vec::new();
 	for (param_id, id) in std::mem::take(&mut store.requested) {
-		let Some(&StoredNode { data: Some(data), .. }) = store.nodes.get(&id) else { continue };
+		let Some(data) = store.given.remove(&id).or_else(|| store.nodes.get(&id)?.data) else { continue };
 		passes.push(simple_api::StoragePassDataArgs { param_id, dirty_state: DirtyState::UpToDate, data });
 	}
 	if !passes.is_empty() { passer.pass_data(entity, &mut passes); }
