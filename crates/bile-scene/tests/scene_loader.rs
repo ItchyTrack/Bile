@@ -232,6 +232,27 @@ fn never_a_hole_while_loading() {
 }
 
 #[test]
+fn loads_while_moving_all_the_time() {
+	let mut app = app();
+	for step in 0..40 {
+		request(&mut app, &[(step, 5, 0)]);
+		app.update();
+	}
+	assert_eq!(loaded(&mut app), [HOUSE, DOOR]);
+
+	// What is slow does not make everything stay that was loaded on the way
+	source(&mut app).slow = [TREE].into();
+	for x in [150, 0, 30, 50, 0, 30, 50] {
+		request(&mut app, &[(x, 5, 0)]);
+		settle(&mut app);
+		assert_eq!(loaded(&mut app), [HOUSE, DOOR]);
+	}
+	source(&mut app).slow.clear();
+	settle(&mut app);
+	assert_eq!(loaded(&mut app), []);
+}
+
+#[test]
 fn source_changes_nodes() {
 	let mut app = app();
 	load(&mut app, &[(0, 200, 0)]);

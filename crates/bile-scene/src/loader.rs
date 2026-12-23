@@ -28,7 +28,8 @@ pub struct SceneLoader {
 struct NodeLists {
 	lists: FxHashMap<SceneNodeRequest, NodeList>,
 	by_param: IdMap<ParamId, SceneNodeRequest>,
-	used: Vec<SceneNodeRequest>, // the last requests of the loaders that were all answered
+	used: Vec<SceneNodeRequest>,
+	next: Vec<SceneNodeRequest>, // replace the used ones when they are answered, only then the loaders are looked at again
 }
 
 struct NodeList {
@@ -85,6 +86,11 @@ impl NodeLists {
 		self.used.iter().flat_map(|request| &self.lists[request].nodes).copied()
 	}
 
+	/// If everything that is listed is loaded, or known to be deleted.
+	fn is_complete(&self, held: &HeldNodes) -> bool {
+		self.listed().all(|id| held.world_transform(id).is_some())
+	}
+
 	fn request(&mut self, requester: &mut Requester<SceneNodesData>, loader: Entity, request: SceneNodeRequest) {
 		if let Some(list) = self.lists.get(&request) {
 			if list.streaming || !list.stale { return; }
@@ -107,20 +113,20 @@ impl NodeLists {
 	}
 }
 
-fn request_lists(lists: Single<(Entity, &mut NodeLists)>, loaders: Query<&SceneLoader>, mut requester: Requester<SceneNodesData>) {
-	let (loader, mut lists) = lists.into_inner();
-	let requests: FxHashSet<SceneNodeRequest> = loaders.iter().flat_map(|loader| loader.requests.iter().copied()).collect();
-	for &request in &requests {
+fn request_lists(lists: Single<(Entity, &mut NodeLists, &HeldNodes)>, loaders: Query<&SceneLoader>, mut requester: Requester<SceneNodesData>) {
+	let (loader, mut lists, held) = lists.into_inner();
+	if lists.next.iter().all(|request| lists.lists[request].answered) && lists.is_complete(held) {
+		let requests: FxHashSet<SceneNodeRequest> = loaders.iter().flat_map(|loader| loader.requests.iter().copied()).collect();
+		lists.used = std::mem::replace(&mut lists.next, requests.into_iter().collect());
+	}
+	for request in [lists.used.clone(), lists.next.clone()].concat() {
 		lists.request(&mut requester, loader, request);
 	}
-	if requests.iter().all(|request| lists.lists[request].answered) {
-		lists.used = requests.iter().copied().collect();
-	}
 
-	let NodeLists { lists, by_param, used } = &mut *lists;
+	let NodeLists { lists, by_param, used, next } = &mut *lists;
 	let mut cancels = Vec::new();
 	lists.retain(|request, list| {
-		if requests.contains(request) || used.contains(request) { return true; }
+		if used.contains(request) || next.contains(request) { return true; }
 		by_param.remove(list.param_id);
 		cancels.push(CancelArgs { param_id: list.param_id, latest: DirtyState::UpToDate, oldest: None });
 		false
@@ -176,7 +182,7 @@ fn hold_listed_nodes(loader: Single<(&NodeLists, &LoadedNodes, &mut HeldNodes)>)
 /// always something in place of a node that was split up.
 fn load_nodes(mut commands: Commands, loader: Single<(&NodeLists, &HeldNodes, &mut LoadedNodes)>) {
 	let (lists, held, mut loaded) = loader.into_inner();
-	let complete = lists.listed().all(|id| held.world_transform(id).is_some());
+	let complete = lists.is_complete(held);
 	let mut keep = FxHashSet::default();
 	for id in lists.listed().filter(|&id| matches!(held.world_transform(id), Some(Some(_)))) {
 		loaded.load(&mut commands, held, id, complete);

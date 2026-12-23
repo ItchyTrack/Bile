@@ -176,6 +176,10 @@ impl SimpleFulfillerAPI<SceneNodeData> for ScenerySource {
 impl SimpleOwnershipFulfillerAPI<SceneNodeData> for ScenerySource {
 	fn lose_ownership(&mut self, params: &[&SceneNodeId]) {
 		self.given.extend(params.iter().copied());
+		// Only the new source is waiting for the data now
+		for live in self.live.values_mut().filter(|live| params.contains(&&live.node.id())) {
+			live.waiting.retain(|&allowed_tick| allowed_tick == DirtyState::UpToDate);
+		}
 	}
 
 	fn gain_ownership(&mut self, gains: &mut Vec<GainOwnershipArgs<SceneNodeData>>) {
@@ -310,7 +314,8 @@ fn pass_scenery(
 	source.listings.answer(entity, &mut lists);
 
 	let mut passes = Vec::new();
-	for (&param_id, LiveNode { node, waiting, used }) in &mut source.live {
+	let ScenerySource { given, live, .. } = &mut *source;
+	for (&param_id, LiveNode { node, waiting, used }) in live.iter_mut() {
 		let Some(&oldest) = waiting.first() else { continue };
 		let (entry, dirty_state) = match *node {
 			SceneryNode::Cell { level, cell } => (cell_entry(level, cell), DirtyState::UpToDate),
@@ -322,6 +327,7 @@ fn pass_scenery(
 		if let Some(answered) = btree_drain::set_drain_range(waiting, ..=dirty_state).last() { *used = Some(*answered); }
 		passes.push(simple_api::StoragePassDataArgs { param_id, dirty_state, data: Some(entry) });
 	}
+	live.retain(|_, live| !live.waiting.is_empty() || !given.contains(&live.node.id()));
 	if !passes.is_empty() { nodes.pass_data(entity, &mut passes); }
 }
 
