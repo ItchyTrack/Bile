@@ -221,7 +221,7 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 							wanted = wanted.max(waiting[count - 1]);
 							waiting.drain(..count);
 						}
-						*usage = Some(wanted);
+						*usage = Some(usage.map_or(wanted, |u| u.max(wanted)));
 					} else {
 						entry.requesters.insert(requester, (SmallVec::new(), Some(request.allowed_tick)));
 					}
@@ -370,7 +370,7 @@ impl<DT: ComponentData> StorageRequesterAPI<DT> for ComponentStorage<DT> {
 						let Entry { requesters, fulfillers, stored_data, .. } = entry;
 						let source = stored_data.as_ref().and_then(|&(_, dirty_state, source)| source.map(|s| (dirty_state, s)));
 						let unwaited = |dirty_state: &DirtyState| in_cancel_range(*dirty_state, latest, oldest) && !requesters.iter().any(|(_, (waiting, _))| waiting.contains(dirty_state));
-						if fulfillers.iter().any(|(_, passed_on)| !passed_on.iter().all(unwaited)) {
+						if fulfillers.iter().any(|(_, passed_on)| passed_on.iter().any(unwaited)) {
 							fulfillers.retain(|&fulfiller, passed_on| {
 								cancelled.clear();
 								cancelled.extend(passed_on.iter().copied().filter(unwaited));
@@ -433,8 +433,8 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 				passed_on.drain(..count);
 			}
 			let empty = passed_on.is_empty();
-			if entry.stored_data.as_ref().is_some_and(|&(_, stored, _)| stored > dirty_state) {
-				if empty && entry.stored_data.as_ref().is_none_or(|&(_, _, source)| source != Some(fulfiller)) {
+			if entry.stored_data.as_ref().is_some_and(|&(_, stored, _)| stored >= dirty_state) {
+				if empty && entry.stored_data.as_ref().is_some_and(|&(_, _, source)| source != Some(fulfiller)) {
 					entry.fulfillers.remove(&fulfiller);
 				}
 				continue;
@@ -452,7 +452,7 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 			entry.requesters.retain(|&requester, (waiting, usage)| {
 				let count = waiting.partition_point(|&w| w <= dirty_state);
 				if count > 0 {
-					*usage = Some(waiting[count - 1]);
+					*usage = Some(usage.map_or(waiting[count - 1], |u| u.max(waiting[count - 1])));
 					waiting.drain(..count);
 					deliveries.push((requester, param_id));
 				}
@@ -461,7 +461,8 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 		}
 		if !deliveries.is_empty() {
 			let (mut requesters, mut requester_params) = storage_params.get::<ComponentFulfillerSystemParams<DT>>();
-			deliveries.sort_by_key(|(entity, _)| *entity);
+			deliveries.sort_unstable();
+			deliveries.dedup();
 			let mut args: SmallVec<[PassDataArgs<'_, DT>; 8]> = SmallVec::new();
 			for chunk in deliveries.chunk_by(|a, b| a.0 == b.0) {
 				let entity = chunk[0].0;
@@ -535,7 +536,7 @@ impl<DT: ComponentData> diff_api::StorageDiffFulfillerAPI<DT> for ComponentStora
 			entry.requesters.retain(|&requester, (waiting, usage)| {
 				let count = waiting.partition_point(|&w| w <= dirty_state);
 				if count > 0 {
-					*usage = Some(waiting[count - 1]);
+					*usage = Some(usage.map_or(waiting[count - 1], |u| u.max(waiting[count - 1])));
 					waiting.drain(..count);
 					deliveries.push((requester, param_id));
 				}
@@ -544,7 +545,8 @@ impl<DT: ComponentData> diff_api::StorageDiffFulfillerAPI<DT> for ComponentStora
 		}
 		if !deliveries.is_empty() {
 			let (mut requesters, mut requester_params) = storage_params.get::<ComponentFulfillerSystemParams<DT>>();
-			deliveries.sort_by_key(|(entity, _)| *entity);
+			deliveries.sort_unstable();
+			deliveries.dedup();
 			let mut args: SmallVec<[PassDataArgs<'_, DT>; 8]> = SmallVec::new();
 			for chunk in deliveries.chunk_by(|a, b| a.0 == b.0) {
 				let entity = chunk[0].0;
@@ -611,7 +613,7 @@ fn want_added<DT: ComponentData>(add: On<Add<Want<DT>>>, wants: Query<&Want<DT>>
 				wanted = wanted.max(waiting[count - 1]);
 				waiting.drain(..count);
 			}
-			*usage = Some(wanted);
+			*usage = Some(usage.map_or(wanted, |u| u.max(wanted)));
 		} else if let Err(pos) = waiting.binary_search(&DirtyState::UpToDate) {
 			waiting.insert(pos, DirtyState::UpToDate);
 		}
