@@ -7,7 +7,6 @@ members = [
 	"crates/bile-components",
 	"crates/bile-tiles",
 	"crates/bile-scene",
-	"crates/bile-scene-source",
 	"crates/bile-region-loader",
 	"crates/bile",
 	"crates/bile-demo-app",
@@ -44,7 +43,6 @@ bile-data = { version = "0.1.0", path = "crates/bile-data" }
 bile-components = { version = "0.1.0", path = "crates/bile-components" }
 bile-tiles = { version = "0.1.0", path = "crates/bile-tiles" }
 bile-scene = { version = "0.1.0", path = "crates/bile-scene" }
-bile-scene-source = { version = "0.1.0", path = "crates/bile-scene-source" }
 bile-region-loader = { version = "0.1.0", path = "crates/bile-region-loader" }
 bile = { version = "0.1.0", path = "crates/bile" }
 
