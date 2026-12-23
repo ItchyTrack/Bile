@@ -1,25 +1,39 @@
 use bevy::prelude::*;
-use bile_data::DataType;
-use bile_math::NonZeroRegion;
+use bile_data::{
+	DataType, DirtyState, ParamId, StateTick,
+	streaming::{
+		api::{CancelArgs, DirtyDataArgs, RequestArgs, StoragePushArgs, StreamId},
+		gather::{DataDirtier, DataPasser},
+	},
+};
+use bile_math::{NonZeroRegion, aabb_of_transformed_aabb};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::SceneNodeId;
 
-/// Asks for what is inside of an unloaded node.
-///
-/// Every unloaded node that overlaps `region` and is larger than `max_size` should be split up or loaded.
+/// Asks which nodes there are in a part of the world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SceneNodeRequest {
-	pub node_id: SceneNodeId,
-	/// In the frame of the node.
+	/// In world space.
 	pub region: NonZeroRegion,
-	/// Compared with the largest axis of the bounds. 0 leaves nothing unloaded in the region.
+	/// No unloaded node in the region has bounds with a longer side than this. With 0 there are none in it.
 	pub max_size: u32,
 }
 
-/// Which nodes there are in place of an unloaded node. Gathered from every source, each lists the nodes it owns.
+impl SceneNodeRequest {
+	pub fn overlaps(&self, world_transform: &Transform, bounds: NonZeroRegion) -> bool {
+		let (min, max) = bounds.to_aabb();
+		let (min, max) = aabb_of_transformed_aabb(world_transform, min, max);
+		let (region_min, region_max) = self.region.to_aabb();
+		min.cmplt(region_max).all() && max.cmpgt(region_min).all()
+	}
+}
+
+/// The nodes that overlap the region of a request. Gathered from every source, each lists the nodes it owns.
 ///
-/// If a part of it remains unloaded, the unloaded node can be listed itself, next to what came out of it. Its bounds
-/// can still overlap the region then, but everything in the region has to be listed.
+/// A source has one tree of nodes that it shows to all the requests, so its unloaded nodes have to be small enough for
+/// every request they overlap, not only for the one they are listed for. When a new request splits an unloaded node, the
+/// other requests get the change as diffs. The parents of a node do not have to be listed.
 pub struct SceneNodesData;
 
 impl DataType for SceneNodesData {
@@ -28,7 +42,6 @@ impl DataType for SceneNodesData {
 	type Diff = SceneNodesDiff;
 }
 
-/// A node that moves is removed from one request and added to another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SceneNodesDiff {
 	Added(SceneNodeId),
@@ -37,7 +50,7 @@ pub enum SceneNodesDiff {
 
 /// A single node, owned by one source at a time. `None` if it was deleted.
 ///
-/// It does not depend on the requests for what is inside of the node.
+/// Only the source changes it, see [`SceneStore`](crate::SceneStore) for how to edit a node.
 pub struct SceneNodeData;
 
 impl DataType for SceneNodeData {
@@ -48,19 +61,105 @@ impl DataType for SceneNodeData {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SceneNodeEntry {
-	/// Never scaled. A node is placed next to the unloaded node it came out of, or inside of it if that has `keep_children`.
+	/// Never an unloaded node.
+	pub parent: Option<SceneNodeId>,
+	/// Relative to the parent, never scaled.
 	pub transform: Transform,
 	pub bounds: NonZeroRegion,
 	/// See [`UnloadedNode`](crate::UnloadedNode).
 	pub unloaded: bool,
-	/// See [`KeepChildren`](crate::KeepChildren).
-	pub keep_children: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SceneNodeDiff {
+	Parent(Option<SceneNodeId>),
 	Transform(Transform),
 	Bounds(NonZeroRegion),
 	Unloaded(bool),
-	KeepChildren(bool),
+}
+
+impl SceneNodeEntry {
+	pub fn apply(&mut self, diff: SceneNodeDiff) {
+		match diff {
+			SceneNodeDiff::Parent(parent) => self.parent = parent,
+			SceneNodeDiff::Transform(transform) => self.transform = transform,
+			SceneNodeDiff::Bounds(bounds) => self.bounds = bounds,
+			SceneNodeDiff::Unloaded(unloaded) => self.unloaded = unloaded,
+		}
+	}
+}
+
+/// The data with everything that has happened until now. Unlike [`DirtyState::UpToDate`] this is also passed while the
+/// data is changed all the time.
+pub fn as_of_now(tick: &StateTick) -> DirtyState {
+	DirtyState::Dirty { tick: tick.current_tick() + 1 }
+}
+
+// ============================ Listing ============================
+
+/// The [`SceneNodesData`] requests that a source got, and the nodes it lists for them.
+#[derive(Default)]
+pub struct NodeListings {
+	listings: FxHashMap<ParamId, Listing>,
+}
+
+struct Listing {
+	request: SceneNodeRequest,
+	unanswered: Vec<StreamId>,
+	listed: Option<FxHashSet<SceneNodeId>>, // None until the first update
+}
+
+impl NodeListings {
+	pub fn request(&mut self, requests: &[RequestArgs<SceneNodesData>]) {
+		for &RequestArgs { stream_id, param_id, params, .. } in requests {
+			self.listings.entry(param_id)
+				.or_insert_with(|| Listing { request: params, unanswered: Vec::new(), listed: None })
+				.unanswered.push(stream_id);
+		}
+	}
+
+	pub fn cancel(&mut self, cancels: &[CancelArgs]) {
+		for cancel in cancels {
+			if cancel.latest == DirtyState::UpToDate { self.listings.remove(&cancel.param_id); }
+		}
+	}
+
+	/// The source has to comply with all of these at once.
+	pub fn requests(&self) -> impl Iterator<Item = SceneNodeRequest> {
+		self.listings.values().map(|listing| listing.request)
+	}
+
+	/// Lists what `find_nodes` finds now, and tells the requests that were answered before what is different. Has to be
+	/// in [`PropagateDirty`](bile_data::BileDataSystemSet::PropagateDirty), so that all requests see a change at once.
+	pub fn update(&mut self, dirtier: &mut DataDirtier<SceneNodesData>, find_nodes: impl Fn(SceneNodeRequest) -> FxHashSet<SceneNodeId>) {
+		let mut diffs = Vec::new();
+		for (&param_id, Listing { request, listed, .. }) in &mut self.listings {
+			let found = find_nodes(*request);
+			if let Some(listed) = listed {
+				diffs.extend(found.difference(listed).map(|&id| (param_id, SceneNodesDiff::Added(id))));
+				diffs.extend(listed.difference(&found).map(|&id| (param_id, SceneNodesDiff::Removed(id))));
+			}
+			*listed = Some(found);
+		}
+		if diffs.is_empty() { return; }
+		let last_clean_tick = dirtier.current_tick();
+		let dirtied: Vec<_> = diffs.iter().map(|(param_id, diff)| DirtyDataArgs { param_id: *param_id, last_clean_tick, diff: Some(diff) }).collect();
+		dirtier.mark_dirty(&dirtied);
+	}
+
+	/// Answers the requests that were there in the last update.
+	pub fn answer(&mut self, source: Entity, passer: &mut DataPasser<SceneNodesData>) {
+		let mut pushes = Vec::new();
+		let mut finishes = Vec::new();
+		for Listing { unanswered, listed, .. } in self.listings.values_mut() {
+			let Some(listed) = listed else { continue };
+			for stream_id in unanswered.drain(..) {
+				pushes.extend(listed.iter().map(|&data| StoragePushArgs { stream_id, dirty_state: DirtyState::UpToDate, data }));
+				finishes.push(stream_id);
+			}
+		}
+		if finishes.is_empty() { return; }
+		passer.push(source, &mut pushes);
+		passer.finish(source, &finishes);
+	}
 }

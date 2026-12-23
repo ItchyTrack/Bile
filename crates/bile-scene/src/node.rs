@@ -105,11 +105,6 @@ pub struct SceneNode;
 #[require(SceneNode)]
 pub struct UnloadedNode;
 
-/// What comes out of this [`UnloadedNode`] moves together with it. A parent is added for them and the node,
-/// otherwise they are added next to the node. Only used at the time the first nodes come out of it.
-#[derive(Component, Default, Debug)]
-pub struct KeepChildren;
-
 /// Per-source bounds streamed for a leaf [`SceneNodeId`], merged into [`NodeBoundsData`].
 pub struct NodeBoundsParts;
 
