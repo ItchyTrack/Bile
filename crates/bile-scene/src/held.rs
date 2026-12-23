@@ -75,11 +75,6 @@ impl HeldNodes {
 		Some(Some(found))
 	}
 
-	/// Asks again for the data, also if it did not change.
-	pub fn refresh(&mut self, id: SceneNodeId) {
-		if let Some(node) = self.nodes.get_mut(&id) { (node.requested, node.stale) = (false, true); }
-	}
-
 	fn pass(&mut self, id: SceneNodeId, data: Option<SceneNodeEntry>, dirty_state: DirtyState) {
 		let Some(node) = self.nodes.get_mut(&id) else { return };
 		self.changed |= node.data != Some(data);

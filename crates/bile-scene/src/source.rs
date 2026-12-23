@@ -74,7 +74,7 @@ pub enum SceneNodesDiff {
 
 /// A single node, owned by one source at a time. `None` if it was deleted.
 ///
-/// Only the source changes it, see [`SceneStore`](crate::SceneStore) for how to edit a node.
+/// Only the source changes it, see [`SceneStore`](crate::store::SceneStore) for how to edit a node.
 ///
 /// The ownership is only of the node itself. What takes it from another source has to ask for the [`SceneChildrenData`]
 /// before, and for this data after it, or it does not know what is in the node and who to tell about changes.
@@ -272,6 +272,18 @@ impl NodeReaders {
 			if latest == DirtyState::UpToDate && oldest.is_none() { *used = false; }
 			if waiting.is_empty() && !*used { self.remove(id); }
 		}
+	}
+
+	/// Records that an active reader already holds this node after an ownership transfer.
+	pub fn gain(&mut self, id: SceneNodeId, param_id: ParamId) {
+		let reader = self.readers.entry(id).or_insert_with(|| Reader { param_id, waiting: BTreeSet::new(), used: true, given: false });
+		if reader.param_id != param_id {
+			self.by_param.remove(reader.param_id);
+			reader.param_id = param_id;
+		}
+		reader.used = true;
+		reader.given = false;
+		self.by_param.insert(param_id, id);
 	}
 
 	/// Has to be called when the source loses the nodes. They are only read until the new source has the data.
