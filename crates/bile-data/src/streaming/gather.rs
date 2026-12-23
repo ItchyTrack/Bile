@@ -78,7 +78,7 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 	fn request(
 		&mut self,
 		fulfiller_params: &mut DynFulfillerParams<DT>,
-		requests: &mut [Option<RequestArgs<DT>>],
+		requests: &mut Vec<RequestArgs<DT>>,
 	) {
 		let _zone = span!("streaming::GatherFulfiller::request");
 		let mut batch: SmallVec<[RequestArgs<DT>; 8]> = SmallVec::new();
@@ -154,7 +154,7 @@ pub struct DataPasser<'w, 's, DT: DataType> {
 
 impl<DT: DataType> DataPasser<'_, '_, DT> {
 	// Only from a node that was asked for a part of the stream, until it finished its part
-	pub fn push(&mut self, source_entity: Entity, pushes: &mut [Option<StoragePushArgs<DT>>]) {
+	pub fn push(&mut self, source_entity: Entity, pushes: &mut Vec<StoragePushArgs<DT>>) {
 		let _zone = span!("streaming::GatherDataPasser::push");
 		let mut any = false;
 		for slot in pushes.iter_mut() {

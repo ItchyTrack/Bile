@@ -138,7 +138,7 @@ impl SimpleFulfillerAPI<Heightmap> for HeightmapSource {
 		smallvec::smallvec![Some(1.0); requests.len()]
 	}
 
-	fn request(&mut self, requests: &mut [Option<RequestArgs<Heightmap>>]) {
+	fn request(&mut self, requests: &mut Vec<RequestArgs<Heightmap>>) {
 		for request in requests {
 			let Some(RequestArgs { param_id, params, allowed_tick }) = request.take() else { continue; };
 			self.by_param.insert(param_id, params);
@@ -172,7 +172,7 @@ impl simple::diff::DiffApplyingNode<Heightmap> for HeightmapSource {
 		smallvec::smallvec![Some(0.5); requests.len()]
 	}
 
-	fn apply(&mut self, requests: &mut [Option<DiffApplyArgs<'_, Heightmap>>]) -> SmallVec<[bool; 4]> {
+	fn apply(&mut self, requests: &mut Vec<DiffApplyArgs<'_, Heightmap>>) -> SmallVec<[bool; 4]> {
 		let mut out = SmallVec::with_capacity(requests.len());
 		for req in requests {
 			let Some(DiffApplyArgs { data: heights, diffs, .. }) = req.take() else {
@@ -225,15 +225,15 @@ fn finish_heightmaps(source: Single<(Entity, &mut HeightmapSource)>, mut passer:
 	let (entity, mut source) = source.into_inner();
 	let finished: Vec<_> = source.tasks.extract_if(.., |(_, task, _)| task.is_finished()).collect();
 	if finished.is_empty() { return; }
-	let mut passes: SmallVec<[Option<StoragePassDataArgs<Heightmap>>; 8]> = SmallVec::with_capacity(finished.len());
+	let mut passes: Vec<StoragePassDataArgs<Heightmap>>; 8]> = SmallVec::with_capacity(finished.len());
 	let mut keys_states: SmallVec<[(TileKey, DirtyState); 8]> = SmallVec::with_capacity(finished.len());
 	for (tile_key, task, dirty_state) in finished {
 		let Some(&(param_id, ..)) = source.live.get(&tile_key) else { continue; };
-		passes.push(Some(StoragePassDataArgs {
+		passes.push(StoragePassDataArgs {
 			param_id,
 			dirty_state,
 			data: Arc::new(block_on(task)),
-		}));
+		});
 		keys_states.push((tile_key, dirty_state));
 	}
 	if passes.is_empty() { return; }

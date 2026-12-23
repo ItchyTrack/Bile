@@ -48,7 +48,7 @@ pub trait FulfillerAPI<DT: DataType> {
 	fn request(
 		&mut self,
 		fulfiller_params: &mut DynFulfillerParams<DT>,
-		requests: &mut [Option<RequestArgs<DT>>],
+		requests: &mut Vec<RequestArgs<DT>>,
 	) -> SmallVec<[Option<DT::Data>; 1]>;
 	fn cancel(
 		&mut self,
@@ -70,7 +70,7 @@ pub struct DiffApplyArgs<'a, DT: DataType> {
 pub trait DiffApplyingNode<DT: DataType> {
 	fn diff_cost(&self, requests: &[CostArgs<'_, DT>]) -> SmallVec<[Option<f32>; 4]>; // None if the node can not apply the diffs
 	// Edit the data and return true, or return false and pass the new data later.
-	fn apply(&mut self, requests: &mut [Option<DiffApplyArgs<'_, DT>>]) -> SmallVec<[bool; 4]>;
+	fn apply(&mut self, requests: &mut Vec<DiffApplyArgs<'_, DT>>) -> SmallVec<[bool; 4]>;
 }
 
 pub type DiffApplyingNodes<'w, 's, DT> = Query<'w, 's, (One<&'static mut dyn DiffApplyingNode<DT>>, Entity)>;
@@ -148,7 +148,7 @@ impl<DT: DataType> FulfillerAPI<DT> for Fulfiller<DT> {
 	fn request(
 		&mut self,
 		fulfiller_params: &mut DynFulfillerParams<DT>,
-		requests: &mut [Option<RequestArgs<DT>>],
+		requests: &mut Vec<RequestArgs<DT>>,
 	) -> SmallVec<[Option<DT::Data>; 1]> {
 		let mut diff_applying_nodes = fulfiller_params.get::<FulfillerSystemParams<DT>>();
 		let mut out = SmallVec::with_capacity(requests.len());
@@ -158,10 +158,8 @@ impl<DT: DataType> FulfillerAPI<DT> for Fulfiller<DT> {
 			let mut cost_reqs: SmallVec<[CostArgs<'_, DT>; 8]> = SmallVec::with_capacity(requests.len());
 			let mut orig_indices: SmallVec<[usize; 8]> = SmallVec::with_capacity(requests.len());
 			for (i, req) in requests.iter().enumerate() {
-				if let Some(req) = req.as_ref() {
-					cost_reqs.push(CostArgs { param_id: req.param_id, params: &req.params, allowed_tick: req.allowed_tick, diffs: &req.diffs });
-					orig_indices.push(i);
-				}
+				cost_reqs.push(CostArgs { param_id: req.param_id, params: &req.params, allowed_tick: req.allowed_tick, diffs: &req.diffs });
+				orig_indices.push(i);
 			}
 			let best = self.best_nodes(&diff_applying_nodes, &cost_reqs);
 			let mut winners = smallvec::smallvec![None; requests.len()];
@@ -240,7 +238,7 @@ pub trait StorageDiffFulfillerAPI<DT: DataType> {
 		&mut self,
 		storage_params: &mut DynStorageFulfillerParams<DT>,
 		fulfiller: Entity,
-		passes: &mut [Option<StorageDiffPassDataArgs<DT>>],
+		passes: &mut Vec<StorageDiffPassDataArgs<DT>>,
 	);
 }
 
@@ -255,13 +253,12 @@ pub struct DataPasser<'w, 's, DT: DataType> {
 
 impl<DT: DataType> DataPasser<'_, '_, DT> {
 	// A diff applying node passes the data it did not apply the diffs to right away.
-	// The storage computes the dirty state using the attached last_applied_tick.
-	pub fn pass_data(&mut self, source_entity: Entity, passes: &mut [Option<(ParamId, DT::Data)>]) {
-		let mut out: SmallVec<[Option<StorageDiffPassDataArgs<DT>>; 8]> = SmallVec::with_capacity(passes.len());
+	pub fn pass_data(&mut self, source_entity: Entity, passes: &mut Vec<(ParamId, DT::Data)>) {
+		let mut out: Vec<StorageDiffPassDataArgs<DT>> = Vec::with_capacity(passes.len());
 		for slot in passes.iter_mut() {
 			let Some((param_id, data)) = slot.take() else { continue; };
 			if let Some(last_applied_tick) = self.diff_fulfiller.applied(source_entity, param_id) {
-				out.push(Some(StorageDiffPassDataArgs { param_id, last_applied_tick, data }));
+				out.push(StorageDiffPassDataArgs { param_id, last_applied_tick, data });
 			}
 		}
 		if !out.is_empty() {

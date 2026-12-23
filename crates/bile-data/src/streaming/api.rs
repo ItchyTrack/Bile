@@ -116,7 +116,7 @@ pub struct DirtyDataArgs<'a, DT: DataType> {
 pub trait RequesterAPI<DT: DataType> {
 	fn push(&mut self,
 		requester_params: &mut DynRequesterParams<DT>,
-		pushes: &mut [Option<PushArgs<DT>>],
+		pushes: &mut Vec<PushArgs<DT>>,
 	);
 	fn finish(&mut self,
 		requester_params: &mut DynRequesterParams<DT>,
@@ -130,13 +130,13 @@ pub trait RequesterAPI<DT: DataType> {
 
 /// [`RequesterAPI`] for nodes that do not need [`DynRequesterParams`].
 pub trait SimpleRequesterAPI<DT: DataType>: 'static {
-	fn push(&mut self, pushes: &mut [Option<PushArgs<DT>>]);
+	fn push(&mut self, pushes: &mut Vec<PushArgs<DT>>);
 	fn finish(&mut self, finishes: &[FinishArgs]);
 	fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<'_, DT>]);
 }
 
 impl<DT: DataType, T: SimpleRequesterAPI<DT>> RequesterAPI<DT> for T {
-	fn push(&mut self, _requester_params: &mut DynRequesterParams<DT>, pushes: &mut [Option<PushArgs<DT>>]) {
+	fn push(&mut self, _requester_params: &mut DynRequesterParams<DT>, pushes: &mut Vec<PushArgs<DT>>) {
 		SimpleRequesterAPI::push(self, pushes);
 	}
 	fn finish(&mut self, _requester_params: &mut DynRequesterParams<DT>, finishes: &[FinishArgs]) {
@@ -167,7 +167,7 @@ pub struct StoragePushArgs<DT: DataType> {
 pub trait StorageFulfillerAPI<DT: DataType> {
 	fn push(&mut self,
 		storage_params: &mut DynStorageFulfillerParams<DT>,
-		pushes: &mut [Option<StoragePushArgs<DT>>],
+		pushes: &mut Vec<StoragePushArgs<DT>>,
 	);
 	fn finish(&mut self,
 		storage_params: &mut DynStorageFulfillerParams<DT>,
@@ -186,7 +186,7 @@ pub struct DataPasser<'w, 's, DT: DataType> {
 }
 
 impl<DT: DataType> DataPasser<'_, '_, DT> {
-	pub fn push(&mut self, pushes: &mut [Option<StoragePushArgs<DT>>]) {
+	pub fn push(&mut self, pushes: &mut Vec<StoragePushArgs<DT>>) {
 		let _zone = span!("streaming::DataPasser::push");
 		self.storage.push(&mut self.storage_params, pushes);
 	}
@@ -245,7 +245,7 @@ pub trait FulfillerAPI<DT: DataType> {
 	fn request(
 		&mut self,
 		fulfiller_params: &mut DynFulfillerParams<DT>,
-		requests: &mut [Option<RequestArgs<DT>>],
+		requests: &mut Vec<RequestArgs<DT>>,
 	);
 	fn cancel(
 		&mut self,
