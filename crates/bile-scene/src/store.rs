@@ -162,7 +162,8 @@ fn update_lists(store: Single<(&mut SceneStore, &HeldNodes)>, mut dirtier: gathe
 	listings.update(&mut dirtier, |request| {
 		nodes.iter()
 			.filter(|&(&id, node)| {
-				node.world_transform.zip(held.entry(id)).is_some_and(|(world_transform, entry)| request.overlaps(&world_transform, entry.bounds))
+				let entry = node.data.unwrap_or_else(|| held.entry(id));
+				node.world_transform.zip(entry).is_some_and(|(world_transform, entry)| request.overlaps(&world_transform, entry.bounds))
 			})
 			.map(|(&id, _)| id)
 			.collect()
