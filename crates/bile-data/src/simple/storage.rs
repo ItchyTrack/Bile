@@ -321,8 +321,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 			deliveries.sort_by_key(|(entity, _)| *entity);
 			let mut args: SmallVec<[PassDataArgs<'_, DT>; 8]> = SmallVec::new();
 			for chunk in deliveries.chunk_by(|a, b| a.0 == b.0) {
-				let entity = chunk[0].0;
-				let Ok(mut requester) = requesters.get_mut(entity) else { continue; };
+				let Ok(mut requester) = requesters.get_mut(chunk[0].0) else { continue; };
 				args.clear();
 				for &(_, param_id) in chunk {
 					let (data, dirty_state, _) = self.entries.get(param_id).expect("accepted entry must exist").stored_data.as_ref().expect("accepted entry must have data");
