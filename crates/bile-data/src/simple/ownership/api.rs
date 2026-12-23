@@ -4,7 +4,7 @@ use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
 use bevy_trait_query::One;
 use tracy_client::span;
 
-use crate::{DataType, DirtyState, dyn_system_params::DynSystemParams};
+use crate::{DataType, DirtyState, ParamId, dyn_system_params::DynSystemParams};
 use super::super::api::{FulfillerAPI, SimpleFulfillerAPI};
 
 // ============================ Fulfiller Ownership ============================
@@ -18,6 +18,7 @@ impl<DT: DataType> Default for OwnershipFulfillerParams<DT> {
 pub type DynOwnershipFulfillerParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, OwnershipFulfillerParams<DT>>;
 
 pub struct GainOwnershipArgs<DT: DataType> {
+	pub param_id: Option<ParamId>,
 	pub params: DT::Params,
 	pub dirty_state: DirtyState,
 	pub data: Option<DT::Data>,

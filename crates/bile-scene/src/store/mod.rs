@@ -18,12 +18,14 @@ use bile_math::NonZeroRegion;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
+mod groups;
+
 use crate::{
 	FoundNodes, NodeBounds, NodeListings, NodeReaders, SceneChildrenData, SceneLoaderPlugin, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeId,
 	SceneNodeRequest, SceneNodesData,
-	groups::{GroupKey, NodeGroups},
 	held::{HeldLists, HeldNodes, cancel_held_lists, cancel_held_nodes, request_held_lists, request_held_nodes},
 };
+use self::groups::{GroupKey, NodeGroups};
 
 /// The source of the nodes that were edited. The nodes are only kept in memory.
 ///
@@ -49,14 +51,7 @@ pub struct SceneStore {
 struct StoredNode {
 	entry: Option<SceneNodeEntry>, // None if it was deleted
 	own_bounds: NonZeroRegion, // the ones it had when it was stored, the entry's also include where the children are now
-	handover: Handover,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Handover {
-	Waiting, // for the data from the other source
-	Owned,
-	Done, // the store passed the data itself, only from then on it knows if the data is used and can tell about changes
+	owned: bool, // false while waiting for ownership transfer from the other source
 }
 
 #[derive(Clone, Copy)]
@@ -118,7 +113,7 @@ impl SceneStore {
 			let Some(child_entry) = child_entry.filter(|entry| entry.parent == Some(id)) else { continue };
 			self.groups.place(child, &child_entry);
 		}
-		self.nodes.insert(id, StoredNode { entry: Some(entry), own_bounds: entry.bounds, handover: Handover::Waiting });
+		self.nodes.insert(id, StoredNode { entry: Some(entry), own_bounds: entry.bounds, owned: false });
 		self.update_bounds(Some(id));
 	}
 
@@ -276,10 +271,10 @@ impl SceneStore {
 				if !visited.insert(ancestor) || (is_new_parent && ancestor == id) { return Preparation::Impossible("it would be inside of itself"); }
 				changes.insert(ancestor);
 				let stored = self.nodes.get(&ancestor);
-				if stored.is_none_or(|node| node.handover != Handover::Done) { needed.nodes.insert(ancestor); }
+				if stored.is_none() { needed.nodes.insert(ancestor); }
 				let entry = match stored {
 					Some(node) => {
-						waiting |= node.handover != Handover::Done;
+						waiting |= !node.owned;
 						node.entry
 					}
 					None => match held.data(ancestor) {
@@ -357,7 +352,6 @@ fn apply_edits(
 				for (id, entry) in missing {
 					let children = children.nodes(&id).unwrap_or_default();
 					store.store(id, entry, children.iter().filter_map(|&child| Some((child, held.entry(child)?))));
-					held.refresh(id); // so that the store is asked to pass it when it has the data
 					transfers.push(TransferArgs { to: store_entity, params: id });
 				}
 			}
@@ -396,7 +390,7 @@ impl ProducingNodeAPI<SceneChildrenData> for SceneStore {
 impl SimpleFulfillerAPI<SceneNodeData> for SceneStore {
 	fn cost(&self, requests: &[simple_api::CostArgs<'_, SceneNodeData>]) -> SmallVec<[Option<f32>; 4]> {
 		let is_owned = |id: SceneNodeId| match self.nodes.get(&id) {
-			Some(node) => node.handover != Handover::Waiting,
+			Some(node) => node.owned,
 			None => self.groups.key(id).is_some() || self.readers.contains(id), // of a group that is gone
 		};
 		requests.iter().map(|request| is_owned(*request.params).then_some(1.0)).collect()
@@ -429,16 +423,21 @@ impl SimpleOwnershipFulfillerAPI<SceneNodeData> for SceneStore {
 	}
 
 	fn gain_ownership(&mut self, gains: &mut Vec<GainOwnershipArgs<SceneNodeData>>) {
-		for GainOwnershipArgs { params: id, data, .. } in gains.drain(..) {
+		for GainOwnershipArgs { param_id, params: id, data, .. } in gains.drain(..) {
 			self.given.remove(&id);
 			let node = self.nodes.get_mut(&id).expect("Nodes are only transferred to the store by its edits");
-			node.handover = Handover::Owned;
-			match data.flatten() {
+			node.owned = true;
+			let previous = data.flatten();
+			match previous {
 				Some(entry) => {
 					(node.entry, node.own_bounds) = (Some(entry), entry.bounds);
 					self.update_bounds(Some(id));
 				}
 				None => self.delete_node(id),
+			}
+			if let Some(param_id) = param_id {
+				self.readers.gain(id, param_id);
+				self.told.insert(id, previous);
 			}
 		}
 		self.changed = true;
@@ -516,7 +515,6 @@ fn pass_stored(
 	store.children.answer(entity, &mut children_lists);
 	let mut readers = std::mem::take(&mut store.readers);
 	readers.answer(entity, &mut nodes, |id| {
-		if let Some(node) = store.nodes.get_mut(&id) { node.handover = Handover::Done; }
 		let data = store.given.remove(&id).unwrap_or_else(|| store.entry(id));
 		Some((data, DirtyState::UpToDate))
 	});

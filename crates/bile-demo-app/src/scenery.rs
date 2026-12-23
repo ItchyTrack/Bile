@@ -26,7 +26,8 @@ use bile_data::{
 use bile_math::NonZeroRegion;
 use bile_scene::{
 	LoaderNodes, NodeBounds, NodeListings, NodeReaders, SceneChildrenData, SceneLoader, SceneNode, SceneNodeData, SceneNodeEntry, SceneNodeId,
-	SceneNodeIndex, SceneNodeRequest, SceneNodesData, SceneQuery, SceneStore, SceneStorePlugin, UnloadedNode,
+	SceneNodeIndex, SceneNodeRequest, SceneNodesData, SceneQuery, UnloadedNode,
+	store::{SceneStore, SceneStorePlugin},
 };
 use bile_tiles::TileKey;
 use smallvec::SmallVec;
