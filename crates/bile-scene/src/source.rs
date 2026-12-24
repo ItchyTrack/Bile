@@ -77,7 +77,7 @@ pub enum SceneNodesDiff {
 /// Only the source changes it, see [`SceneStore`](crate::store::SceneStore) for how to edit a node.
 ///
 /// The ownership is only of the node itself. What takes it from another source has to ask for the [`SceneChildrenData`]
-/// before, and for this data after it, or it does not know what is in the node and who to tell about changes.
+/// before, or it does not know what is in the node.
 pub struct SceneNodeData;
 
 impl DataType for SceneNodeData {
