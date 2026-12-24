@@ -327,7 +327,9 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 							sent_source |= source == Some(fulfiller);
 							cancel_grouped.push((fulfiller, param_id, DirtyState::UpToDate, None));
 						}
-						if let Some(source) = source && !sent_source {
+						// What it still has to pass is for the transfer then
+						let is_transferring = |source| self.transfers.get(param_id).is_some_and(|transfer| transfer.from == source);
+						if let Some(source) = source && !sent_source && !is_transferring(source) {
 							cancel_grouped.push((source, param_id, DirtyState::UpToDate, None));
 						}
 					} else {

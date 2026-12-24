@@ -544,6 +544,20 @@ fn slow_nodes_only_hold_up_their_own_edits() {
 }
 
 #[test]
+fn edits_finish_after_the_node_is_unloaded() {
+	let mut app = app();
+	load(&mut app, &[(0, 100, 0)]);
+	source(&mut app).slow = [HOUSE].into();
+	store(&mut app).set_transform(HOUSE, Transform::from_xyz(60.0, 0.0, 0.0));
+	settle(&mut app);
+	assert_eq!(load(&mut app, &[]), []);
+	source(&mut app).slow.clear();
+	settle(&mut app);
+	assert_eq!(load(&mut app, &[(60, 1, 0)]), [HOUSE]);
+	assert_eq!(x(&app, HOUSE), 60.0);
+}
+
+#[test]
 fn stored_nodes_can_be_given_back() {
 	let mut app = app();
 	load(&mut app, &[(0, 200, 0)]);
