@@ -1,10 +1,11 @@
 mod bounds;
 mod bvh;
-mod held;
+mod lists;
 mod loader;
 mod node;
 mod query;
 mod source;
+mod storage;
 pub mod store;
 
 pub use bounds::NodeBounds;
@@ -15,6 +16,7 @@ pub use node::{
 };
 pub use query::{SceneQuery, SceneRaycastHit, effective_max_distance, invert_unit_transform};
 pub use source::{
-	FoundNodes, NodeListings, NodeReaders, SceneChildrenData, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeList, SceneNodeRequest, SceneNodesData,
+	NodeListings, NodeReaders, SceneChildrenData, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeList, SceneNodeRequest, SceneNodesData,
 	SceneNodesDiff,
 };
+pub use storage::{SceneNodes, SceneStorage};

@@ -327,10 +327,10 @@ fn dirty_lists(
 	let ScenerySource { given, listings, children, changed, .. } = &mut **source;
 	if !std::mem::take(changed) && !listings.changed() && !children.changed() { return; }
 	let view = SceneryView { given, requests: listings.requests().copied().collect() };
-	listings.update(&mut lists, |&request| view.find_nodes(request).into_iter().collect());
+	listings.update(&mut lists, |&request| Some(view.find_nodes(request).into_iter().collect()));
 	children.update(&mut children_lists, |id| {
 		let node = SceneryNode::from_id(*id).filter(|_| !given.contains(id));
-		node.into_iter().flat_map(SceneryNode::children).map(SceneryNode::id).filter(|id| !given.contains(id)).collect()
+		Some(node.into_iter().flat_map(SceneryNode::children).map(SceneryNode::id).filter(|id| !given.contains(id)).collect())
 	});
 }
 
