@@ -21,8 +21,7 @@ use crate::SceneNodeId;
 pub struct SceneNodeRequest {
 	/// In world space.
 	pub region: NonZeroRegion,
-	/// No unloaded node in the region has bounds with a longer side than this. With 0 there are none in it. Only when an
-	/// edit moves an unloaded node there, it can be listed until its source knows what to split it into.
+	/// No unloaded node in the region has bounds with a longer side than this. With 0 there are none in it.
 	pub max_size: u32,
 }
 
@@ -143,20 +142,7 @@ struct Listing<T: SceneNodeList> {
 	params: T::Params,
 	allowed_ticks: BTreeSet<DirtyState>, // of the requests that were not canceled
 	unanswered: Vec<(StreamId, DirtyState)>,
-	listed: Option<FxHashSet<SceneNodeId>>, // None until the first complete update
-}
-
-/// What a source lists for a request.
-pub struct FoundNodes {
-	pub nodes: FxHashSet<SceneNodeId>,
-	/// If not, a new request is not answered yet.
-	pub complete: bool,
-}
-
-impl FromIterator<SceneNodeId> for FoundNodes {
-	fn from_iter<I: IntoIterator<Item = SceneNodeId>>(nodes: I) -> Self {
-		Self { nodes: nodes.into_iter().collect(), complete: true }
-	}
+	listed: Option<FxHashSet<SceneNodeId>>, // None if it is not known
 }
 
 impl<T: SceneNodeList> Default for NodeListings<T> {
@@ -196,28 +182,31 @@ impl<T: SceneNodeList> NodeListings<T> {
 		self.changed
 	}
 
-	/// Lists what `find_nodes` finds now, and tells the requests that were answered before what is different. Has to be
-	/// in [`PropagateDirty`](bile_data::BileDataSystemSet::PropagateDirty), so that all requests see a change at once.
-	pub fn update(&mut self, dirtier: &mut DataDirtier<T>, mut find_nodes: impl FnMut(&T::Params) -> FoundNodes) {
+	/// Lists what `find_nodes` finds now, and tells the requests that were answered before what is different. If it is `None`
+	/// the source does not know yet what there is, then the request is only answered when it does. Has to be in
+	/// [`PropagateDirty`](bile_data::BileDataSystemSet::PropagateDirty), so that all requests see a change at once.
+	pub fn update(&mut self, dirtier: &mut DataDirtier<T>, mut find_nodes: impl FnMut(&T::Params) -> Option<FxHashSet<SceneNodeId>>) {
 		self.changed = false;
 		let mut diffs = Vec::new();
 		for (&param_id, Listing { params, listed, .. }) in &mut self.listings {
-			let FoundNodes { nodes: found, complete } = find_nodes(params);
-			if let Some(listed) = listed {
-				diffs.extend(found.difference(listed).map(|&id| (param_id, SceneNodesDiff::Added(id))));
-				diffs.extend(listed.difference(&found).map(|&id| (param_id, SceneNodesDiff::Removed(id))));
-			} else if !complete {
-				continue;
+			let found = find_nodes(params);
+			match (&listed, &found) {
+				(Some(listed), Some(found)) => {
+					diffs.extend(found.difference(listed).map(|&id| (param_id, Some(SceneNodesDiff::Added(id)))));
+					diffs.extend(listed.difference(found).map(|&id| (param_id, Some(SceneNodesDiff::Removed(id)))));
+				}
+				(Some(_), None) => diffs.push((param_id, None)),
+				(None, _) => {}
 			}
-			*listed = Some(found);
+			*listed = found;
 		}
 		if diffs.is_empty() { return; }
 		let last_clean_tick = dirtier.current_tick();
-		let dirtied: Vec<_> = diffs.iter().map(|(param_id, diff)| DirtyDataArgs { param_id: *param_id, last_clean_tick, diff: Some(diff) }).collect();
+		let dirtied: Vec<_> = diffs.iter().map(|(param_id, diff)| DirtyDataArgs { param_id: *param_id, last_clean_tick, diff: diff.as_ref() }).collect();
 		dirtier.mark_dirty(&dirtied);
 	}
 
-	/// Answers the requests that were complete in the last update.
+	/// Answers the requests that something was found for in the last update.
 	pub fn answer(&mut self, source: Entity, passer: &mut DataPasser<T>) {
 		let mut pushes = Vec::new();
 		let mut finishes = Vec::new();

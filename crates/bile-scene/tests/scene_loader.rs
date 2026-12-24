@@ -10,7 +10,7 @@ use bile_data::{
 		api::{self as simple_api, SimpleFulfillerAPI},
 		ownership::{
 			api::{DataTransferer, GainOwnershipArgs, SimpleOwnershipFulfillerAPI, TransferArgs},
-			storage::{BileRegisterOwnershipFulfiller, Storage},
+			storage::BileRegisterOwnershipFulfiller,
 		},
 	},
 	streaming::{
@@ -21,7 +21,7 @@ use bile_data::{
 use bile_math::NonZeroRegion;
 use bile_scene::{
 	LoaderNodes, NodeBounds, NodeListings, NodeReaders, SceneChildrenData, SceneLoader, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeId,
-	SceneNodeIndex, SceneNodeRequest, SceneNodesData, UnloadedNode,
+	SceneNodeIndex, SceneNodeRequest, SceneNodes, SceneNodesData, SceneNodesDiff, UnloadedNode,
 	store::{SceneStore, SceneStorePlugin},
 };
 use smallvec::SmallVec;
@@ -50,6 +50,7 @@ struct TestSource {
 	given: HashSet<SceneNodeId>,
 	slow: HashSet<SceneNodeId>, // not passed yet
 	slow_lists: bool,
+	slow_children: bool,
 	listings: NodeListings<SceneNodesData>,
 	children_listings: NodeListings<SceneChildrenData>,
 	readers: NodeReaders,
@@ -127,10 +128,10 @@ fn dirty_test_data(
 	}
 	let mut listings = std::mem::take(&mut source.listings);
 	let requests: Vec<_> = listings.requests().copied().collect();
-	listings.update(&mut lists, |&request| source.find_nodes(request, &requests).into_iter().collect());
+	listings.update(&mut lists, |&request| Some(source.find_nodes(request, &requests).into_iter().collect()));
 	source.listings = listings;
 	let mut listings = std::mem::take(&mut source.children_listings);
-	listings.update(&mut children, |&id| if source.given.contains(&id) { [].into_iter().collect() } else { source.children(id).collect() });
+	listings.update(&mut children, |&id| Some(source.children(id).filter(|_| !source.given.contains(&id)).collect()));
 	source.children_listings = listings;
 }
 
@@ -141,9 +142,9 @@ fn pass_test_data(
 	mut nodes: simple_api::DataPasser<SceneNodeData>,
 ) {
 	let (entity, mut source) = source.into_inner();
-	let TestSource { entries, slow, slow_lists, listings, children_listings, readers, .. } = &mut *source;
+	let TestSource { entries, slow, slow_lists, slow_children, listings, children_listings, readers, .. } = &mut *source;
 	if !*slow_lists { listings.answer(entity, &mut lists); }
-	children_listings.answer(entity, &mut children);
+	if !*slow_children { children_listings.answer(entity, &mut children); }
 	readers.answer(entity, &mut nodes, |id| (!slow.contains(&id)).then(|| (entries.get(&id).copied(), DirtyState::UpToDate)));
 }
 
@@ -187,12 +188,26 @@ fn app() -> App {
 	app
 }
 
+#[derive(Component)]
+struct OtherLoader;
+
+fn spawn_other_loader(app: &mut App, (x, size, max_size): (i32, u32, u32)) -> Entity {
+	let region = NonZeroRegion::new(IVec3::new(x, 0, 0), UVec3::splat(size)).unwrap();
+	app.world_mut().spawn((OtherLoader, SceneLoader { requests: vec![SceneNodeRequest { region, max_size }], ..default() })).id()
+}
+
 /// Requests with where they start, their size and the `max_size`.
 fn request(app: &mut App, requests: &[(i32, u32, u32)]) {
 	let requests = requests.iter()
 		.map(|&(x, size, max_size)| SceneNodeRequest { region: NonZeroRegion::new(IVec3::new(x, 0, 0), UVec3::splat(size)).unwrap(), max_size })
 		.collect();
-	app.world_mut().query::<&mut SceneLoader>().single_mut(app.world_mut()).unwrap().requests = requests;
+	let mut loaders = app.world_mut().query_filtered::<&mut SceneLoader, Without<OtherLoader>>();
+	loaders.single_mut(app.world_mut()).unwrap().requests = requests;
+}
+
+fn request_nodes(app: &mut App, nodes: &[SceneNodeId]) {
+	let mut loaders = app.world_mut().query_filtered::<&mut SceneLoader, Without<OtherLoader>>();
+	loaders.single_mut(app.world_mut()).unwrap().nodes = nodes.to_vec();
 }
 
 fn load(app: &mut App, requests: &[(i32, u32, u32)]) -> Vec<SceneNodeId> {
@@ -209,6 +224,10 @@ fn loaded(app: &mut App) -> Vec<SceneNodeId> {
 	let mut ids: Vec<SceneNodeId> = app.world_mut().query::<&SceneNodeId>().iter(app.world()).copied().collect();
 	ids.sort_by_key(|id| id.0);
 	ids
+}
+
+fn stored(app: &mut App, id: SceneNodeId) -> Option<(DirtyState, Option<SceneNodeEntry>)> {
+	app.world_mut().run_system_once(move |scene: SceneNodes| scene.get(id)).unwrap()
 }
 
 fn node(app: &App, id: SceneNodeId) -> Option<Entity> {
@@ -295,8 +314,7 @@ fn loads_while_moving_all_the_time() {
 
 	// Also not for what another loader waits for
 	load(&mut app, &[(150, 5, 0)]);
-	let region = NonZeroRegion::new(IVec3::new(1050, 0, 0), UVec3::splat(5)).unwrap();
-	let loader = app.world_mut().spawn(SceneLoader { requests: vec![SceneNodeRequest { region, max_size: 0 }] }).id();
+	let loader = spawn_other_loader(&mut app, (1050, 5, 0));
 	settle(&mut app);
 	assert_eq!(loaded(&mut app), [PLANET]);
 	app.world_mut().get_mut::<SceneLoader>(loader).unwrap().requests.clear();
@@ -321,8 +339,132 @@ fn source_changes_nodes() {
 	assert_eq!((node(&app, DOOR), parent(&app, DOOR)), (door, node(&app, TREE)));
 	assert_eq!(app.world().get::<NodeBounds>(node(&app, TREE).unwrap()).unwrap().region(), bounds);
 	// The storage is up to date again, so it does not keep the diffs
-	let (dirty_state, tree) = app.world().resource::<Storage<SceneNodeData>>().get(&TREE).unwrap();
+	let (dirty_state, tree) = stored(&mut app, TREE).unwrap();
 	assert_eq!((dirty_state, tree.unwrap().bounds), (DirtyState::UpToDate, bounds));
+}
+
+#[test]
+fn particular_nodes_are_loaded() {
+	let mut app = app();
+	request_nodes(&mut app, &[TOWER]);
+	settle(&mut app);
+	assert_eq!(loaded(&mut app), [PLANET, CITY, TOWER]);
+	store(&mut app).set_transform(TOWER, Transform::from_xyz(400.0, 0.0, 0.0));
+	assert_eq!(load(&mut app, &[(150, 5, 0)]), [TREE, PLANET, CITY, TOWER]);
+	assert_eq!(world_x(&app, TOWER), 1400.0);
+	request_nodes(&mut app, &[]);
+	settle(&mut app);
+	assert_eq!(loaded(&mut app), [TREE]);
+}
+
+#[test]
+fn unloaded_nodes_shrink_when_what_was_in_them_is_loaded() {
+	let mut app = app();
+	assert_eq!(load(&mut app, &[(1000, 60, 40)]), [PLANET, SURFACE]);
+	let mut changed = source(&mut app);
+	changed.slow = [LAKE].into();
+	changed.children.insert(PLANET, vec![SURFACE, LAKE]);
+	changed.change(SURFACE, SceneNodeDiff::Bounds(NonZeroRegion::new(IVec3::ZERO, UVec3::splat(20)).unwrap()));
+	for _ in 0..30 {
+		app.update();
+		assert_eq!((bounds(&app, SURFACE), node(&app, LAKE)), ((0, 40), None));
+	}
+	source(&mut app).slow.clear();
+	settle(&mut app);
+	assert_eq!((bounds(&app, SURFACE), loaded(&mut app)), ((0, 20), vec![PLANET, SURFACE, LAKE]));
+}
+
+#[test]
+fn particular_nodes_do_not_hold_up_what_is_listed() {
+	let mut app = app();
+	request_nodes(&mut app, &[WEST]);
+	settle(&mut app);
+	let mut changed = source(&mut app);
+	changed.slow.insert(TREE);
+	changed.change(WEST, SceneNodeDiff::Unloaded(false));
+	changed.change(HOUSE, SceneNodeDiff::Parent(Some(WEST)));
+	request_nodes(&mut app, &[WEST, TREE]);
+	spawn_other_loader(&mut app, (0, 50, 0));
+	settle(&mut app);
+	assert_eq!((parent(&app, HOUSE), node(&app, TREE)), (node(&app, WEST), None));
+}
+
+#[test]
+fn unloads_when_only_the_loader_is_removed() {
+	let mut app = app();
+	let loader = spawn_other_loader(&mut app, (0, 200, 0));
+	settle(&mut app);
+	assert_eq!(loaded(&mut app), [HOUSE, DOOR, TREE]);
+	app.world_mut().entity_mut(loader).remove::<SceneLoader>();
+	settle(&mut app);
+	assert_eq!(loaded(&mut app), []);
+	assert!(!source(&mut app).readers.contains(TREE) && source(&mut app).listings.requests().next().is_none());
+}
+
+#[test]
+fn listed_nodes_can_be_gone_before_they_are_requested() {
+	for updates in 0..6 {
+		let mut app = app();
+		store(&mut app).set_transform(HOUSE, Transform::from_xyz(-100.0, 0.0, 0.0));
+		store(&mut app).set_transform(PLANET, Transform::from_xyz(1010.0, 0.0, 0.0));
+		settle(&mut app);
+		request(&mut app, &[(-100, 10, 30)]);
+		for _ in 0..updates { app.update(); }
+		store(&mut app).set_transform(HOUSE, Transform::from_xyz(60.0, 0.0, 0.0));
+		store(&mut app).set_transform(PLANET, Transform::from_xyz(-100.0, 0.0, 0.0));
+		settle(&mut app);
+		assert_eq!(loaded(&mut app), [PLANET, CITY, TOWER], "{updates}");
+	}
+}
+
+#[test]
+fn nodes_are_never_scaled() {
+	let mut app = app();
+	load(&mut app, &[(0, 200, 0)]);
+	store(&mut app).set_transform(TREE, Transform::from_xyz(160.0, 0.0, 0.0).with_scale(Vec3::splat(2.0)));
+	settle(&mut app);
+	assert_eq!(app.world().get::<Transform>(node(&app, TREE).unwrap()), Some(&Transform::from_xyz(150.0, 0.0, 0.0)));
+	store(&mut app).set_transform(TREE, Transform::from_xyz(160.0, 0.0, 0.0));
+	settle(&mut app);
+	assert_eq!(x(&app, TREE), 160.0);
+}
+
+#[test]
+fn another_loader_only_holds_up_its_own_nodes() {
+	let mut app = app();
+	load(&mut app, &[(0, 200, 0)]);
+	source(&mut app).slow = [LAKE].into();
+	spawn_other_loader(&mut app, (1000, 60, 0));
+	settle(&mut app);
+	let bounds_after = NonZeroRegion::new(IVec3::ZERO, UVec3::splat(3)).unwrap();
+	source(&mut app).change(TREE, SceneNodeDiff::Bounds(bounds_after));
+	settle(&mut app);
+	assert_eq!(bounds(&app, TREE), (0, 3));
+}
+
+#[test]
+fn stays_where_it_is_until_the_new_parent_is_there() {
+	let mut app = app();
+	load(&mut app, &[(0, 100, 0)]);
+	let nodes = [HOUSE, DOOR].map(|id| node(&app, id));
+	let mut changed = source(&mut app);
+	changed.slow = [TREE].into();
+	changed.change(DOOR, SceneNodeDiff::Parent(Some(TREE)));
+	changed.entries.get_mut(&WEST).unwrap().bounds = NonZeroRegion::new(IVec3::ZERO, UVec3::splat(200)).unwrap();
+	changed.children.insert(WEST, vec![TREE]);
+	changed.children.insert(EAST, vec![]);
+	changed.children.insert(TREE, vec![DOOR]);
+	changed.change(TREE, SceneNodeDiff::Transform(Transform::from_xyz(50.0, 0.0, 0.0)));
+	changed.entries.remove(&HOUSE);
+	changed.diffs.push((HOUSE, None));
+	for _ in 0..30 {
+		app.update();
+		assert_eq!([HOUSE, DOOR].map(|id| node(&app, id)), nodes);
+		assert_eq!(parent(&app, DOOR), node(&app, HOUSE));
+	}
+	source(&mut app).slow.clear();
+	settle(&mut app);
+	assert_eq!((loaded(&mut app), node(&app, DOOR), parent(&app, DOOR)), (vec![DOOR, TREE], nodes[1], node(&app, TREE)));
 }
 
 /// If only the nodes were ever taken from the source.
@@ -497,7 +639,7 @@ fn stored_nodes_unload() {
 	assert!(app.world().get::<UnloadedNode>(entity).is_some());
 	assert_eq!((bounds(&app, group), ![HOUSE, DOOR, TREE].contains(&group)), ((300, 355), true));
 	assert!(!source(&mut app).readers.contains(DOOR)); // nothing in it is read anymore
-	assert!(app.world().resource::<Storage<SceneNodeData>>().get(&HOUSE).is_none());
+	assert!(stored(&mut app, HOUSE).is_none());
 
 	// It follows what is in it, also while that is not loaded
 	store(&mut app).set_transform(TREE, Transform::from_xyz(340.0, 0.0, 0.0));
@@ -593,6 +735,95 @@ fn read(app: &mut App, reader: Entity, id: SceneNodeId, allowed_tick: DirtyState
 	}).unwrap()
 }
 
+fn cancel_read(app: &mut App, reader: Entity, param_id: ParamId) {
+	app.world_mut().run_system_once(move |mut requester: simple_api::Requester<SceneNodeData>| {
+		requester.cancel(reader, &[simple_api::CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None }]);
+	}).unwrap();
+}
+
+#[test]
+fn parents_stay_when_nothing_else_reads_them() {
+	let mut app = app();
+	app.register_component_as::<dyn simple_api::RequesterAPI<SceneNodeData>, Reader>();
+	let reader = app.world_mut().spawn(Reader::default()).id();
+	let param_id = read(&mut app, reader, HOUSE, DirtyState::UpToDate);
+	settle(&mut app);
+	request_nodes(&mut app, &[DOOR]);
+	while node(&app, HOUSE).is_none() { app.update(); }
+	cancel_read(&mut app, reader, param_id);
+	assert!(stored(&mut app, HOUSE).is_some());
+	settle(&mut app);
+	assert_eq!(loaded(&mut app), [HOUSE, DOOR]);
+	request_nodes(&mut app, &[]);
+	settle(&mut app);
+	assert_eq!(loaded(&mut app), []);
+}
+
+#[test]
+fn diffs_are_passed_when_another_reader_cancels() {
+	let mut app = app();
+	app.register_component_as::<dyn simple_api::RequesterAPI<SceneNodeData>, Reader>();
+	let [reader, other] = [(); 2].map(|_| app.world_mut().spawn(Reader::default()).id());
+	read(&mut app, reader, TREE, DirtyState::UpToDate);
+	settle(&mut app);
+	source(&mut app).change(TREE, SceneNodeDiff::Transform(Transform::from_xyz(170.0, 0.0, 0.0)));
+	app.update();
+	read(&mut app, reader, TREE, DirtyState::UpToDate);
+	let param_id = read(&mut app, other, TREE, DirtyState::UpToDate);
+	cancel_read(&mut app, other, param_id);
+	settle(&mut app);
+	assert_eq!(stored(&mut app, TREE).unwrap().0, DirtyState::UpToDate);
+}
+
+#[test]
+fn nodes_can_be_read_without_loading_them() {
+	let mut app = app();
+	app.register_component_as::<dyn simple_api::RequesterAPI<SceneNodeData>, Reader>();
+	let reader = app.world_mut().spawn(Reader::default()).id();
+	let param_id = read(&mut app, reader, TREE, DirtyState::UpToDate);
+	settle(&mut app);
+	let tree = Some((DirtyState::UpToDate, Some(entry(None, 150.0, 5, false))));
+	assert_eq!((stored(&mut app, TREE), loaded(&mut app)), (tree, vec![]));
+	// It is moved into the world and back, without asking the source again
+	source(&mut app).slow = [TREE].into();
+	assert_eq!((load(&mut app, &[(150, 5, 0)]), stored(&mut app, TREE)), (vec![TREE], tree));
+	assert_eq!((load(&mut app, &[]), stored(&mut app, TREE)), (vec![], tree));
+	cancel_read(&mut app, reader, param_id);
+	assert_eq!(stored(&mut app, TREE), None);
+	assert!(!source(&mut app).readers.contains(TREE));
+}
+
+/// Remembers everything that was ever listed.
+#[derive(Component, Default)]
+struct ListReader(HashSet<SceneNodeId>);
+
+impl streaming_api::SimpleRequesterAPI<SceneNodesData> for ListReader {
+	fn push(&mut self, pushes: &mut Vec<streaming_api::PushArgs<SceneNodesData>>) { self.0.extend(pushes.drain(..).map(|push| push.data)); }
+	fn finish(&mut self, _: &[streaming_api::FinishArgs]) {}
+	fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<'_, SceneNodesData>]) {
+		self.0.extend(dirtied.iter().filter_map(|dirtied| if let Some(SceneNodesDiff::Added(id)) = dirtied.diff { Some(id) } else { None }));
+	}
+}
+
+#[test]
+fn unloaded_nodes_are_not_listed_until_they_are_split() {
+	let mut app = app();
+	app.register_component_as::<dyn streaming_api::RequesterAPI<SceneNodesData>, ListReader>();
+	load(&mut app, &[(0, 10, 0), (1000, 60, 40)]);
+	source(&mut app).slow_children = true;
+	let reader = app.world_mut().spawn(ListReader::default()).id();
+	app.world_mut().run_system_once(move |mut requester: streaming_api::Requester<SceneNodesData>| {
+		let params = SceneNodeRequest { region: NonZeroRegion::new(IVec3::ZERO, UVec3::splat(10)).unwrap(), max_size: 0 };
+		requester.request(reader, &[streaming_api::StorageRequestArgs { params: &params, allowed_tick: DirtyState::UpToDate }]);
+	}).unwrap();
+	store(&mut app).set_transform(PLANET, Transform::IDENTITY);
+	settle(&mut app);
+	source(&mut app).slow_children = false;
+	settle(&mut app);
+	assert_eq!(loaded(&mut app), [PLANET, CITY, TOWER]);
+	assert!(!app.world().get::<ListReader>(reader).unwrap().0.contains(&SURFACE));
+}
+
 #[test]
 fn readers_do_not_disturb_each_other() {
 	let mut app = app();
@@ -603,9 +834,7 @@ fn readers_do_not_disturb_each_other() {
 	source(&mut app).diffs.push((TREE, None));
 	settle(&mut app);
 	let param_id = read(&mut app, other, TREE, DirtyState::UpToDate);
-	app.world_mut().run_system_once(move |mut requester: simple_api::Requester<SceneNodeData>| {
-		requester.cancel(other, &[simple_api::CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None }]);
-	}).unwrap();
+	cancel_read(&mut app, other, param_id);
 	source(&mut app).diffs.push((TREE, None));
 	settle(&mut app);
 	assert_eq!(app.world().get::<Reader>(reader).unwrap().dirtied, 2);
@@ -628,7 +857,7 @@ fn only_diffs_that_were_applied_are_dropped() {
 	app.update();
 	read(&mut app, reader, TREE, DirtyState::Dirty { tick });
 	settle(&mut app);
-	let (dirty_state, tree) = app.world().resource::<Storage<SceneNodeData>>().get(&TREE).unwrap();
+	let (dirty_state, tree) = stored(&mut app, TREE).unwrap();
 	assert_eq!((dirty_state, tree.unwrap().transform.translation.x), (DirtyState::Dirty { tick }, 152.0));
 }
 
@@ -650,6 +879,10 @@ fn edit_randomly(seed: u64) {
 		(random % max) as usize
 	};
 	let mut app = app();
+	app.register_component_as::<dyn simple_api::RequesterAPI<SceneNodeData>, Reader>();
+	let reader = app.world_mut().spawn(Reader::default()).id();
+	let mut read_params: HashMap<SceneNodeId, ParamId> = HashMap::new();
+	let mut other_loaders: Vec<(Entity, (i32, u32, u32))> = Vec::new();
 	let mut scene = source(&mut app).entries.clone();
 	scene.retain(|id, _| LOADED.contains(id));
 	for step in 0..25 {
@@ -677,9 +910,25 @@ fn edit_randomly(seed: u64) {
 			}
 		}
 		source(&mut app).slow = (0..next(3)).map(|_| LOADED[next(7)]).collect();
+		if next(3) == 0 {
+			let id = LOADED[next(7)];
+			let param_id = read(&mut app, reader, id, DirtyState::UpToDate);
+			read_params.insert(id, param_id);
+		} else if next(3) == 0 {
+			let cancels: Vec<_> = read_params.drain().map(|(_, param_id)| simple_api::CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None }).collect();
+			app.world_mut().run_system_once(move |mut requester: simple_api::Requester<SceneNodeData>| requester.cancel(reader, &cancels)).unwrap();
+		}
 		if next(3) == 0 { continue; }
-		let requests: Vec<_> = (0..=next(3)).map(|_| (next(1300) as i32, 1 + next(400) as u32, [0, 0, 20, 45, 200][next(5)])).collect();
+		let mut random_request = || (next(1300) as i32, 1 + next(400) as u32, [0, 0, 20, 45, 200][next(5)]);
+		let mut requests: Vec<_> = (0..step % 4).map(|_| random_request()).collect();
 		request(&mut app, &requests);
+		if step % 3 == 0 {
+			let request = random_request();
+			other_loaders.push((spawn_other_loader(&mut app, request), request));
+		} else if next(3) == 0 && let Some((loader, _)) = other_loaders.pop() {
+			app.world_mut().despawn(loader);
+		}
+		requests.extend(other_loaders.iter().map(|&(_, request)| request));
 		for _ in 0..next(4) { app.update(); }
 		if next(2) == 0 { continue; }
 		source(&mut app).slow.clear();
@@ -710,8 +959,17 @@ fn edit_randomly(seed: u64) {
 			let entry = scene.get(&id).unwrap_or_else(|| panic!("{seed} {step} {id:?} was deleted"));
 			assert_eq!((parent(&app, id), x(&app, id)), (entry.parent.map(|parent| node(&app, parent).unwrap()), entry.transform.translation.x), "{seed} {step} {id:?}");
 			assert!(range.0 <= ranges[&id].0 && range.1 >= ranges[&id].1, "{seed} {step} {id:?} {range:?} {:?}", ranges[&id]);
-			let dirty_state = app.world().resource::<Storage<SceneNodeData>>().get(&id).map(|(dirty_state, _)| dirty_state);
+			let dirty_state = stored(&mut app, id).map(|(dirty_state, _)| dirty_state);
 			assert_eq!(dirty_state, Some(DirtyState::UpToDate), "{seed} {step} {id:?}");
+		}
+		let mut of_loaders: Vec<SceneNodeId> = app.world_mut().query::<&LoaderNodes>().iter(app.world()).flat_map(LoaderNodes::iter).collect();
+		of_loaders.sort_by_key(|id| id.0);
+		of_loaders.dedup();
+		assert_eq!(of_loaders, loaded(&mut app), "{seed} {step}");
+		for &id in read_params.keys().filter(|&&id| is_alive(&scene, id)) {
+			let Some((dirty_state, data)) = stored(&mut app, id) else { panic!("{seed} {step} {id:?} is requested") };
+			let data = data.map(|entry| (entry.parent, entry.transform));
+			assert!(dirty_state != DirtyState::UpToDate || data == Some((scene[&id].parent, scene[&id].transform)), "{seed} {step} {id:?} {data:?}");
 		}
 		for (id, &range) in &ranges {
 			let is_unloaded = unloaded.iter().any(|unloaded| unloaded.0 <= range.0 && unloaded.1 >= range.1);
@@ -749,7 +1007,7 @@ fn only_nodes_of_the_loader_that_wants_it_get_more_data() {
 	app.add_component_data::<Mass>().compute_simple::<Mass>().run(compute_mass);
 	load(&mut app, &[(0, 200, 0)]);
 	let region = NonZeroRegion::new(IVec3::ZERO, UVec3::splat(100)).unwrap();
-	let loader = app.world_mut().spawn((WantsMass, SceneLoader { requests: vec![SceneNodeRequest { region, max_size: 0 }] })).id();
+	let loader = app.world_mut().spawn((WantsMass, SceneLoader { requests: vec![SceneNodeRequest { region, max_size: 0 }], ..default() })).id();
 	settle(&mut app);
 	let nodes = |app: &App, loader| {
 		let mut nodes: Vec<_> = app.world().get::<LoaderNodes>(loader).unwrap().iter().collect();
