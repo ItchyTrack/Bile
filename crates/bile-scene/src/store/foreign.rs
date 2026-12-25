@@ -109,6 +109,10 @@ impl ForeignChildren {
 		self.requested.get(&id)?.children.as_deref()
 	}
 
+	pub fn param_id(&self, id: SceneNodeId) -> Option<ParamId> {
+		Some(self.requested.get(&id)?.param_id)
+	}
+
 	fn streaming(&mut self, stream_id: StreamId, param_id: ParamId) -> Option<&mut RequestedChildren> {
 		self.requested.get_mut(self.by_param.get(param_id)?).filter(|node| node.streaming && node.stream_id == stream_id)
 	}
