@@ -2,7 +2,8 @@ use bevy::prelude::*;
 use bile_math::NonZeroRegion;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::{NodeBounds, SceneNodeEntry, SceneNodeId};
+use crate::{NodeBounds, SceneNodeDiff, SceneNodeEntry, SceneNodeId};
+use super::Diffs;
 
 /// Groups the nodes that have the same parent by where they are, in a loose octree for each parent. Every group has an id,
 /// so that it can be shown as one unloaded node instead of the nodes in it.
@@ -110,7 +111,7 @@ impl NodeGroups {
 	}
 
 	/// Adds the node to its parent, or moves it.
-	pub fn place(&mut self, id: SceneNodeId, entry: &SceneNodeEntry) {
+	pub fn place(&mut self, id: SceneNodeId, entry: &SceneNodeEntry, diffs: &mut Diffs) {
 		let bounds = entry.bounds_in_parent();
 		let place = Place { key: GroupKey::new(entry.parent, bounds), bounds, unloaded: entry.unloaded };
 		let previous = self.places.insert(id, place);
@@ -118,31 +119,37 @@ impl NodeGroups {
 		self.groups.entry(place.key)
 			.or_insert_with(|| Group { id: SceneNodeId::new(), bounds, nodes: FxHashSet::default() })
 			.nodes.insert(id);
-		self.update(place.key);
+		self.update(place.key, diffs);
 		// Only now, so that the groups it stays in keep their ids
-		if let Some(previous) = previous && previous.key != place.key { self.take(id, previous.key); }
+		if let Some(previous) = previous && previous.key != place.key { self.take(id, previous.key, diffs); }
 	}
 
-	pub fn remove(&mut self, id: SceneNodeId) {
-		if let Some(place) = self.places.remove(&id) { self.take(id, place.key); }
+	pub fn remove(&mut self, id: SceneNodeId, diffs: &mut Diffs) {
+		if let Some(place) = self.places.remove(&id) { self.take(id, place.key, diffs); }
 	}
 
-	fn take(&mut self, id: SceneNodeId, key: GroupKey) {
+	fn take(&mut self, id: SceneNodeId, key: GroupKey, diffs: &mut Diffs) {
 		if let Some(group) = self.groups.get_mut(&key) { group.nodes.remove(&id); }
-		self.update(key);
+		self.update(key, diffs);
 	}
 
 	/// Fits the group and the larger ones around it to what is in them.
-	fn update(&mut self, key: GroupKey) {
+	fn update(&mut self, key: GroupKey, diffs: &mut Diffs) {
 		for key in std::iter::successors(Some(key), |key| key.larger()) {
 			let nodes = self.groups.get(&key).into_iter().flat_map(|group| &group.nodes).map(|id| self.places[id].bounds);
 			let bounds = nodes.chain(self.smaller(key).map(|key| self.groups[&key].bounds)).reduce(NodeBounds::union_region);
 			let Some(bounds) = bounds else {
-				if let Some(group) = self.groups.remove(&key) { self.keys.remove(&group.id); }
+				if let Some(group) = self.groups.remove(&key) {
+					self.keys.remove(&group.id);
+					diffs.push((group.id, None));
+				}
 				continue;
 			};
 			let group = self.groups.entry(key).or_insert_with(|| Group { id: SceneNodeId::new(), bounds, nodes: FxHashSet::default() });
-			group.bounds = bounds;
+			if group.bounds != bounds {
+				group.bounds = bounds;
+				diffs.push((group.id, Some(SceneNodeDiff::Bounds(bounds))));
+			}
 			self.keys.insert(group.id, key);
 		}
 	}

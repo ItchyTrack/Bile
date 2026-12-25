@@ -3,18 +3,15 @@ use bevy_trait_query::One;
 use bile_data::{
 	DirtyState, ParamId,
 	dyn_system_params::DynParam,
-	simple::{
-		api::{
-			DirtyDataArgs, DynRequesterParams, DynStorageFulfillerParams, PassDataArgs, RequesterAPI, StorageFulfillerAPI, StorageFulfillerParams,
-			StoragePassDataArgs,
-		},
-		diff::{StorageDiffFulfillerAPI, StorageDiffPassDataArgs},
+	simple::api::{
+		DirtyDataArgs, DynRequesterParams, DynStorageFulfillerParams, PassDataArgs, RequesterAPI, StorageFulfillerAPI, StorageFulfillerParams,
+		StoragePassDataArgs,
 	},
 };
 use smallvec::SmallVec;
 
 use crate::SceneNodeData;
-use super::{Entry, Location, SceneStorage, ownership::CompletedTransfer};
+use super::{Entry, Location, NodeQuery, SceneStorage, ownership::CompletedTransfer};
 
 pub(super) struct FulfillerSystemParams;
 
@@ -22,6 +19,7 @@ impl DynParam<StorageFulfillerParams<SceneNodeData>> for FulfillerSystemParams {
 	type Param = (
 		Query<'static, 'static, One<&'static mut dyn RequesterAPI<SceneNodeData>>>,
 		DynRequesterParams<'static, 'static, SceneNodeData>,
+		NodeQuery<'static, 'static>,
 	);
 }
 
@@ -51,7 +49,7 @@ impl SceneStorage {
 		if deliveries.is_empty() { return; }
 		deliveries.sort_unstable();
 		deliveries.dedup();
-		let (mut requesters, mut requester_params) = storage_params.get::<FulfillerSystemParams>();
+		let (mut requesters, mut requester_params, _) = storage_params.get::<FulfillerSystemParams>();
 		for chunk in deliveries.chunk_by(|a, b| a.0 == b.0) {
 			let Ok(mut requester) = requesters.get_mut(chunk[0].0) else { continue };
 			let mut args: SmallVec<[PassDataArgs<'_, SceneNodeData>; 8]> = SmallVec::new();
@@ -94,26 +92,33 @@ impl StorageFulfillerAPI<SceneNodeData> for SceneStorage {
 			{
 				entry.fulfillers.remove(&old_source);
 			}
-			self.diffs.rebase(param_id, dirty_state);
 			entry.deliver(param_id, dirty_state, &mut deliveries);
 		}
 		self.pass_deliveries(storage_params, deliveries);
 	}
 
 	fn dirty_data(&mut self, storage_params: &mut DynStorageFulfillerParams<SceneNodeData>, dirtied: &[DirtyDataArgs<'_, SceneNodeData>]) {
+		let (mut requesters, mut requester_params, nodes) = storage_params.get::<FulfillerSystemParams>();
 		let mut deliveries: SmallVec<[(Entity, usize); 8]> = SmallVec::new();
 		for (idx, &DirtyDataArgs { param_id, last_clean_tick, diff }) in dirtied.iter().enumerate() {
 			let Some(entry) = self.entries.get_mut(param_id) else { continue };
-			if let Some((_, stored, _)) = &mut entry.stored_data {
-				*stored = (*stored).min(DirtyState::Dirty { tick: last_clean_tick });
-				self.diffs.record_dirty(param_id, last_clean_tick, diff);
+			let data = entry.data(&nodes).flatten();
+			if let Some((location, dirty_state, _)) = &mut entry.stored_data {
+				match (data, diff) {
+					(Some(mut data), Some(&diff)) if *dirty_state == DirtyState::UpToDate => {
+						data.apply(diff);
+						*location = Location::Column(Some(data));
+						self.moved = true;
+					}
+					// Has to be requested again, a later diff would be for newer data
+					_ => *dirty_state = (*dirty_state).min(DirtyState::Dirty { tick: last_clean_tick }),
+				}
 				self.unsatisfied = true;
 			}
 			deliveries.extend(entry.requesters.iter().map(|(&requester, _)| (requester, idx)));
 		}
 		if deliveries.is_empty() { return; }
 		deliveries.sort_by_key(|(entity, _)| *entity);
-		let (mut requesters, mut requester_params) = storage_params.get::<FulfillerSystemParams>();
 		for chunk in deliveries.chunk_by(|a, b| a.0 == b.0) {
 			let Ok(mut requester) = requesters.get_mut(chunk[0].0) else { continue };
 			let args: SmallVec<[DirtyDataArgs<'_, SceneNodeData>; 8]> = chunk.iter()
@@ -121,24 +126,5 @@ impl StorageFulfillerAPI<SceneNodeData> for SceneStorage {
 				.collect();
 			requester.dirty_data(&mut requester_params, &args);
 		}
-	}
-}
-
-impl StorageDiffFulfillerAPI<SceneNodeData> for SceneStorage {
-	fn pass_diff_data(
-		&mut self,
-		storage_params: &mut DynStorageFulfillerParams<SceneNodeData>,
-		fulfiller: Entity,
-		passes: &mut Vec<StorageDiffPassDataArgs<SceneNodeData>>,
-	) {
-		let mut deliveries = Deliveries::new();
-		for StorageDiffPassDataArgs { param_id, last_applied_tick, data } in passes.drain(..) {
-			let Some(entry) = self.entries.get_mut(param_id) else { continue };
-			let Some((location, stored, _)) = &mut entry.stored_data else { continue };
-			let Some(dirty_state) = self.diffs.accept_pass(fulfiller, param_id, last_applied_tick, *stored) else { continue };
-			(*location, *stored) = (Location::Column(data), dirty_state);
-			entry.deliver(param_id, dirty_state, &mut deliveries);
-		}
-		self.pass_deliveries(storage_params, deliveries);
 	}
 }

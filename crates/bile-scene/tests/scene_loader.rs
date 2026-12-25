@@ -760,6 +760,25 @@ fn parents_stay_when_nothing_else_reads_them() {
 }
 
 #[test]
+fn readers_know_when_an_unloaded_node_is_gone() {
+	let mut app = app();
+	app.register_component_as::<dyn simple_api::RequesterAPI<SceneNodeData>, Reader>();
+	store(&mut app).set_transform(HOUSE, Transform::from_xyz(300.0, 0.0, 0.0));
+	store(&mut app).set_transform(TREE, Transform::from_xyz(350.0, 0.0, 0.0));
+	settle(&mut app);
+	let unloaded = load(&mut app, &[(200, 200, 60)]);
+	let &[group] = &unloaded[..] else { panic!("{unloaded:?}") };
+	let reader = app.world_mut().spawn(Reader::default()).id();
+	read(&mut app, reader, group, DirtyState::UpToDate);
+	store(&mut app).delete(HOUSE);
+	store(&mut app).delete(TREE);
+	settle(&mut app);
+	read(&mut app, reader, group, DirtyState::UpToDate);
+	settle(&mut app);
+	assert_eq!(stored(&mut app, group), Some((DirtyState::UpToDate, None)));
+}
+
+#[test]
 fn diffs_are_passed_when_another_reader_cancels() {
 	let mut app = app();
 	app.register_component_as::<dyn simple_api::RequesterAPI<SceneNodeData>, Reader>();

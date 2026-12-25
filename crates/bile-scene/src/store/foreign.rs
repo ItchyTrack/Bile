@@ -2,10 +2,13 @@ use bevy::prelude::*;
 use bile_data::{
 	DirtyState, IdMap, ParamId, StateTick,
 	simple::api::{CancelArgs, DirtyDataArgs, PassDataArgs, Requester, SimpleRequesterAPI, StorageRequestArgs},
+	streaming::api::{self as streaming_api, StreamId},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::{SceneNodeData, SceneNodeId, source::as_of_now};
+use crate::{SceneChildrenData, SceneNodeData, SceneNodeId, SceneNodesDiff, source::as_of_now};
+
+// ============================ Nodes ============================
 
 /// The requests of the store for nodes of other sources. The data is only in the [`SceneStorage`](crate::SceneStorage).
 #[derive(Component, Default)]
@@ -77,5 +80,103 @@ pub(super) fn request_foreign_nodes(store: Single<(Entity, &mut ForeignNodes)>, 
 		let stale = answer.is_some_and(|(_, dirty_state)| dirty_state != DirtyState::UpToDate);
 		requested.insert(id, ForeignNode { param_id, known: was_known || answer.is_some(), waiting: answer.is_none(), stale });
 		*changed |= answer.is_some();
+	}
+}
+
+// ============================ Children ============================
+
+/// The requests of the store for what is in the nodes of other sources.
+#[derive(Component, Default)]
+pub(super) struct ForeignChildren {
+	pub wanted: FxHashSet<SceneNodeId>,
+	pub changed: bool, // if a node has other children, set back by the store
+	requested: FxHashMap<SceneNodeId, RequestedChildren>,
+	by_param: IdMap<ParamId, SceneNodeId>,
+}
+
+struct RequestedChildren {
+	param_id: ParamId,
+	stream_id: StreamId,
+	children: Option<Vec<SceneNodeId>>, // None if it is not known
+	incoming: Vec<SceneNodeId>, // are the children when the stream is finished
+	streaming: bool,
+	stale: bool,
+}
+
+impl ForeignChildren {
+	/// `None` if it was not answered yet, or has to be answered again.
+	pub fn get(&self, id: SceneNodeId) -> Option<&[SceneNodeId]> {
+		self.requested.get(&id)?.children.as_deref()
+	}
+
+	fn streaming(&mut self, stream_id: StreamId, param_id: ParamId) -> Option<&mut RequestedChildren> {
+		self.requested.get_mut(self.by_param.get(param_id)?).filter(|node| node.streaming && node.stream_id == stream_id)
+	}
+}
+
+impl streaming_api::SimpleRequesterAPI<SceneChildrenData> for ForeignChildren {
+	fn push(&mut self, pushes: &mut Vec<streaming_api::PushArgs<SceneChildrenData>>) {
+		for streaming_api::PushArgs { stream_id, param_id, dirty_state, data: child } in pushes.drain(..) {
+			let Some(node) = self.streaming(stream_id, param_id) else { continue };
+			node.incoming.push(child);
+			node.stale |= dirty_state != DirtyState::UpToDate;
+		}
+	}
+
+	fn finish(&mut self, finishes: &[streaming_api::FinishArgs]) {
+		for &streaming_api::FinishArgs { stream_id, param_id } in finishes {
+			let Some(node) = self.streaming(stream_id, param_id) else { continue };
+			node.streaming = false;
+			let incoming = std::mem::take(&mut node.incoming);
+			if node.stale { continue; } // is requested again
+			node.children = Some(incoming);
+			self.changed = true;
+		}
+	}
+
+	fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<'_, SceneChildrenData>]) {
+		for &streaming_api::DirtyDataArgs { param_id, diff, .. } in dirtied {
+			let Some(node) = self.by_param.get(param_id).and_then(|id| self.requested.get_mut(id)) else { continue };
+			node.stale |= node.streaming || diff.is_none(); // the stream can be from before or after the diff
+			let Some(children) = &mut node.children else { continue };
+			match diff {
+				Some(&SceneNodesDiff::Added(id)) => children.push(id),
+				Some(&SceneNodesDiff::Removed(id)) => {
+					if let Some(index) = children.iter().position(|&child| child == id) { children.swap_remove(index); }
+				}
+				None => node.children = None,
+			}
+			self.changed = true;
+		}
+	}
+}
+
+pub(super) fn cancel_foreign_children(store: Single<(Entity, &mut ForeignChildren)>, mut requester: streaming_api::Requester<SceneChildrenData>) {
+	let (store, mut foreign) = store.into_inner();
+	let ForeignChildren { wanted, requested, by_param, .. } = &mut *foreign;
+	let mut cancels = Vec::new();
+	requested.retain(|id, node| {
+		let is_wanted = wanted.contains(id);
+		// A stale one is requested again
+		if !is_wanted || (node.stale && !node.streaming) {
+			by_param.remove(node.param_id);
+			cancels.push(streaming_api::CancelArgs { param_id: node.param_id, latest: DirtyState::UpToDate, oldest: None });
+		}
+		is_wanted
+	});
+	if !cancels.is_empty() { requester.cancel(store, &cancels); }
+}
+
+pub(super) fn request_foreign_children(store: Single<(Entity, &mut ForeignChildren)>, mut requester: streaming_api::Requester<SceneChildrenData>) {
+	let (store, mut foreign) = store.into_inner();
+	let ForeignChildren { wanted, requested, by_param, .. } = &mut *foreign;
+	let missing: Vec<SceneNodeId> = wanted.iter().copied().filter(|id| requested.get(id).is_none_or(|node| node.stale && !node.streaming)).collect();
+	if missing.is_empty() { return; }
+	let requests: Vec<_> = missing.iter().map(|id| streaming_api::StorageRequestArgs { params: id, allowed_tick: DirtyState::UpToDate }).collect();
+	let streams = requester.request(store, &requests);
+	for (id, (stream_id, param_id)) in missing.into_iter().zip(streams) {
+		by_param.insert(param_id, id);
+		let children = requested.remove(&id).and_then(|node| node.children);
+		requested.insert(id, RequestedChildren { param_id, stream_id, children, incoming: Vec::new(), streaming: true, stale: false });
 	}
 }

@@ -60,11 +60,6 @@ impl DataType for SceneChildrenData {
 	type Diff = SceneNodesDiff;
 }
 
-/// Data that is a list of nodes.
-pub trait SceneNodeList: DataType<Data = SceneNodeId, Diff = SceneNodesDiff> {}
-
-impl<T: DataType<Data = SceneNodeId, Diff = SceneNodesDiff>> SceneNodeList for T {}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SceneNodesDiff {
 	Added(SceneNodeId),
@@ -133,25 +128,25 @@ pub(crate) fn as_of_now(tick: &StateTick) -> DirtyState {
 // ============================ Listing ============================
 
 /// The requests for lists of nodes that a source got, and what it lists for them.
-pub struct NodeListings<T: SceneNodeList> {
+pub struct NodeListings<T: DataType<Data = SceneNodeId, Diff = SceneNodesDiff>> {
 	listings: FxHashMap<ParamId, Listing<T>>,
 	changed: bool, // since the last update
 }
 
-struct Listing<T: SceneNodeList> {
+struct Listing<T: DataType<Data = SceneNodeId, Diff = SceneNodesDiff>> {
 	params: T::Params,
 	allowed_ticks: BTreeSet<DirtyState>, // of the requests that were not canceled
 	unanswered: Vec<(StreamId, DirtyState)>,
 	listed: Option<FxHashSet<SceneNodeId>>, // None if it is not known
 }
 
-impl<T: SceneNodeList> Default for NodeListings<T> {
+impl<T: DataType<Data = SceneNodeId, Diff = SceneNodesDiff>> Default for NodeListings<T> {
 	fn default() -> Self {
 		Self { listings: FxHashMap::default(), changed: false }
 	}
 }
 
-impl<T: SceneNodeList> NodeListings<T> {
+impl<T: DataType<Data = SceneNodeId, Diff = SceneNodesDiff>> NodeListings<T> {
 	pub fn request(&mut self, requests: &[RequestArgs<T>]) {
 		self.changed = true;
 		for RequestArgs { stream_id, param_id, params, allowed_tick } in requests {
@@ -287,6 +282,11 @@ impl NodeReaders {
 	/// If something uses or waits for the data that this source has.
 	pub fn contains(&self, id: SceneNodeId) -> bool {
 		self.readers.get(&id).is_some_and(|reader| !reader.given)
+	}
+
+	/// The param that a diff of the node is for, if something has or waits for its data.
+	pub fn param_id(&self, id: SceneNodeId) -> Option<ParamId> {
+		self.readers.get(&id).map(|reader| reader.param_id)
 	}
 
 	pub fn iter(&self) -> impl Iterator<Item = (SceneNodeId, ParamId)> {
