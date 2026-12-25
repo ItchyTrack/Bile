@@ -14,7 +14,6 @@ use bile_data::{
 	},
 	streaming::{
 		api as streaming_api,
-		gather::{self, BileRegisterGather, ProducingNodeAPI},
 		storage::BileAddStreamingStorage,
 	},
 };
@@ -140,38 +139,6 @@ impl DataType for NodeBoundsData {
 
 impl ComponentData for NodeBoundsData {
 	type Component = NodeBounds;
-}
-
-#[derive(Component, Default)]
-struct EmptyNodeBoundsProducer {
-	pending: Vec<(streaming_api::StreamId, ParamId, DirtyState)>,
-}
-
-impl ProducingNodeAPI<NodeBoundsParts> for EmptyNodeBoundsProducer {
-	fn request(&mut self, requests: &[streaming_api::RequestArgs<NodeBoundsParts>]) {
-		for req in requests {
-			self.pending.push((req.stream_id, req.param_id, req.allowed_tick));
-		}
-	}
-
-	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
-		for cancel in cancels {
-			self.pending.retain(|&(_, pending_param_id, allowed)| pending_param_id != cancel.param_id || !in_cancel_range(allowed, cancel.latest, cancel.oldest));
-		}
-	}
-}
-
-fn pass_empty_node_bounds_parts(
-	producer: Single<(Entity, &mut EmptyNodeBoundsProducer)>,
-	mut passer: gather::DataPasser<NodeBoundsParts>,
-) {
-	let (entity, mut producer) = producer.into_inner();
-	let pending = std::mem::take(&mut producer.pending);
-	if pending.is_empty() { return; }
-	let finishes: SmallVec<[streaming_api::StreamId; 8]> = pending.iter()
-		.map(|&(stream_id, _, _)| stream_id)
-		.collect();
-	passer.finish(entity, &finishes);
 }
 
 struct PartGathering {
@@ -493,7 +460,6 @@ impl Plugin for SceneNodePlugin {
 			.add_observer(on_remove_scene_node_id)
 			.add_streaming_storage::<NodeBoundsParts>()
 			.add_component_data::<NodeBoundsData>()
-			.register_producer_gather::<NodeBoundsParts, EmptyNodeBoundsProducer>()
 			.register_component_as::<dyn simple_api::FulfillerAPI<NodeBoundsData>, LeafNodeBoundsMerger>()
 			.register_component_as::<dyn streaming_api::RequesterAPI<NodeBoundsParts>, LeafNodeBoundsMerger>()
 			.register_diff_applier::<NodeBoundsData, LeafNodeBoundsMerger>()
@@ -504,13 +470,11 @@ impl Plugin for SceneNodePlugin {
 				(
 					update_leaf_bounds_wants.in_set(BileDataSystemSet::PropagateDirty),
 					restart_stale_leaf_bounds.in_set(BileDataSystemSet::Request),
-					pass_empty_node_bounds_parts.in_set(BileDataSystemSet::PassData),
 					pass_diff_bounds.in_set(BileDataSystemSet::PassData),
 					update_scene_bvhs.in_set(BileDataSystemSet::UpdateStateTick),
 				),
 			);
 
-		app.world_mut().spawn((Name::new("EmptyNodeBoundsProducer"), EmptyNodeBoundsProducer::default()));
 		let merger = app.world_mut().spawn(Name::new("LeafNodeBoundsMerger")).id();
 		app.world_mut().entity_mut(merger).insert(LeafNodeBoundsMerger::new(merger));
 	}
