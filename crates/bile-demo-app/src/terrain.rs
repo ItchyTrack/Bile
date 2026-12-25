@@ -12,7 +12,7 @@ use bile_data::{
 	async_compute::{Before, BileAddAsyncComputeSimple, MainThread, Params, Simple, SimpleSender},
 };
 use bile_math::NonZeroRegion;
-use bile_scene::NodeBounds;
+use bile_scene::{NodeBounds, SceneNodeAllocator};
 use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, RegisterTileClass, TileKey};
 
 use crate::{MainRenderingLoader, heightmap::{Heightmap, Heights}};
@@ -131,6 +131,7 @@ fn decide_terrain_components(
 fn spawn_terrain(
 	mut commands: Commands,
 	mut materials: ResMut<Assets<StandardMaterial>>,
+	mut allocator: ResMut<SceneNodeAllocator>,
 ) {
 	let lod_materials = (0..8)
 		.map(|lod| materials.add(StandardMaterial { base_color: lod_color(lod), perceptual_roughness: 0.9, ..default() }))
@@ -143,6 +144,7 @@ fn spawn_terrain(
 	).unwrap();
 	commands.spawn((
 		Name::new("Terrain"),
+		allocator.alloc(),
 		Transform::default(),
 		Visibility::default(),
 		NodeBounds::new(bounds),

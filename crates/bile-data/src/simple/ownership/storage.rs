@@ -132,7 +132,9 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 				self.entries.insert(param_id, Entry::default());
 			}
 			out.push((param_id, None));
-			if self.transfers.contains(param_id) || self.completed_transfers.contains(param_id) {
+			if (self.transfers.contains(param_id) || self.completed_transfers.contains(param_id))
+				&& !self.entries.get(param_id).is_some_and(|e| e.stored_data.as_ref().is_some_and(|&(_, dirty_state, _)| dirty_state >= request.allowed_tick))
+			{
 				transfer_probe_indices.push(idx);
 				transfer_probe_reqs.push(CostArgs {
 					param_id,
@@ -166,6 +168,23 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		for (idx, request) in requests.iter().enumerate() {
 			let param_id = out[idx].0;
 			let entry = self.entries.get_mut(param_id).expect("param_id must be allocated");
+			if let Some((data, dirty_state, _)) = &entry.stored_data && *dirty_state >= request.allowed_tick {
+				let dirty_state = *dirty_state;
+				let data = data.clone();
+				if let Some((waiting, usage)) = entry.requesters.get_mut(&requester) {
+					let count = waiting.partition_point(|&w| w <= dirty_state);
+					let mut wanted = request.allowed_tick;
+					if count > 0 {
+						wanted = wanted.max(waiting[count - 1]);
+						waiting.drain(..count);
+					}
+					*usage = Some(usage.map_or(wanted, |u| u.max(wanted)));
+				} else {
+					entry.requesters.insert(requester, (SmallVec::new(), Some(request.allowed_tick)));
+				}
+				out[idx].1 = Some((data, dirty_state));
+				continue;
+			}
 			if blocked_during_transfer[idx] {
 				if let Some(transfer) = self.transfers.get_mut(param_id) {
 					if !transfer.waiting.contains(&request.allowed_tick) {
@@ -183,23 +202,6 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 				} else {
 					entry.requesters.insert(requester, (smallvec::smallvec![request.allowed_tick], None));
 				}
-				continue;
-			}
-			if let Some((data, dirty_state, _)) = &entry.stored_data && *dirty_state >= request.allowed_tick {
-				let dirty_state = *dirty_state;
-				let data = data.clone();
-				if let Some((waiting, usage)) = entry.requesters.get_mut(&requester) {
-					let count = waiting.partition_point(|&w| w <= dirty_state);
-					let mut wanted = request.allowed_tick;
-					if count > 0 {
-						wanted = wanted.max(waiting[count - 1]);
-						waiting.drain(..count);
-					}
-					*usage = Some(usage.map_or(wanted, |u| u.max(wanted)));
-				} else {
-					entry.requesters.insert(requester, (SmallVec::new(), Some(request.allowed_tick)));
-				}
-				out[idx].1 = Some((data, dirty_state));
 				continue;
 			}
 			if let Some((waiting, _)) = entry.requesters.get_mut(&requester) {
@@ -319,11 +321,17 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 					if entry.requesters.is_empty() {
 						let fulfillers = std::mem::take(&mut entry.fulfillers);
 						self.diffs.clear_param(param_id);
-						entry.stored_data = None;
-						cancel_grouped.extend(
-							fulfillers.into_iter()
-								.map(|(fulfiller, _)| (fulfiller, param_id, DirtyState::UpToDate, None)),
-						);
+						let source = entry.stored_data.take().map(|(_, _, source)| source);
+						let mut sent_source = false;
+						for (fulfiller, _) in fulfillers {
+							sent_source |= source == Some(fulfiller);
+							cancel_grouped.push((fulfiller, param_id, DirtyState::UpToDate, None));
+						}
+						// What it still has to pass is for the transfer then
+						let is_transferring = |source| self.transfers.get(param_id).is_some_and(|transfer| transfer.from == source);
+						if let Some(source) = source && !sent_source && !is_transferring(source) {
+							cancel_grouped.push((source, param_id, DirtyState::UpToDate, None));
+						}
 					} else {
 						let Entry { requesters, fulfillers, stored_data, .. } = entry;
 						let source = stored_data.as_ref().map(|&(_, dirty_state, source)| (dirty_state, source));
@@ -569,6 +577,12 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 			let mut maybe_unused: SmallVec<[ParamId; 8]> = SmallVec::new();
 			for (param_id, item) in completed_now {
 				let params = self.params.get(param_id).cloned().expect("ParamId must be allocated during transfer");
+				let gain_param_id = self.entries.get_mut(param_id).and_then(|entry| {
+					if let Some((_, _, source)) = &mut entry.stored_data {
+						*source = item.to;
+					}
+					(!entry.requesters.is_empty()).then_some(param_id)
+				});
 				for allowed_tick in item.waiting {
 					waiting.push((item.to, RequestArgs {
 						param_id,
@@ -577,6 +591,7 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 					}));
 				}
 				gains.push((item.to, GainOwnershipArgs {
+					param_id: gain_param_id,
 					params,
 					dirty_state: item.dirty_state,
 					data: Some(item.data),
@@ -640,6 +655,7 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 				if !self.entries.get(param_id).is_some_and(|e| !e.requesters.is_empty())
 					&& !self.transfers.contains(param_id)
 					&& !self.completed_transfers.contains(param_id)
+					&& !taken.iter().any(|&(id, _)| id == param_id)
 				{
 					self.params.remove(param_id);
 					self.entries.remove(param_id);
@@ -665,10 +681,6 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 				lose_batches.push((previous_to, params.clone()));
 				let mut waiting = std::mem::take(&mut transfer.waiting);
 				if let Some(entry) = self.entries.get_mut(param_id) {
-					if entry.stored_data.as_ref().is_some_and(|&(_, _, source)| source == previous_to) {
-						entry.stored_data = None;
-						self.diffs.clear_param(param_id);
-					}
 					entry.fulfillers.remove(&previous_to);
 					for (_, (req_waiting, _)) in entry.requesters.iter() {
 						for &dirty_state in req_waiting {
@@ -704,13 +716,14 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 			}
 
 			for ((to, param_id, params), best) in probe_items.into_iter().zip(best_from) {
-				if let Some(entry) = self.entries.get_mut(param_id) {
-					entry.stored_data = None;
-					self.diffs.clear_param(param_id);
-				}
 				let Some((_, from)) = best else {
 					let mut waiting: Vec<DirtyState> = Vec::new();
+					let mut gain_param_id = None;
 					if let Some(entry) = self.entries.get_mut(param_id) {
+						if let Some((_, _, source)) = &mut entry.stored_data {
+							*source = to;
+						}
+						gain_param_id = (!entry.requesters.is_empty()).then_some(param_id);
 						for (_, (req_waiting, _)) in entry.requesters.iter() {
 							for &dirty_state in req_waiting {
 								let in_flight = entry.fulfillers.iter().any(|(_, passed_on)| passed_on.contains(&dirty_state));
@@ -721,6 +734,7 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 						}
 					}
 					gain_batches.push((to, GainOwnershipArgs {
+						param_id: gain_param_id,
 						params: params.clone(),
 						dirty_state: DirtyState::UpToDate,
 						data: None,
@@ -735,10 +749,6 @@ impl<DT: DataType> StorageOwnershipAPI<DT> for Storage<DT> {
 				let mut had_older = false;
 				let mut to_rerequest: Vec<DirtyState> = Vec::new();
 				if let Some(entry) = self.entries.get_mut(param_id) {
-					if entry.stored_data.as_ref().is_some_and(|&(_, _, source)| source == from) {
-						entry.stored_data = None;
-						self.diffs.clear_param(param_id);
-					}
 					let removed = entry.fulfillers.remove(&from);
 					had_up_to_date = removed.as_ref().is_some_and(|passed_on| passed_on.contains(&DirtyState::UpToDate));
 					had_older = removed.as_ref().is_some_and(|passed_on| passed_on.iter().any(|&s| s != DirtyState::UpToDate));
@@ -937,6 +947,12 @@ pub(super) fn finish_transfers<DT: DataType>(
 	let mut maybe_unused: SmallVec<[ParamId; 8]> = SmallVec::new();
 	for (param_id, item) in completed {
 		let params = storage.params.get(param_id).cloned().expect("ParamId must be allocated during transfer");
+		let gain_param_id = storage.entries.get_mut(param_id).and_then(|entry| {
+			if let Some((_, _, source)) = &mut entry.stored_data {
+				*source = item.to;
+			}
+			(!entry.requesters.is_empty()).then_some(param_id)
+		});
 		for allowed_tick in item.waiting {
 			waiting.push((item.to, RequestArgs {
 				param_id,
@@ -945,6 +961,7 @@ pub(super) fn finish_transfers<DT: DataType>(
 			}));
 		}
 		gains.push((item.to, GainOwnershipArgs {
+			param_id: gain_param_id,
 			params,
 			dirty_state: item.dirty_state,
 			data: Some(item.data),

@@ -78,6 +78,13 @@ impl Region {
 		NonZeroRegion::from_min_end(min, end)
 	}
 
+	pub fn union(self, other: impl Into<Region>) -> Region {
+		let other = other.into();
+		let min = self.min.min(other.min);
+		let end = self.end().max(other.end());
+		Region::from_min_end(min, end).expect("union of regions has non-negative size on every axis")
+	}
+
 	pub fn translated(self, offset: IVec3) -> Self {
 		Self { min: self.min + offset, size: self.size }
 	}
@@ -152,6 +159,11 @@ impl NonZeroRegion {
 
 	pub fn intersection(self, other: impl Into<Region>) -> Option<NonZeroRegion> {
 		Region::from(self).intersection(other)
+	}
+
+	pub fn union(self, other: impl Into<Region>) -> NonZeroRegion {
+		let region = Region::from(self).union(other);
+		NonZeroRegion::try_from(region).expect("union with a nonzero region has positive size on every axis")
 	}
 
 	pub fn translated(self, offset: IVec3) -> Self {

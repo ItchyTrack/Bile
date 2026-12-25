@@ -1,7 +1,7 @@
 use bevy::{ecs::query::QueryFilter, ecs::system::SystemParam, prelude::*};
 use bile_math::aabb_of_transformed_aabb;
 
-use crate::{RootSceneBvh, SceneBvh, SceneNode};
+use crate::{RootSceneBvh, SceneBvh, SceneNodeId};
 
 pub fn invert_unit_transform(tf: &Transform) -> Option<Transform> {
 	if !tf.scale.abs_diff_eq(Vec3::ONE, 1e-5) { return None; }
@@ -39,15 +39,15 @@ where
 	NodeFilter: QueryFilter + 'static,
 {
 	root_bvh: Res<'w, RootSceneBvh>,
-	nodes: Query<'w, 's, (&'static Transform, Option<&'static ChildOf>, Option<&'static Children>, &'static SceneBvh), With<SceneNode>>,
-	matching: Query<'w, 's, (), (With<SceneNode>, NodeFilter)>,
+	nodes: Query<'w, 's, (&'static Transform, Option<&'static ChildOf>, Option<&'static Children>, &'static SceneBvh), With<SceneNodeId>>,
+	matching: Query<'w, 's, (), (With<SceneNodeId>, NodeFilter)>,
 }
 
 impl<'w, 's, NodeFilter> SceneQuery<'w, 's, NodeFilter>
 where
 	NodeFilter: QueryFilter + 'static,
 {
-	/// Composes `entity`'s world transform along its `SceneNode` ancestor chain.
+	/// Composes `entity`'s world transform along its `SceneNodeId` ancestor chain.
 	pub fn world_transform(&self, entity: Entity) -> Option<Transform> {
 		let (tf, mut parent, _, _) = self.nodes.get(entity).ok()?;
 		let mut world_tf = *tf;
@@ -79,7 +79,7 @@ where
 		None
 	}
 
-	/// Visits `entity` and all descendant `SceneNode`s matching `NodeFilter`,
+	/// Visits `entity` and all descendant scene nodes matching `NodeFilter`,
 	/// passing each node's entity and world transform composed from `root_tf`.
 	pub fn walk_subtree(&self, root: Entity, root_tf: Transform, mut visit: impl FnMut(Entity, Transform)) {
 		if self.nodes.get(root).is_ok() {
@@ -198,7 +198,7 @@ where
 		}
 	}
 
-	/// Visits every matching `SceneNode` whose bounds overlap the oriented box
+	/// Visits every matching scene node whose bounds overlap the oriented box
 	/// `(box_transform, local_bounds)`, transforming the box directly into each
 	/// node's local frame so rotated subtrees do not accumulate AABB bloat.
 	pub fn overlap_box(&self, box_transform: &Transform, local_bounds: (Vec3, Vec3), mut visit: impl FnMut(Entity, Transform)) {
@@ -210,7 +210,7 @@ where
 		}
 	}
 
-	/// Visits every matching `SceneNode` whose bounds overlap a world-space AABB.
+	/// Visits every matching scene node whose bounds overlap a world-space AABB.
 	pub fn overlap_aabb(&self, world_aabb: &(Vec3, Vec3), visit: impl FnMut(Entity, Transform)) {
 		self.overlap_box(&Transform::IDENTITY, *world_aabb, visit);
 	}

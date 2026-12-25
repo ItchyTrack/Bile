@@ -92,7 +92,7 @@ fn draw_regions(
 	}
 }
 
-fn region_transform(region: Region) -> Transform {
+pub fn region_transform(region: Region) -> Transform {
 	let size = region.size().as_vec3();
 	Transform::from_translation(region.min().as_vec3() + size / 2.0).with_scale(size)
 }
@@ -112,6 +112,7 @@ fn update_text(
 		text.0 = format!(
 			"desired {desired}  loaded {loaded}  pending {pending}{}\n\
 			[F] freeze regions  [G] show regions  [T] show pending tiles\n\
+			[R] push the rock or floating island in the middle of the screen  [X] delete it\n\
 			[Right mouse] look  [WASD QE] move  [Shift] fast  [Scroll] speed",
 			if settings.frozen { "  (frozen)" } else { "" },
 		);
