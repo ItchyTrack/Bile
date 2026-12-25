@@ -19,15 +19,11 @@ impl NodeBounds {
 		self.region = region;
 	}
 
-	pub fn union_region(a: NonZeroRegion, b: NonZeroRegion) -> NonZeroRegion {
-		NonZeroRegion::from_min_end(a.min().min(b.min()), a.end().max(b.end())).unwrap()
-	}
-
 	pub fn expand(&mut self, region: NonZeroRegion) -> bool {
 		if self.region.contains_region(region) {
 			return false;
 		}
-		self.region = Self::union_region(self.region, region);
+		self.region = self.region.union(region);
 		true
 	}
 

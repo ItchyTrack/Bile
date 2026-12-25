@@ -2,10 +2,11 @@ use bevy::prelude::*;
 use bevy_trait_query::RegisterExt;
 use bile_data::{
 	BileDataSchedule, BileDataSystemSet, DirtyState,
+	dyn_system_params::{DynParam, RegisterDynParam},
 	simple::{
 		api::{self as simple_api, SimpleFulfillerAPI},
 		ownership::{
-			api::{DataTransferer, GainOwnershipArgs, SimpleOwnershipFulfillerAPI, TransferArgs},
+			api::{DataTransferer, DynOwnershipFulfillerParams, GainOwnershipArgs, OwnershipFulfillerAPI, OwnershipFulfillerParams, TransferArgs},
 			storage::BileRegisterOwnershipFulfiller,
 		},
 	},
@@ -22,7 +23,7 @@ mod foreign;
 mod groups;
 
 use crate::{
-	NodeBounds, NodeListings, NodeReaders, SceneChildrenData, SceneLoaderPlugin, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeId,
+	NodeListings, NodeReaders, SceneChildrenData, SceneLoaderPlugin, SceneNodeAllocator, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeId,
 	SceneNodeRequest, SceneNodes, SceneNodesData,
 };
 use self::foreign::{ForeignChildren, ForeignNodes, cancel_foreign_children, cancel_foreign_nodes, request_foreign_children, request_foreign_nodes};
@@ -100,40 +101,40 @@ impl SceneStore {
 	}
 
 	/// Fits the bounds of the node and its ancestors to what is in them, and groups them by where they are.
-	fn update_bounds(&mut self, id: Option<SceneNodeId>) {
+	fn update_bounds(&mut self, id: Option<SceneNodeId>, allocator: &mut SceneNodeAllocator) {
 		let mut next = id;
 		while let Some(id) = next {
 			let Some(StoredNode { entry: Some(entry), own_bounds, owned }) = self.nodes.get_mut(&id) else { return };
-			let bounds = self.groups.bounds(id).map_or(*own_bounds, |children| NodeBounds::union_region(*own_bounds, children));
+			let bounds = self.groups.bounds(id).map_or(*own_bounds, |children| own_bounds.union(children));
 			if entry.bounds != bounds {
 				entry.bounds = bounds;
 				if *owned { self.diffs.push((id, Some(SceneNodeDiff::Bounds(bounds)))); }
 			}
-			self.groups.place(id, entry, &mut self.diffs);
+			self.groups.place(id, entry, &mut self.diffs, allocator);
 			next = entry.parent;
 		}
 	}
 
 	/// The `children` are all nodes that are directly in it, they stay with their source.
-	fn store(&mut self, id: SceneNodeId, entry: SceneNodeEntry, children: impl IntoIterator<Item = (SceneNodeId, SceneNodeEntry)>) {
+	fn store(&mut self, id: SceneNodeId, entry: SceneNodeEntry, children: impl IntoIterator<Item = (SceneNodeId, SceneNodeEntry)>, allocator: &mut SceneNodeAllocator) {
 		for (child, child_entry) in children {
 			let child_entry = self.nodes.get(&child).map_or(Some(child_entry), |node| node.entry);
 			let Some(child_entry) = child_entry.filter(|entry| entry.parent == Some(id)) else { continue };
-			self.groups.place(child, &child_entry, &mut self.diffs);
+			self.groups.place(child, &child_entry, &mut self.diffs, allocator);
 		}
 		self.nodes.insert(id, StoredNode { entry: Some(entry), own_bounds: entry.bounds, owned: false });
-		self.update_bounds(Some(id));
+		self.update_bounds(Some(id), allocator);
 	}
 
-	fn delete_node(&mut self, id: SceneNodeId) {
-		self.groups.remove(id, &mut self.diffs);
+	fn delete_node(&mut self, id: SceneNodeId, allocator: &mut SceneNodeAllocator) {
+		self.groups.remove(id, &mut self.diffs, allocator);
 		let Some(node) = self.nodes.get_mut(&id) else { return };
 		node.entry = None;
 		self.diffs.push((id, None));
-		for child in self.groups.children(id) { self.delete_node(child); }
+		for child in self.groups.children(id) { self.delete_node(child, allocator); }
 	}
 
-	fn apply(&mut self, id: SceneNodeId, edit: Edit) {
+	fn apply(&mut self, id: SceneNodeId, edit: Edit, allocator: &mut SceneNodeAllocator) {
 		let Some(StoredNode { entry: Some(entry), .. }) = self.nodes.get_mut(&id) else { return };
 		let previous_parent = entry.parent;
 		match edit {
@@ -145,23 +146,23 @@ impl SceneStore {
 				(entry.parent, entry.transform) = (parent, transform);
 				self.diffs.extend([(id, Some(SceneNodeDiff::Parent(parent))), (id, Some(SceneNodeDiff::Transform(transform)))]);
 			}
-			Edit::Delete => self.delete_node(id),
+			Edit::Delete => self.delete_node(id, allocator),
 		}
-		self.update_bounds(Some(id));
-		self.update_bounds(previous_parent);
+		self.update_bounds(Some(id), allocator);
+		self.update_bounds(previous_parent, allocator);
 	}
 
 	/// The children of other sources can still change, like when terrain under them is edited.
-	fn follow_children(&mut self, foreign: &ForeignNodes, scene: &SceneNodes) {
+	fn follow_children(&mut self, foreign: &ForeignNodes, scene: &SceneNodes, allocator: &mut SceneNodeAllocator) {
 		for id in foreign.iter_known() {
 			if self.nodes.contains_key(&id) { continue; }
 			let Some(Some(parent)) = self.groups.parent(id) else { continue };
 			let Some(data) = scene.data(id) else { continue };
 			match data.filter(|entry| entry.parent == Some(parent)) {
-				Some(entry) => self.groups.place(id, &entry, &mut self.diffs),
-				None => self.groups.remove(id, &mut self.diffs),
+				Some(entry) => self.groups.place(id, &entry, &mut self.diffs, allocator),
+				None => self.groups.remove(id, &mut self.diffs, allocator),
 			}
-			self.update_bounds(Some(parent));
+			self.update_bounds(Some(parent), allocator);
 		}
 	}
 }
@@ -338,15 +339,15 @@ impl SceneStore {
 
 fn apply_edits(
 	mut params: ParamSet<(
-		(Single<(Entity, &mut SceneStore, &mut ForeignNodes, &mut ForeignChildren)>, SceneNodes),
+		(Single<(Entity, &mut SceneStore, &mut ForeignNodes, &mut ForeignChildren)>, SceneNodes, ResMut<SceneNodeAllocator>),
 		DataTransferer<SceneNodeData>,
 	)>,
 ) {
-	let (store, scene) = params.p0();
+	let (store, scene, mut allocator) = params.p0();
 	let (store_entity, mut store, mut foreign, mut children) = store.into_inner();
 	let store = &mut *store;
 	if std::mem::take(&mut foreign.changed) {
-		store.follow_children(&foreign, &scene);
+		store.follow_children(&foreign, &scene, &mut allocator);
 		store.changed = true;
 	}
 	store.changed |= std::mem::take(&mut children.changed) | !store.edits.is_empty();
@@ -361,7 +362,7 @@ fn apply_edits(
 		let is_next = waiting.as_ref().is_some_and(|waiting| waiting.is_disjoint(&changes));
 		match preparation {
 			Preparation::Done if is_next => {
-				store.apply(id, edit);
+				store.apply(id, edit, &mut allocator);
 				continue;
 			}
 			Preparation::Impossible(reason) if is_next => {
@@ -372,7 +373,7 @@ fn apply_edits(
 			Preparation::Missing(missing) => {
 				for (id, entry) in missing {
 					let children = children.get(id).unwrap_or_default();
-					store.store(id, entry, children.iter().filter_map(|&child| Some((child, scene.data(child)??))));
+					store.store(id, entry, children.iter().filter_map(|&child| Some((child, scene.data(child)??))), &mut allocator);
 					transfers.push(TransferArgs { to: store_entity, params: id });
 				}
 			}
@@ -426,20 +427,28 @@ impl SimpleFulfillerAPI<SceneNodeData> for SceneStore {
 	}
 }
 
-impl SimpleOwnershipFulfillerAPI<SceneNodeData> for SceneStore {
-	fn lose_ownership(&mut self, params: &[&SceneNodeId]) {
+struct StoreOwnershipParams;
+
+impl DynParam<OwnershipFulfillerParams<SceneNodeData>> for StoreOwnershipParams {
+	type Param = ResMut<'static, SceneNodeAllocator>;
+}
+
+impl OwnershipFulfillerAPI<SceneNodeData> for SceneStore {
+	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<SceneNodeData>, params: &[&SceneNodeId]) {
+		let mut allocator = ownership_params.get::<StoreOwnershipParams>();
 		self.readers.give(params);
 		for &&id in params {
 			let Some(node) = self.nodes.remove(&id) else { continue };
 			self.given.insert(id, node.entry);
 			// The new source lists what is in it, and it too if it is not in a stored node
-			for child in self.groups.children(id) { self.groups.remove(child, &mut self.diffs); }
-			if self.groups.parent(id) == Some(None) { self.groups.remove(id, &mut self.diffs); }
+			for child in self.groups.children(id) { self.groups.remove(child, &mut self.diffs, &mut allocator); }
+			if self.groups.parent(id) == Some(None) { self.groups.remove(id, &mut self.diffs, &mut allocator); }
 		}
 		self.changed = true;
 	}
 
-	fn gain_ownership(&mut self, gains: &mut Vec<GainOwnershipArgs<SceneNodeData>>) {
+	fn gain_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<SceneNodeData>, gains: &mut Vec<GainOwnershipArgs<SceneNodeData>>) {
+		let mut allocator = ownership_params.get::<StoreOwnershipParams>();
 		for GainOwnershipArgs { param_id, params: id, data, .. } in gains.drain(..) {
 			self.given.remove(&id);
 			let node = self.nodes.get_mut(&id).expect("Nodes are only transferred to the store by its edits");
@@ -447,9 +456,9 @@ impl SimpleOwnershipFulfillerAPI<SceneNodeData> for SceneStore {
 			match data.flatten() {
 				Some(entry) => {
 					(node.entry, node.own_bounds) = (Some(entry), entry.bounds);
-					self.update_bounds(Some(id));
+					self.update_bounds(Some(id), &mut allocator);
 				}
-				None => self.delete_node(id),
+				None => self.delete_node(id, &mut allocator),
 			}
 			if let Some(param_id) = param_id { self.readers.gain(id, param_id); }
 		}
@@ -532,6 +541,7 @@ impl Plugin for SceneStorePlugin {
 		app.register_producer_gather::<SceneNodesData, SceneStore>()
 			.register_producer_gather::<SceneChildrenData, SceneStore>()
 			.register_ownership_fulfiller::<SceneNodeData, SceneStore>()
+			.register_dyn_param::<OwnershipFulfillerParams<SceneNodeData>, StoreOwnershipParams>()
 			.register_component_as::<dyn streaming_api::RequesterAPI<SceneChildrenData>, ForeignChildren>()
 			.register_component_as::<dyn simple_api::RequesterAPI<SceneNodeData>, ForeignNodes>()
 			.add_systems(BileDataSchedule, (
