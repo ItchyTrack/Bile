@@ -6,7 +6,7 @@ use bile_data::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::{SceneChildrenData, SceneNodeData, SceneNodeId, SceneNodesDiff, source::as_of_now};
+use crate::{SceneChildrenData, SceneNodeData, SceneNodeId, SceneNodesDiff, SceneStorage, source::as_of_now};
 
 // ============================ Nodes ============================
 
@@ -167,10 +167,16 @@ pub(super) fn cancel_foreign_children(store: Single<(Entity, &mut ForeignChildre
 	if !cancels.is_empty() { requester.cancel(store, &cancels); }
 }
 
-pub(super) fn request_foreign_children(store: Single<(Entity, &mut ForeignChildren)>, mut requester: streaming_api::Requester<SceneChildrenData>) {
+pub(super) fn request_foreign_children(
+	store: Single<(Entity, &mut ForeignChildren)>,
+	storage: Res<SceneStorage>,
+	mut requester: streaming_api::Requester<SceneChildrenData>,
+) {
 	let (store, mut foreign) = store.into_inner();
 	let ForeignChildren { wanted, requested, by_param, .. } = &mut *foreign;
-	let missing: Vec<SceneNodeId> = wanted.iter().copied().filter(|id| requested.get(id).is_none_or(|node| node.stale && !node.streaming)).collect();
+	let missing: Vec<SceneNodeId> = wanted.iter().copied()
+		.filter(|&id| requested.get(&id).is_none_or(|node| node.stale && !node.streaming) && !storage.is_transferred(id))
+		.collect();
 	if missing.is_empty() { return; }
 	let requests: Vec<_> = missing.iter().map(|id| streaming_api::StorageRequestArgs { params: id, allowed_tick: DirtyState::UpToDate }).collect();
 	let streams = requester.request(store, &requests);
