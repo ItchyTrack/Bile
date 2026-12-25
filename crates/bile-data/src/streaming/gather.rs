@@ -72,8 +72,7 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 		requests: &[CostArgs<'_, DT>],
 	) -> SmallVec<[Option<f32>; 4]> {
 		let _zone = span!("streaming::GatherFulfiller::cost");
-		let cost = (!fulfiller_params.get::<GatherSystemParams<DT>>().is_empty()).then_some(1.0);
-		smallvec::smallvec![cost; requests.len()]
+		smallvec::smallvec![Some(1.0); requests.len()]
 	}
 	fn request(
 		&mut self,
