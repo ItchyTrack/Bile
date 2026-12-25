@@ -1,10 +1,10 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::num::NonZeroU64;
 
 use bevy::prelude::*;
 use bevy_trait_query::RegisterExt;
 use bile_components::{AddComponentData, ComponentData, Want, WantCommands};
 use bile_data::{
-	BileDataPlugin, BileDataSchedule, BileDataSystemSet, DataType, DirtyState, IdMap, ParamId,
+	ArenaId, BileDataPlugin, BileDataSchedule, BileDataSystemSet, DataType, DirtyState, IdAllocator, IdMap, ParamId,
 	cancel_range::in_cancel_range,
 	dyn_system_params::{DynParam, RegisterDynParam},
 	simple::{
@@ -25,36 +25,56 @@ use smallvec::SmallVec;
 
 use crate::{DerivedNodeBounds, NodeBounds, RootSceneBvh, update_scene_bvhs};
 
-static NEXT_SCENE_NODE_ID: AtomicU64 = AtomicU64::new(1);
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[require(Transform, crate::SceneBvh)]
+pub struct SceneNodeId(NonZeroU64);
 
-#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct SceneNodeId(pub u64);
-
-impl SceneNodeId {
-	pub fn new() -> Self {
-		Self(NEXT_SCENE_NODE_ID.fetch_add(1, Ordering::Relaxed))
+impl ArenaId for SceneNodeId {
+	#[inline]
+	fn from_parts(index: u32, generation: u32) -> Self {
+		let gen_bits = generation.max(1) as u64;
+		Self(NonZeroU64::new((gen_bits << 32) | (index as u64)).expect("generation is non-zero"))
 	}
 
-	pub const fn from_raw(id: u64) -> Self {
-		Self(id)
+	#[inline]
+	fn index(self) -> usize {
+		(self.0.get() as u32) as usize
+	}
+
+	#[inline]
+	fn generation(self) -> u32 {
+		(self.0.get() >> 32) as u32
 	}
 }
 
-impl Default for SceneNodeId {
-	fn default() -> Self {
-		Self::new()
+#[derive(Resource, Default)]
+pub struct SceneNodeAllocator {
+	allocator: IdAllocator<SceneNodeId>,
+}
+
+impl SceneNodeAllocator {
+	pub fn alloc(&mut self) -> SceneNodeId {
+		self.allocator.alloc()
+	}
+
+	pub fn free(&mut self, id: SceneNodeId) -> bool {
+		self.allocator.free(id)
+	}
+
+	pub fn is_alive(&self, id: SceneNodeId) -> bool {
+		self.allocator.is_alive(id)
 	}
 }
 
-#[derive(Resource, Default, Debug)]
+#[derive(Resource, Default)]
 pub struct SceneNodeIndex {
-	by_id: FxHashMap<SceneNodeId, Entity>,
+	by_id: IdMap<SceneNodeId, Entity>,
 	by_entity: FxHashMap<Entity, SceneNodeId>,
 }
 
 impl SceneNodeIndex {
 	pub fn entity(&self, id: SceneNodeId) -> Option<Entity> {
-		self.by_id.get(&id).copied()
+		self.by_id.get(id).copied()
 	}
 
 	pub fn id(&self, entity: Entity) -> Option<SceneNodeId> {
@@ -65,27 +85,27 @@ impl SceneNodeIndex {
 		if let Some(previous) = self.by_entity.insert(entity, id)
 			&& previous != id
 		{
-			self.by_id.remove(&previous);
+			self.by_id.remove(previous);
 		}
 		self.by_id.insert(id, entity);
 	}
 
 	fn remove(&mut self, entity: Entity) {
 		if let Some(id) = self.by_entity.remove(&entity) {
-			if self.by_id.get(&id) == Some(&entity) {
-				self.by_id.remove(&id);
+			if self.by_id.get(id) == Some(&entity) {
+				self.by_id.remove(id);
 			}
 		}
 	}
 }
 
-fn on_add_scene_node_id(
-	add: On<Add<SceneNodeId>>,
+fn on_insert_scene_node_id(
+	insert: On<Insert<SceneNodeId>>,
 	ids: Query<&SceneNodeId>,
 	mut index: ResMut<SceneNodeIndex>,
 ) {
-	if let Ok(&id) = ids.get(add.entity) {
-		index.insert(add.entity, id);
+	if let Ok(&id) = ids.get(insert.entity) {
+		index.insert(insert.entity, id);
 	}
 }
 
@@ -96,13 +116,8 @@ fn on_remove_scene_node_id(
 	index.remove(remove.entity);
 }
 
+/// A scene node with something in it that is not loaded. It has no children, and its [`NodeBounds`] cover what is not loaded.
 #[derive(Component, Default, Debug)]
-#[require(Transform, crate::SceneBvh)]
-pub struct SceneNode;
-
-/// A [`SceneNode`] with something in it that is not loaded. It has no children, and its [`NodeBounds`] cover what is not loaded.
-#[derive(Component, Default, Debug)]
-#[require(SceneNode)]
 pub struct UnloadedNode;
 
 /// Per-source bounds streamed for a leaf [`SceneNodeId`], merged into [`NodeBoundsData`].
@@ -114,7 +129,7 @@ impl DataType for NodeBoundsParts {
 	type Diff = NonZeroRegion;
 }
 
-/// Merged [`NodeBounds`] for a leaf [`SceneNode`], managed as a component via `bile-components`.
+/// Merged [`NodeBounds`] for a leaf [`SceneNodeId`], managed as a component via `bile-components`.
 pub struct NodeBoundsData;
 
 impl DataType for NodeBoundsData {
@@ -318,7 +333,7 @@ impl streaming_api::RequesterAPI<NodeBoundsParts> for LeafNodeBoundsMerger {
 			let Some(gathering) = self.gathering.get_mut(&id).filter(|g| g.stream == stream_id && !g.finished) else { continue };
 			gathering.stale |= dirty_state != DirtyState::UpToDate;
 			gathering.merged = Some(match gathering.merged {
-				Some(merged) => NodeBounds::union_region(merged, region),
+				Some(merged) => merged.union(region),
 				None => region,
 			});
 		}
@@ -427,8 +442,8 @@ fn restart_stale_leaf_bounds(
 
 fn update_leaf_bounds_wants(
 	mut commands: Commands,
-	scene_nodes: Query<(), With<SceneNode>>,
-	candidates: Query<(Entity, &SceneNodeId, Option<&Children>, Option<&Want<NodeBoundsData>>, Has<NodeBounds>, Has<DerivedNodeBounds>), With<SceneNode>>,
+	scene_nodes: Query<(), With<SceneNodeId>>,
+	candidates: Query<(Entity, &SceneNodeId, Option<&Children>, Option<&Want<NodeBoundsData>>, Has<NodeBounds>, Has<DerivedNodeBounds>)>,
 	mut removed_ids: RemovedComponents<SceneNodeId>,
 	with_want: Query<(), With<Want<NodeBoundsData>>>,
 ) {
@@ -472,8 +487,9 @@ impl Plugin for SceneNodePlugin {
 			app.add_plugins(BileDataPlugin);
 		}
 		app.init_resource::<RootSceneBvh>()
+			.init_resource::<SceneNodeAllocator>()
 			.init_resource::<SceneNodeIndex>()
-			.add_observer(on_add_scene_node_id)
+			.add_observer(on_insert_scene_node_id)
 			.add_observer(on_remove_scene_node_id)
 			.add_streaming_storage::<NodeBoundsParts>()
 			.add_component_data::<NodeBoundsData>()

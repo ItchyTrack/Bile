@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::{collections::{HashMap, HashSet}, sync::LazyLock};
 
 use bevy::{ecs::system::RunSystemOnce, prelude::*};
 use bevy_trait_query::RegisterExt;
 use bile_components::{AddComponentData, ComponentData, WantCommands};
 use bile_data::{
-	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId, StateTick,
+	ArenaId, BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId, StateTick,
 	async_compute::{BileAddAsyncComputeSimple, Params, SimpleSender},
 	simple::{
 		api::{self as simple_api, SimpleFulfillerAPI},
@@ -20,27 +20,23 @@ use bile_data::{
 };
 use bile_math::NonZeroRegion;
 use bile_scene::{
-	LoaderNodes, NodeBounds, NodeListings, NodeReaders, SceneChildrenData, SceneLoader, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeId,
+	LoaderNodes, NodeBounds, NodeListings, NodeReaders, SceneChildrenData, SceneLoader, SceneNodeAllocator, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeId,
 	SceneNodeIndex, SceneNodeRequest, SceneNodes, SceneNodesData, SceneNodesDiff, UnloadedNode,
 	store::{SceneStore, SceneStorePlugin},
 };
 use smallvec::SmallVec;
 
-const fn id(id: u64) -> SceneNodeId {
-	SceneNodeId(1 << 32 | id) // not one of the store
-}
-
-const WORLD: SceneNodeId = id(1); // unloaded, 0 to 200
-const WEST: SceneNodeId = id(2); // unloaded, 0 to 100
-const EAST: SceneNodeId = id(3); // unloaded, 100 to 200
-const HOUSE: SceneNodeId = id(4); // 10 to 40
-const DOOR: SceneNodeId = id(5); // in the house, 15 to 40
-const TREE: SceneNodeId = id(6); // 150 to 155
-const PLANET: SceneNodeId = id(7); // 1000 to 1060
-const SURFACE: SceneNodeId = id(8); // unloaded, in the planet, 1000 to 1040
-const CITY: SceneNodeId = id(9); // in the planet, 1000 to 1010
-const TOWER: SceneNodeId = id(10); // in the city, 1002 to 1004
-const LAKE: SceneNodeId = id(11); // in the planet, 1030 to 1040
+static WORLD: LazyLock<SceneNodeId> = LazyLock::new(|| SceneNodeId::from_parts(0, 1)); // unloaded, 0 to 200
+static WEST: LazyLock<SceneNodeId> = LazyLock::new(|| SceneNodeId::from_parts(1, 1)); // unloaded, 0 to 100
+static EAST: LazyLock<SceneNodeId> = LazyLock::new(|| SceneNodeId::from_parts(2, 1)); // unloaded, 100 to 200
+static HOUSE: LazyLock<SceneNodeId> = LazyLock::new(|| SceneNodeId::from_parts(3, 1)); // 10 to 40
+static DOOR: LazyLock<SceneNodeId> = LazyLock::new(|| SceneNodeId::from_parts(4, 1)); // in the house, 15 to 40
+static TREE: LazyLock<SceneNodeId> = LazyLock::new(|| SceneNodeId::from_parts(5, 1)); // 150 to 155
+static PLANET: LazyLock<SceneNodeId> = LazyLock::new(|| SceneNodeId::from_parts(6, 1)); // 1000 to 1060
+static SURFACE: LazyLock<SceneNodeId> = LazyLock::new(|| SceneNodeId::from_parts(7, 1)); // unloaded, in the planet, 1000 to 1040
+static CITY: LazyLock<SceneNodeId> = LazyLock::new(|| SceneNodeId::from_parts(8, 1)); // in the planet, 1000 to 1010
+static TOWER: LazyLock<SceneNodeId> = LazyLock::new(|| SceneNodeId::from_parts(9, 1)); // in the city, 1002 to 1004
+static LAKE: LazyLock<SceneNodeId> = LazyLock::new(|| SceneNodeId::from_parts(10, 1)); // in the planet, 1030 to 1040
 
 /// Shows a written down scene, and splits what is too large for any of the requests.
 #[derive(Component, Default)]
@@ -64,7 +60,7 @@ impl TestSource {
 
 	fn find_nodes(&self, request: SceneNodeRequest, all_requests: &[SceneNodeRequest]) -> Vec<SceneNodeId> {
 		let mut found = Vec::new();
-		let mut queue: Vec<_> = [WORLD, PLANET].into_iter().filter(|id| !self.given.contains(id)).map(|id| (id, Transform::IDENTITY)).collect();
+		let mut queue: Vec<_> = [*WORLD, *PLANET].into_iter().filter(|id| !self.given.contains(id)).map(|id| (id, Transform::IDENTITY)).collect();
 		while let Some((id, parent_transform)) = queue.pop() {
 			let entry = self.entries[&id];
 			let world_transform = parent_transform * entry.transform;
@@ -96,7 +92,7 @@ impl ProducingNodeAPI<SceneChildrenData> for TestSource {
 
 impl SimpleFulfillerAPI<SceneNodeData> for TestSource {
 	fn cost(&self, requests: &[simple_api::CostArgs<'_, SceneNodeData>]) -> SmallVec<[Option<f32>; 4]> {
-		requests.iter().map(|request| (request.params.0 >> 32 == 1 && !self.given.contains(request.params)).then_some(1.0)).collect()
+		requests.iter().map(|request| (self.entries.contains_key(request.params) && !self.given.contains(request.params)).then_some(1.0)).collect()
 	}
 	fn request(&mut self, requests: &mut Vec<simple_api::RequestArgs<SceneNodeData>>) { self.readers.request(requests); }
 	fn cancel(&mut self, cancels: &[simple_api::CancelArgs]) { self.readers.cancel(cancels); }
@@ -159,28 +155,34 @@ fn app() -> App {
 		.register_producer_gather::<SceneChildrenData, TestSource>()
 		.register_ownership_fulfiller::<SceneNodeData, TestSource>()
 		.add_systems(BileDataSchedule, (dirty_test_data.in_set(BileDataSystemSet::PropagateDirty), pass_test_data.in_set(BileDataSystemSet::PassData)));
+	{
+		let mut allocator = app.world_mut().resource_mut::<SceneNodeAllocator>();
+		let allocated: Vec<_> = (0..11).map(|_| allocator.alloc()).collect();
+		let expected = [*WORLD, *WEST, *EAST, *HOUSE, *DOOR, *TREE, *PLANET, *SURFACE, *CITY, *TOWER, *LAKE];
+		assert_eq!(allocated, expected);
+	}
 	app.world_mut().spawn(TestSource {
 		entries: [
-			(WORLD, entry(None, 0.0, 200, true)),
-			(WEST, entry(None, 0.0, 100, true)),
-			(EAST, entry(None, 100.0, 100, true)),
-			(HOUSE, entry(None, 10.0, 30, false)),
-			(DOOR, entry(Some(HOUSE), 5.0, 25, false)),
-			(TREE, entry(None, 150.0, 5, false)),
-			(PLANET, entry(None, 1000.0, 60, false)),
-			(SURFACE, entry(Some(PLANET), 0.0, 40, true)),
-			(CITY, entry(Some(PLANET), 0.0, 10, false)),
-			(TOWER, entry(Some(CITY), 2.0, 2, false)),
-			(LAKE, entry(Some(PLANET), 30.0, 10, false)),
+			(*WORLD, entry(None, 0.0, 200, true)),
+			(*WEST, entry(None, 0.0, 100, true)),
+			(*EAST, entry(None, 100.0, 100, true)),
+			(*HOUSE, entry(None, 10.0, 30, false)),
+			(*DOOR, entry(Some(*HOUSE), 5.0, 25, false)),
+			(*TREE, entry(None, 150.0, 5, false)),
+			(*PLANET, entry(None, 1000.0, 60, false)),
+			(*SURFACE, entry(Some(*PLANET), 0.0, 40, true)),
+			(*CITY, entry(Some(*PLANET), 0.0, 10, false)),
+			(*TOWER, entry(Some(*CITY), 2.0, 2, false)),
+			(*LAKE, entry(Some(*PLANET), 30.0, 10, false)),
 		].into(),
 		children: [
-			(WORLD, vec![WEST, EAST]),
-			(WEST, vec![HOUSE]),
-			(HOUSE, vec![DOOR]),
-			(EAST, vec![TREE]),
-			(PLANET, vec![SURFACE]),
-			(SURFACE, vec![CITY, LAKE]),
-			(CITY, vec![TOWER]),
+			(*WORLD, vec![*WEST, *EAST]),
+			(*WEST, vec![*HOUSE]),
+			(*HOUSE, vec![*DOOR]),
+			(*EAST, vec![*TREE]),
+			(*PLANET, vec![*SURFACE]),
+			(*SURFACE, vec![*CITY, *LAKE]),
+			(*CITY, vec![*TOWER]),
 		].into(),
 		..default()
 	});
@@ -222,7 +224,7 @@ fn settle(app: &mut App) {
 
 fn loaded(app: &mut App) -> Vec<SceneNodeId> {
 	let mut ids: Vec<SceneNodeId> = app.world_mut().query::<&SceneNodeId>().iter(app.world()).copied().collect();
-	ids.sort_by_key(|id| id.0);
+	ids.sort();
 	ids
 }
 
@@ -254,44 +256,44 @@ fn store(app: &mut App) -> Mut<'_, SceneStore> {
 fn nothing_unloaded_is_too_large_for_any_request() {
 	let mut app = app();
 	assert_eq!(load(&mut app, &[]), []);
-	assert_eq!(load(&mut app, &[(0, 50, 200)]), [WORLD]);
-	assert!(app.world().get::<UnloadedNode>(node(&app, WORLD).unwrap()).is_some());
-	assert_eq!(load(&mut app, &[(0, 50, 199)]), [WEST]);
+	assert_eq!(load(&mut app, &[(0, 50, 200)]), [*WORLD]);
+	assert!(app.world().get::<UnloadedNode>(node(&app, *WORLD).unwrap()).is_some());
+	assert_eq!(load(&mut app, &[(0, 50, 199)]), [*WEST]);
 	// The first request gets smaller nodes too when the second one splits the world
-	assert_eq!(load(&mut app, &[(0, 200, 200), (0, 5, 100)]), [WEST, EAST]);
-	assert_eq!(load(&mut app, &[(0, 200, 200), (0, 50, 0)]), [EAST, HOUSE, DOOR]);
-	assert_eq!(load(&mut app, &[(0, 200, 0)]), [HOUSE, DOOR, TREE]);
-	assert_eq!(load(&mut app, &[(0, 200, 200)]), [WORLD]);
+	assert_eq!(load(&mut app, &[(0, 200, 200), (0, 5, 100)]), [*WEST, *EAST]);
+	assert_eq!(load(&mut app, &[(0, 200, 200), (0, 50, 0)]), [*EAST, *HOUSE, *DOOR]);
+	assert_eq!(load(&mut app, &[(0, 200, 0)]), [*HOUSE, *DOOR, *TREE]);
+	assert_eq!(load(&mut app, &[(0, 200, 200)]), [*WORLD]);
 	assert_eq!(load(&mut app, &[]), []);
 }
 
 #[test]
 fn nodes_are_in_their_parents() {
 	let mut app = app();
-	assert_eq!(load(&mut app, &[(30, 5, 0)]), [HOUSE, DOOR]);
-	assert_eq!(parent(&app, DOOR), node(&app, HOUSE));
-	let house = node(&app, HOUSE);
+	assert_eq!(load(&mut app, &[(30, 5, 0)]), [*HOUSE, *DOOR]);
+	assert_eq!(parent(&app, *DOOR), node(&app, *HOUSE));
+	let house = node(&app, *HOUSE);
 	// A region that moved is another request, the nodes that are in both stay
-	assert_eq!(load(&mut app, &[(5, 10, 0)]), [HOUSE]);
-	assert_eq!(node(&app, HOUSE), house);
+	assert_eq!(load(&mut app, &[(5, 10, 0)]), [*HOUSE]);
+	assert_eq!(node(&app, *HOUSE), house);
 }
 
 #[test]
 fn never_a_hole_while_loading() {
 	let mut app = app();
 	load(&mut app, &[(0, 200, 200)]);
-	source(&mut app).slow = [HOUSE].into();
+	source(&mut app).slow = [*HOUSE].into();
 	request(&mut app, &[(0, 200, 0)]);
 	for _ in 0..30 {
 		app.update();
-		assert!(node(&app, WORLD).is_some() && node(&app, DOOR).is_none());
+		assert!(node(&app, *WORLD).is_some() && node(&app, *DOOR).is_none());
 	}
 	source(&mut app).slow.clear();
 	for _ in 0..30 {
 		app.update();
-		assert!(node(&app, WORLD).is_some() || [HOUSE, DOOR, TREE].iter().all(|&id| node(&app, id).is_some()));
+		assert!(node(&app, *WORLD).is_some() || [*HOUSE, *DOOR, *TREE].iter().all(|&id| node(&app, id).is_some()));
 	}
-	assert_eq!(loaded(&mut app), [HOUSE, DOOR, TREE]);
+	assert_eq!(loaded(&mut app), [*HOUSE, *DOOR, *TREE]);
 }
 
 #[test]
@@ -301,12 +303,12 @@ fn loads_while_moving_all_the_time() {
 		request(&mut app, &[(step, 5, 0)]);
 		app.update();
 	}
-	assert_eq!(loaded(&mut app), [HOUSE, DOOR]);
+	assert_eq!(loaded(&mut app), [*HOUSE, *DOOR]);
 
 	// Does not wait for something slow that nothing wants anymore
-	source(&mut app).slow = [TREE].into();
-	assert_eq!(load(&mut app, &[(150, 5, 0)]), [HOUSE, DOOR]);
-	assert_eq!(load(&mut app, &[(20, 5, 0)]), [HOUSE, DOOR]);
+	source(&mut app).slow = [*TREE].into();
+	assert_eq!(load(&mut app, &[(150, 5, 0)]), [*HOUSE, *DOOR]);
+	assert_eq!(load(&mut app, &[(20, 5, 0)]), [*HOUSE, *DOOR]);
 	load(&mut app, &[(150, 5, 0)]);
 	assert_eq!(load(&mut app, &[(50, 5, 0)]), []);
 	load(&mut app, &[(150, 5, 0)]);
@@ -316,7 +318,7 @@ fn loads_while_moving_all_the_time() {
 	load(&mut app, &[(150, 5, 0)]);
 	let loader = spawn_other_loader(&mut app, (1050, 5, 0));
 	settle(&mut app);
-	assert_eq!(loaded(&mut app), [PLANET]);
+	assert_eq!(loaded(&mut app), [*PLANET]);
 	app.world_mut().get_mut::<SceneLoader>(loader).unwrap().requests.clear();
 	settle(&mut app);
 	assert_eq!(loaded(&mut app), []);
@@ -326,67 +328,67 @@ fn loads_while_moving_all_the_time() {
 fn source_changes_nodes() {
 	let mut app = app();
 	load(&mut app, &[(0, 200, 0)]);
-	let door = node(&app, DOOR);
+	let door = node(&app, *DOOR);
 	let bounds = NonZeroRegion::new(IVec3::ZERO, UVec3::splat(7)).unwrap();
 	let mut changed = source(&mut app);
-	changed.change(TREE, SceneNodeDiff::Bounds(bounds));
-	changed.change(DOOR, SceneNodeDiff::Parent(Some(TREE)));
-	changed.children.insert(TREE, vec![DOOR]);
-	changed.entries.remove(&HOUSE);
-	changed.diffs.push((HOUSE, None));
+	changed.change(*TREE, SceneNodeDiff::Bounds(bounds));
+	changed.change(*DOOR, SceneNodeDiff::Parent(Some(*TREE)));
+	changed.children.insert(*TREE, vec![*DOOR]);
+	changed.entries.remove(&*HOUSE);
+	changed.diffs.push((*HOUSE, None));
 	settle(&mut app);
-	assert_eq!(loaded(&mut app), [DOOR, TREE]);
-	assert_eq!((node(&app, DOOR), parent(&app, DOOR)), (door, node(&app, TREE)));
-	assert_eq!(app.world().get::<NodeBounds>(node(&app, TREE).unwrap()).unwrap().region(), bounds);
+	assert_eq!(loaded(&mut app), [*DOOR, *TREE]);
+	assert_eq!((node(&app, *DOOR), parent(&app, *DOOR)), (door, node(&app, *TREE)));
+	assert_eq!(app.world().get::<NodeBounds>(node(&app, *TREE).unwrap()).unwrap().region(), bounds);
 	// The storage is up to date again, so it does not keep the diffs
-	let (dirty_state, tree) = stored(&mut app, TREE).unwrap();
+	let (dirty_state, tree) = stored(&mut app, *TREE).unwrap();
 	assert_eq!((dirty_state, tree.unwrap().bounds), (DirtyState::UpToDate, bounds));
 }
 
 #[test]
 fn particular_nodes_are_loaded() {
 	let mut app = app();
-	request_nodes(&mut app, &[TOWER]);
+	request_nodes(&mut app, &[*TOWER]);
 	settle(&mut app);
-	assert_eq!(loaded(&mut app), [PLANET, CITY, TOWER]);
-	store(&mut app).set_transform(TOWER, Transform::from_xyz(400.0, 0.0, 0.0));
-	assert_eq!(load(&mut app, &[(150, 5, 0)]), [TREE, PLANET, CITY, TOWER]);
-	assert_eq!(world_x(&app, TOWER), 1400.0);
+	assert_eq!(loaded(&mut app), [*PLANET, *CITY, *TOWER]);
+	store(&mut app).set_transform(*TOWER, Transform::from_xyz(400.0, 0.0, 0.0));
+	assert_eq!(load(&mut app, &[(150, 5, 0)]), [*TREE, *PLANET, *CITY, *TOWER]);
+	assert_eq!(world_x(&app, *TOWER), 1400.0);
 	request_nodes(&mut app, &[]);
 	settle(&mut app);
-	assert_eq!(loaded(&mut app), [TREE]);
+	assert_eq!(loaded(&mut app), [*TREE]);
 }
 
 #[test]
 fn unloaded_nodes_shrink_when_what_was_in_them_is_loaded() {
 	let mut app = app();
-	assert_eq!(load(&mut app, &[(1000, 60, 40)]), [PLANET, SURFACE]);
+	assert_eq!(load(&mut app, &[(1000, 60, 40)]), [*PLANET, *SURFACE]);
 	let mut changed = source(&mut app);
-	changed.slow = [LAKE].into();
-	changed.children.insert(PLANET, vec![SURFACE, LAKE]);
-	changed.change(SURFACE, SceneNodeDiff::Bounds(NonZeroRegion::new(IVec3::ZERO, UVec3::splat(20)).unwrap()));
+	changed.slow = [*LAKE].into();
+	changed.children.insert(*PLANET, vec![*SURFACE, *LAKE]);
+	changed.change(*SURFACE, SceneNodeDiff::Bounds(NonZeroRegion::new(IVec3::ZERO, UVec3::splat(20)).unwrap()));
 	for _ in 0..30 {
 		app.update();
-		assert_eq!((bounds(&app, SURFACE), node(&app, LAKE)), ((0, 40), None));
+		assert_eq!((bounds(&app, *SURFACE), node(&app, *LAKE)), ((0, 40), None));
 	}
 	source(&mut app).slow.clear();
 	settle(&mut app);
-	assert_eq!((bounds(&app, SURFACE), loaded(&mut app)), ((0, 20), vec![PLANET, SURFACE, LAKE]));
+	assert_eq!((bounds(&app, *SURFACE), loaded(&mut app)), ((0, 20), vec![*PLANET, *SURFACE, *LAKE]));
 }
 
 #[test]
 fn particular_nodes_do_not_hold_up_what_is_listed() {
 	let mut app = app();
-	request_nodes(&mut app, &[WEST]);
+	request_nodes(&mut app, &[*WEST]);
 	settle(&mut app);
 	let mut changed = source(&mut app);
-	changed.slow.insert(TREE);
-	changed.change(WEST, SceneNodeDiff::Unloaded(false));
-	changed.change(HOUSE, SceneNodeDiff::Parent(Some(WEST)));
-	request_nodes(&mut app, &[WEST, TREE]);
+	changed.slow.insert(*TREE);
+	changed.change(*WEST, SceneNodeDiff::Unloaded(false));
+	changed.change(*HOUSE, SceneNodeDiff::Parent(Some(*WEST)));
+	request_nodes(&mut app, &[*WEST, *TREE]);
 	spawn_other_loader(&mut app, (0, 50, 0));
 	settle(&mut app);
-	assert_eq!((parent(&app, HOUSE), node(&app, TREE)), (node(&app, WEST), None));
+	assert_eq!((parent(&app, *HOUSE), node(&app, *TREE)), (node(&app, *WEST), None));
 }
 
 #[test]
@@ -394,26 +396,26 @@ fn unloads_when_only_the_loader_is_removed() {
 	let mut app = app();
 	let loader = spawn_other_loader(&mut app, (0, 200, 0));
 	settle(&mut app);
-	assert_eq!(loaded(&mut app), [HOUSE, DOOR, TREE]);
+	assert_eq!(loaded(&mut app), [*HOUSE, *DOOR, *TREE]);
 	app.world_mut().entity_mut(loader).remove::<SceneLoader>();
 	settle(&mut app);
 	assert_eq!(loaded(&mut app), []);
-	assert!(!source(&mut app).readers.contains(TREE) && source(&mut app).listings.requests().next().is_none());
+	assert!(!source(&mut app).readers.contains(*TREE) && source(&mut app).listings.requests().next().is_none());
 }
 
 #[test]
 fn listed_nodes_can_be_gone_before_they_are_requested() {
 	for updates in 0..6 {
 		let mut app = app();
-		store(&mut app).set_transform(HOUSE, Transform::from_xyz(-100.0, 0.0, 0.0));
-		store(&mut app).set_transform(PLANET, Transform::from_xyz(1010.0, 0.0, 0.0));
+		store(&mut app).set_transform(*HOUSE, Transform::from_xyz(-100.0, 0.0, 0.0));
+		store(&mut app).set_transform(*PLANET, Transform::from_xyz(1010.0, 0.0, 0.0));
 		settle(&mut app);
 		request(&mut app, &[(-100, 10, 30)]);
 		for _ in 0..updates { app.update(); }
-		store(&mut app).set_transform(HOUSE, Transform::from_xyz(60.0, 0.0, 0.0));
-		store(&mut app).set_transform(PLANET, Transform::from_xyz(-100.0, 0.0, 0.0));
+		store(&mut app).set_transform(*HOUSE, Transform::from_xyz(60.0, 0.0, 0.0));
+		store(&mut app).set_transform(*PLANET, Transform::from_xyz(-100.0, 0.0, 0.0));
 		settle(&mut app);
-		assert_eq!(loaded(&mut app), [PLANET, CITY, TOWER], "{updates}");
+		assert_eq!(loaded(&mut app), [*PLANET, *CITY, *TOWER], "{updates}");
 	}
 }
 
@@ -421,50 +423,50 @@ fn listed_nodes_can_be_gone_before_they_are_requested() {
 fn nodes_are_never_scaled() {
 	let mut app = app();
 	load(&mut app, &[(0, 200, 0)]);
-	store(&mut app).set_transform(TREE, Transform::from_xyz(160.0, 0.0, 0.0).with_scale(Vec3::splat(2.0)));
+	store(&mut app).set_transform(*TREE, Transform::from_xyz(160.0, 0.0, 0.0).with_scale(Vec3::splat(2.0)));
 	settle(&mut app);
-	assert_eq!(app.world().get::<Transform>(node(&app, TREE).unwrap()), Some(&Transform::from_xyz(150.0, 0.0, 0.0)));
-	store(&mut app).set_transform(TREE, Transform::from_xyz(160.0, 0.0, 0.0));
+	assert_eq!(app.world().get::<Transform>(node(&app, *TREE).unwrap()), Some(&Transform::from_xyz(150.0, 0.0, 0.0)));
+	store(&mut app).set_transform(*TREE, Transform::from_xyz(160.0, 0.0, 0.0));
 	settle(&mut app);
-	assert_eq!(x(&app, TREE), 160.0);
+	assert_eq!(x(&app, *TREE), 160.0);
 }
 
 #[test]
 fn another_loader_only_holds_up_its_own_nodes() {
 	let mut app = app();
 	load(&mut app, &[(0, 200, 0)]);
-	source(&mut app).slow = [LAKE].into();
+	source(&mut app).slow = [*LAKE].into();
 	spawn_other_loader(&mut app, (1000, 60, 0));
 	settle(&mut app);
 	let bounds_after = NonZeroRegion::new(IVec3::ZERO, UVec3::splat(3)).unwrap();
-	source(&mut app).change(TREE, SceneNodeDiff::Bounds(bounds_after));
+	source(&mut app).change(*TREE, SceneNodeDiff::Bounds(bounds_after));
 	settle(&mut app);
-	assert_eq!(bounds(&app, TREE), (0, 3));
+	assert_eq!(bounds(&app, *TREE), (0, 3));
 }
 
 #[test]
 fn stays_where_it_is_until_the_new_parent_is_there() {
 	let mut app = app();
 	load(&mut app, &[(0, 100, 0)]);
-	let nodes = [HOUSE, DOOR].map(|id| node(&app, id));
+	let nodes = [*HOUSE, *DOOR].map(|id| node(&app, id));
 	let mut changed = source(&mut app);
-	changed.slow = [TREE].into();
-	changed.change(DOOR, SceneNodeDiff::Parent(Some(TREE)));
-	changed.entries.get_mut(&WEST).unwrap().bounds = NonZeroRegion::new(IVec3::ZERO, UVec3::splat(200)).unwrap();
-	changed.children.insert(WEST, vec![TREE]);
-	changed.children.insert(EAST, vec![]);
-	changed.children.insert(TREE, vec![DOOR]);
-	changed.change(TREE, SceneNodeDiff::Transform(Transform::from_xyz(50.0, 0.0, 0.0)));
-	changed.entries.remove(&HOUSE);
-	changed.diffs.push((HOUSE, None));
+	changed.slow = [*TREE].into();
+	changed.change(*DOOR, SceneNodeDiff::Parent(Some(*TREE)));
+	changed.entries.get_mut(&*WEST).unwrap().bounds = NonZeroRegion::new(IVec3::ZERO, UVec3::splat(200)).unwrap();
+	changed.children.insert(*WEST, vec![*TREE]);
+	changed.children.insert(*EAST, vec![]);
+	changed.children.insert(*TREE, vec![*DOOR]);
+	changed.change(*TREE, SceneNodeDiff::Transform(Transform::from_xyz(50.0, 0.0, 0.0)));
+	changed.entries.remove(&*HOUSE);
+	changed.diffs.push((*HOUSE, None));
 	for _ in 0..30 {
 		app.update();
-		assert_eq!([HOUSE, DOOR].map(|id| node(&app, id)), nodes);
-		assert_eq!(parent(&app, DOOR), node(&app, HOUSE));
+		assert_eq!([*HOUSE, *DOOR].map(|id| node(&app, id)), nodes);
+		assert_eq!(parent(&app, *DOOR), node(&app, *HOUSE));
 	}
 	source(&mut app).slow.clear();
 	settle(&mut app);
-	assert_eq!((loaded(&mut app), node(&app, DOOR), parent(&app, DOOR)), (vec![DOOR, TREE], nodes[1], node(&app, TREE)));
+	assert_eq!((loaded(&mut app), node(&app, *DOOR), parent(&app, *DOOR)), (vec![*DOOR, *TREE], nodes[1], node(&app, *TREE)));
 }
 
 /// If only the nodes were ever taken from the source.
@@ -485,58 +487,58 @@ fn bounds(app: &App, id: SceneNodeId) -> (i32, i32) {
 fn edited_nodes_stay_edited() {
 	let mut app = app();
 	load(&mut app, &[(0, 200, 0)]);
-	let (house, door) = (node(&app, HOUSE), node(&app, DOOR));
+	let (house, door) = (node(&app, *HOUSE), node(&app, *DOOR));
 
 	// Moves to where the tree is, with the door which still belongs to the source
-	store(&mut app).set_transform(HOUSE, Transform::from_xyz(120.0, 0.0, 0.0));
+	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(120.0, 0.0, 0.0));
 	for _ in 0..30 {
 		app.update();
-		assert_eq!((node(&app, HOUSE), node(&app, DOOR)), (house, door));
+		assert_eq!((node(&app, *HOUSE), node(&app, *DOOR)), (house, door));
 	}
-	assert_eq!((x(&app, HOUSE), loaded(&mut app)), (120.0, vec![HOUSE, DOOR, TREE]));
-	assert_given(&mut app, &[HOUSE]);
+	assert_eq!((x(&app, *HOUSE), loaded(&mut app)), (120.0, vec![*HOUSE, *DOOR, *TREE]));
+	assert_given(&mut app, &[*HOUSE]);
 
-	store(&mut app).change_parent(DOOR, Some(TREE), Transform::from_xyz(1.0, 0.0, 0.0));
-	store(&mut app).delete(HOUSE);
+	store(&mut app).change_parent(*DOOR, Some(*TREE), Transform::from_xyz(1.0, 0.0, 0.0));
+	store(&mut app).delete(*HOUSE);
 	for _ in 0..30 {
 		app.update();
-		assert_eq!(node(&app, DOOR), door);
+		assert_eq!(node(&app, *DOOR), door);
 	}
-	assert_eq!((parent(&app, DOOR), x(&app, DOOR)), (node(&app, TREE), 1.0));
-	assert_eq!(bounds(&app, TREE), (0, 26));
-	assert_eq!(loaded(&mut app), [DOOR, TREE]);
+	assert_eq!((parent(&app, *DOOR), x(&app, *DOOR)), (node(&app, *TREE), 1.0));
+	assert_eq!(bounds(&app, *TREE), (0, 26));
+	assert_eq!(loaded(&mut app), [*DOOR, *TREE]);
 
-	store(&mut app).set_transform(HOUSE, Transform::IDENTITY); // is ignored
-	store(&mut app).change_parent(TREE, Some(DOOR), Transform::IDENTITY);
+	store(&mut app).set_transform(*HOUSE, Transform::IDENTITY); // is ignored
+	store(&mut app).change_parent(*TREE, Some(*DOOR), Transform::IDENTITY);
 	// Still like that after it was unloaded
 	assert_eq!(load(&mut app, &[]), []);
 	assert_eq!(load(&mut app, &[(0, 100, 0)]), []);
-	assert_eq!(load(&mut app, &[(0, 200, 0)]), [DOOR, TREE]);
-	assert_eq!((parent(&app, DOOR), x(&app, DOOR)), (node(&app, TREE), 1.0));
+	assert_eq!(load(&mut app, &[(0, 200, 0)]), [*DOOR, *TREE]);
+	assert_eq!((parent(&app, *DOOR), x(&app, *DOOR)), (node(&app, *TREE), 1.0));
 }
 
 #[test]
 fn a_moved_planet_does_not_own_what_is_on_it() {
 	let mut app = app();
-	assert_eq!(load(&mut app, &[(1000, 60, 0)]), [PLANET, CITY, TOWER, LAKE]);
-	let nodes = [PLANET, CITY, TOWER, LAKE].map(|id| node(&app, id));
-	store(&mut app).set_transform(PLANET, Transform::from_xyz(1010.0, 0.0, 0.0));
+	assert_eq!(load(&mut app, &[(1000, 60, 0)]), [*PLANET, *CITY, *TOWER, *LAKE]);
+	let nodes = [*PLANET, *CITY, *TOWER, *LAKE].map(|id| node(&app, id));
+	store(&mut app).set_transform(*PLANET, Transform::from_xyz(1010.0, 0.0, 0.0));
 	for _ in 0..30 {
 		app.update();
-		assert_eq!([PLANET, CITY, TOWER, LAKE].map(|id| node(&app, id)), nodes);
+		assert_eq!([*PLANET, *CITY, *TOWER, *LAKE].map(|id| node(&app, id)), nodes);
 	}
-	assert_eq!([PLANET, CITY, TOWER, LAKE].map(|id| world_x(&app, id)), [1010.0, 1010.0, 1012.0, 1040.0]);
-	assert_given(&mut app, &[PLANET]);
+	assert_eq!([*PLANET, *CITY, *TOWER, *LAKE].map(|id| world_x(&app, id)), [1010.0, 1010.0, 1012.0, 1040.0]);
+	assert_given(&mut app, &[*PLANET]);
 
 	// Far away, while nothing of it is loaded
 	assert_eq!(load(&mut app, &[]), []);
-	store(&mut app).set_transform(PLANET, Transform::from_xyz(5000.0, 0.0, 0.0));
+	store(&mut app).set_transform(*PLANET, Transform::from_xyz(5000.0, 0.0, 0.0));
 	settle(&mut app);
 	assert_eq!(load(&mut app, &[(1000, 100, 0)]), []);
-	assert_eq!(load(&mut app, &[(5000, 60, 40)]), [PLANET, SURFACE]);
-	assert_eq!(load(&mut app, &[(5000, 60, 0)]), [PLANET, CITY, TOWER, LAKE]);
-	assert_eq!(load(&mut app, &[(5030, 5, 0)]), [PLANET, LAKE]);
-	assert_given(&mut app, &[PLANET]);
+	assert_eq!(load(&mut app, &[(5000, 60, 40)]), [*PLANET, *SURFACE]);
+	assert_eq!(load(&mut app, &[(5000, 60, 0)]), [*PLANET, *CITY, *TOWER, *LAKE]);
+	assert_eq!(load(&mut app, &[(5030, 5, 0)]), [*PLANET, *LAKE]);
+	assert_given(&mut app, &[*PLANET]);
 }
 
 #[test]
@@ -544,15 +546,15 @@ fn planet_is_moved_while_it_is_split_differently() {
 	for (before, after) in [(40, 0), (0, 40), (0, 0), (40, 40)] {
 		let mut app = app();
 		load(&mut app, &[(900, 300, before)]);
-		store(&mut app).set_transform(PLANET, Transform::from_xyz(1020.0, 0.0, 0.0));
+		store(&mut app).set_transform(*PLANET, Transform::from_xyz(1020.0, 0.0, 0.0));
 		app.update();
 		request(&mut app, &[(900, 300, after)]);
 		for _ in 0..30 {
 			app.update();
-			assert!(node(&app, PLANET).is_some());
-			assert!(node(&app, SURFACE).is_some() || [CITY, TOWER, LAKE].iter().all(|&id| node(&app, id).is_some()));
+			assert!(node(&app, *PLANET).is_some());
+			assert!(node(&app, *SURFACE).is_some() || [*CITY, *TOWER, *LAKE].iter().all(|&id| node(&app, id).is_some()));
 		}
-		assert_eq!(loaded(&mut app), if after == 0 { vec![PLANET, CITY, TOWER, LAKE] } else { vec![PLANET, SURFACE] });
+		assert_eq!(loaded(&mut app), if after == 0 { vec![*PLANET, *CITY, *TOWER, *LAKE] } else { vec![*PLANET, *SURFACE] });
 	}
 }
 
@@ -560,64 +562,64 @@ fn planet_is_moved_while_it_is_split_differently() {
 fn bounds_include_moved_children() {
 	let mut app = app();
 	load(&mut app, &[(900, 300, 0)]);
-	store(&mut app).set_transform(TOWER, Transform::from_xyz(100.0, 0.0, 0.0));
+	store(&mut app).set_transform(*TOWER, Transform::from_xyz(100.0, 0.0, 0.0));
 	settle(&mut app);
 	// The parents are stored too, what else is in them is not
-	assert_given(&mut app, &[PLANET, CITY, TOWER]);
-	assert_eq!((bounds(&app, CITY), bounds(&app, PLANET)), ((0, 102), (0, 102)));
-	assert_eq!(load(&mut app, &[(1100, 1, 0)]), [PLANET, CITY, TOWER]);
-	store(&mut app).set_transform(TOWER, Transform::from_xyz(2.0, 0.0, 0.0));
+	assert_given(&mut app, &[*PLANET, *CITY, *TOWER]);
+	assert_eq!((bounds(&app, *CITY), bounds(&app, *PLANET)), ((0, 102), (0, 102)));
+	assert_eq!(load(&mut app, &[(1100, 1, 0)]), [*PLANET, *CITY, *TOWER]);
+	store(&mut app).set_transform(*TOWER, Transform::from_xyz(2.0, 0.0, 0.0));
 	settle(&mut app);
 	assert_eq!(load(&mut app, &[(1100, 1, 0)]), []);
 	load(&mut app, &[(1000, 60, 0)]);
-	assert_eq!((bounds(&app, CITY), bounds(&app, PLANET)), ((0, 10), (0, 60)));
-	assert_eq!(loaded(&mut app), [PLANET, CITY, TOWER, LAKE]);
+	assert_eq!((bounds(&app, *CITY), bounds(&app, *PLANET)), ((0, 10), (0, 60)));
+	assert_eq!(loaded(&mut app), [*PLANET, *CITY, *TOWER, *LAKE]);
 
 	// What the source changes is followed too
 	let region = NonZeroRegion::new(IVec3::ZERO, UVec3::splat(90)).unwrap();
-	source(&mut app).change(LAKE, SceneNodeDiff::Bounds(region));
-	source(&mut app).change(SURFACE, SceneNodeDiff::Bounds(NonZeroRegion::new(IVec3::ZERO, UVec3::splat(120)).unwrap()));
+	source(&mut app).change(*LAKE, SceneNodeDiff::Bounds(region));
+	source(&mut app).change(*SURFACE, SceneNodeDiff::Bounds(NonZeroRegion::new(IVec3::ZERO, UVec3::splat(120)).unwrap()));
 	settle(&mut app);
-	assert_eq!(bounds(&app, PLANET), (0, 120));
+	assert_eq!(bounds(&app, *PLANET), (0, 120));
 }
 
 #[test]
 fn edits_are_shown_while_something_else_loads() {
 	let mut app = app();
 	load(&mut app, &[(1000, 60, 0)]);
-	source(&mut app).slow = [TREE].into();
+	source(&mut app).slow = [*TREE].into();
 	request(&mut app, &[(1000, 60, 0), (150, 1, 0)]);
 	settle(&mut app);
-	store(&mut app).set_transform(TOWER, Transform::from_xyz(80.0, 0.0, 0.0));
+	store(&mut app).set_transform(*TOWER, Transform::from_xyz(80.0, 0.0, 0.0));
 	settle(&mut app);
-	assert_eq!((x(&app, TOWER), bounds(&app, CITY), bounds(&app, PLANET)), (80.0, (0, 82), (0, 82)));
-	store(&mut app).delete(LAKE);
+	assert_eq!((x(&app, *TOWER), bounds(&app, *CITY), bounds(&app, *PLANET)), (80.0, (0, 82), (0, 82)));
+	store(&mut app).delete(*LAKE);
 	settle(&mut app);
-	assert_eq!(loaded(&mut app), [PLANET, CITY, TOWER]);
+	assert_eq!(loaded(&mut app), [*PLANET, *CITY, *TOWER]);
 }
 
 #[test]
 fn children_move_while_they_are_not_loaded() {
 	let mut app = app();
 	load(&mut app, &[(0, 100, 0)]);
-	store(&mut app).set_transform(HOUSE, Transform::from_xyz(20.0, 0.0, 0.0));
+	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(20.0, 0.0, 0.0));
 	settle(&mut app);
-	assert_eq!(load(&mut app, &[(20, 1, 0)]), [HOUSE]);
+	assert_eq!(load(&mut app, &[(20, 1, 0)]), [*HOUSE]);
 	assert_eq!(load(&mut app, &[]), []);
-	assert!(!source(&mut app).readers.contains(DOOR));
-	source(&mut app).change(DOOR, SceneNodeDiff::Transform(Transform::IDENTITY));
-	assert_eq!(load(&mut app, &[(20, 1, 0)]), [HOUSE, DOOR]);
+	assert!(!source(&mut app).readers.contains(*DOOR));
+	source(&mut app).change(*DOOR, SceneNodeDiff::Transform(Transform::IDENTITY));
+	assert_eq!(load(&mut app, &[(20, 1, 0)]), [*HOUSE, *DOOR]);
 }
 
 #[test]
 fn nodes_change_while_they_are_listed() {
 	let mut app = app();
-	store(&mut app).set_transform(TREE, Transform::from_xyz(300.0, 0.0, 0.0));
+	store(&mut app).set_transform(*TREE, Transform::from_xyz(300.0, 0.0, 0.0));
 	settle(&mut app);
 	source(&mut app).slow_lists = true;
 	request(&mut app, &[(200, 200, 60)]);
 	settle(&mut app);
-	store(&mut app).set_transform(TREE, Transform::from_xyz(-300.0, 0.0, 0.0));
+	store(&mut app).set_transform(*TREE, Transform::from_xyz(-300.0, 0.0, 0.0));
 	settle(&mut app);
 	source(&mut app).slow_lists = false;
 	settle(&mut app);
@@ -628,8 +630,8 @@ fn nodes_change_while_they_are_listed() {
 fn stored_nodes_unload() {
 	let mut app = app();
 	load(&mut app, &[(0, 200, 0)]);
-	store(&mut app).set_transform(HOUSE, Transform::from_xyz(300.0, 0.0, 0.0));
-	store(&mut app).set_transform(TREE, Transform::from_xyz(350.0, 0.0, 0.0));
+	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(300.0, 0.0, 0.0));
+	store(&mut app).set_transform(*TREE, Transform::from_xyz(350.0, 0.0, 0.0));
 	settle(&mut app);
 
 	// The two are one unloaded node that belongs to the store
@@ -637,21 +639,21 @@ fn stored_nodes_unload() {
 	let &[group] = &unloaded[..] else { panic!("{unloaded:?}") };
 	let entity = node(&app, group).unwrap();
 	assert!(app.world().get::<UnloadedNode>(entity).is_some());
-	assert_eq!((bounds(&app, group), ![HOUSE, DOOR, TREE].contains(&group)), ((300, 355), true));
-	assert!(!source(&mut app).readers.contains(DOOR)); // nothing in it is read anymore
-	assert!(stored(&mut app, HOUSE).is_none());
+	assert_eq!((bounds(&app, group), ![*HOUSE, *DOOR, *TREE].contains(&group)), ((300, 355), true));
+	assert!(!source(&mut app).readers.contains(*DOOR)); // nothing in it is read anymore
+	assert!(stored(&mut app, *HOUSE).is_none());
 
 	// It follows what is in it, also while that is not loaded
-	store(&mut app).set_transform(TREE, Transform::from_xyz(340.0, 0.0, 0.0));
+	store(&mut app).set_transform(*TREE, Transform::from_xyz(340.0, 0.0, 0.0));
 	settle(&mut app);
 	let &[group] = &loaded(&mut app)[..] else { panic!() };
 	assert_eq!(bounds(&app, group), (300, 345));
 
 	// Is split for all the requests, if one of them needs it
 	load(&mut app, &[(200, 200, 60), (342, 1, 0)]);
-	assert!(node(&app, group).is_none() && node(&app, TREE).is_some());
-	assert_eq!(load(&mut app, &[(200, 200, 0)]), [HOUSE, DOOR, TREE]);
-	assert_given(&mut app, &[HOUSE, TREE]);
+	assert!(node(&app, group).is_none() && node(&app, *TREE).is_some());
+	assert_eq!(load(&mut app, &[(200, 200, 0)]), [*HOUSE, *DOOR, *TREE]);
+	assert_given(&mut app, &[*HOUSE, *TREE]);
 	assert_eq!(load(&mut app, &[]), []);
 }
 
@@ -660,43 +662,43 @@ fn edited_all_the_time() {
 	let mut app = app();
 	load(&mut app, &[(0, 200, 0)]);
 	for step in 0..20 {
-		store(&mut app).set_transform(TREE, Transform::from_xyz(150.0 + step as f32, 0.0, 0.0));
+		store(&mut app).set_transform(*TREE, Transform::from_xyz(150.0 + step as f32, 0.0, 0.0));
 		app.update();
-		assert!(node(&app, TREE).is_some());
-		assert!(step < 6 || x(&app, TREE) >= 150.0 + step as f32 - 2.0);
+		assert!(node(&app, *TREE).is_some());
+		assert!(step < 6 || x(&app, *TREE) >= 150.0 + step as f32 - 2.0);
 	}
 	settle(&mut app);
-	assert_eq!(x(&app, TREE), 169.0);
+	assert_eq!(x(&app, *TREE), 169.0);
 }
 
 #[test]
 fn slow_nodes_only_hold_up_their_own_edits() {
 	let mut app = app();
 	load(&mut app, &[(0, 200, 0)]);
-	source(&mut app).slow = [HOUSE].into();
-	store(&mut app).set_transform(HOUSE, Transform::from_xyz(60.0, 0.0, 0.0));
-	store(&mut app).change_parent(DOOR, None, Transform::from_xyz(100.0, 0.0, 0.0));
-	store(&mut app).delete(HOUSE);
-	store(&mut app).set_transform(TREE, Transform::from_xyz(160.0, 0.0, 0.0));
+	source(&mut app).slow = [*HOUSE].into();
+	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(60.0, 0.0, 0.0));
+	store(&mut app).change_parent(*DOOR, None, Transform::from_xyz(100.0, 0.0, 0.0));
+	store(&mut app).delete(*HOUSE);
+	store(&mut app).set_transform(*TREE, Transform::from_xyz(160.0, 0.0, 0.0));
 	settle(&mut app);
-	assert_eq!([HOUSE, DOOR, TREE].map(|id| world_x(&app, id)), [10.0, 15.0, 160.0]);
+	assert_eq!([*HOUSE, *DOOR, *TREE].map(|id| world_x(&app, id)), [10.0, 15.0, 160.0]);
 	source(&mut app).slow.clear();
 	settle(&mut app);
-	assert_eq!((loaded(&mut app), world_x(&app, DOOR)), (vec![DOOR, TREE], 100.0));
+	assert_eq!((loaded(&mut app), world_x(&app, *DOOR)), (vec![*DOOR, *TREE], 100.0));
 }
 
 #[test]
 fn edits_finish_after_the_node_is_unloaded() {
 	let mut app = app();
 	load(&mut app, &[(0, 100, 0)]);
-	source(&mut app).slow = [HOUSE].into();
-	store(&mut app).set_transform(HOUSE, Transform::from_xyz(60.0, 0.0, 0.0));
+	source(&mut app).slow = [*HOUSE].into();
+	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(60.0, 0.0, 0.0));
 	settle(&mut app);
 	assert_eq!(load(&mut app, &[]), []);
 	source(&mut app).slow.clear();
 	settle(&mut app);
-	assert_eq!(load(&mut app, &[(60, 1, 0)]), [HOUSE]);
-	assert_eq!(x(&app, HOUSE), 60.0);
+	assert_eq!(load(&mut app, &[(60, 1, 0)]), [*HOUSE]);
+	assert_eq!(x(&app, *HOUSE), 60.0);
 }
 
 #[test]
@@ -704,17 +706,17 @@ fn stored_nodes_can_be_given_back() {
 	let mut app = app();
 	load(&mut app, &[(0, 200, 0)]);
 	for x in [50.0, 60.0] {
-		store(&mut app).set_transform(HOUSE, Transform::from_xyz(x, 0.0, 0.0));
+		store(&mut app).set_transform(*HOUSE, Transform::from_xyz(x, 0.0, 0.0));
 		settle(&mut app);
-		assert_given(&mut app, &[HOUSE]);
+		assert_given(&mut app, &[*HOUSE]);
 		let to = app.world_mut().query_filtered::<Entity, With<TestSource>>().single(app.world()).unwrap();
 		app.world_mut().run_system_once(move |mut transferer: DataTransferer<SceneNodeData>| {
-			transferer.transfer(&mut vec![TransferArgs { to, params: HOUSE }]);
+			transferer.transfer(&mut vec![TransferArgs { to, params: *HOUSE }]);
 		}).unwrap();
 		settle(&mut app);
 		assert_given(&mut app, &[]);
-		assert_eq!((source(&mut app).entries[&HOUSE].transform.translation.x, loaded(&mut app)), (x, vec![HOUSE, DOOR, TREE]));
-		assert_eq!(world_x(&app, DOOR), x + 5.0);
+		assert_eq!((source(&mut app).entries[&*HOUSE].transform.translation.x, loaded(&mut app)), (x, vec![*HOUSE, *DOOR, *TREE]));
+		assert_eq!(world_x(&app, *DOOR), x + 5.0);
 	}
 }
 
@@ -746,14 +748,14 @@ fn parents_stay_when_nothing_else_reads_them() {
 	let mut app = app();
 	app.register_component_as::<dyn simple_api::RequesterAPI<SceneNodeData>, Reader>();
 	let reader = app.world_mut().spawn(Reader::default()).id();
-	let param_id = read(&mut app, reader, HOUSE, DirtyState::UpToDate);
+	let param_id = read(&mut app, reader, *HOUSE, DirtyState::UpToDate);
 	settle(&mut app);
-	request_nodes(&mut app, &[DOOR]);
-	while node(&app, HOUSE).is_none() { app.update(); }
+	request_nodes(&mut app, &[*DOOR]);
+	while node(&app, *HOUSE).is_none() { app.update(); }
 	cancel_read(&mut app, reader, param_id);
-	assert!(stored(&mut app, HOUSE).is_some());
+	assert!(stored(&mut app, *HOUSE).is_some());
 	settle(&mut app);
-	assert_eq!(loaded(&mut app), [HOUSE, DOOR]);
+	assert_eq!(loaded(&mut app), [*HOUSE, *DOOR]);
 	request_nodes(&mut app, &[]);
 	settle(&mut app);
 	assert_eq!(loaded(&mut app), []);
@@ -763,15 +765,15 @@ fn parents_stay_when_nothing_else_reads_them() {
 fn readers_know_when_an_unloaded_node_is_gone() {
 	let mut app = app();
 	app.register_component_as::<dyn simple_api::RequesterAPI<SceneNodeData>, Reader>();
-	store(&mut app).set_transform(HOUSE, Transform::from_xyz(300.0, 0.0, 0.0));
-	store(&mut app).set_transform(TREE, Transform::from_xyz(350.0, 0.0, 0.0));
+	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(300.0, 0.0, 0.0));
+	store(&mut app).set_transform(*TREE, Transform::from_xyz(350.0, 0.0, 0.0));
 	settle(&mut app);
 	let unloaded = load(&mut app, &[(200, 200, 60)]);
 	let &[group] = &unloaded[..] else { panic!("{unloaded:?}") };
 	let reader = app.world_mut().spawn(Reader::default()).id();
 	read(&mut app, reader, group, DirtyState::UpToDate);
-	store(&mut app).delete(HOUSE);
-	store(&mut app).delete(TREE);
+	store(&mut app).delete(*HOUSE);
+	store(&mut app).delete(*TREE);
 	settle(&mut app);
 	read(&mut app, reader, group, DirtyState::UpToDate);
 	settle(&mut app);
@@ -783,15 +785,15 @@ fn diffs_are_passed_when_another_reader_cancels() {
 	let mut app = app();
 	app.register_component_as::<dyn simple_api::RequesterAPI<SceneNodeData>, Reader>();
 	let [reader, other] = [(); 2].map(|_| app.world_mut().spawn(Reader::default()).id());
-	read(&mut app, reader, TREE, DirtyState::UpToDate);
+	read(&mut app, reader, *TREE, DirtyState::UpToDate);
 	settle(&mut app);
-	source(&mut app).change(TREE, SceneNodeDiff::Transform(Transform::from_xyz(170.0, 0.0, 0.0)));
+	source(&mut app).change(*TREE, SceneNodeDiff::Transform(Transform::from_xyz(170.0, 0.0, 0.0)));
 	app.update();
-	read(&mut app, reader, TREE, DirtyState::UpToDate);
-	let param_id = read(&mut app, other, TREE, DirtyState::UpToDate);
+	read(&mut app, reader, *TREE, DirtyState::UpToDate);
+	let param_id = read(&mut app, other, *TREE, DirtyState::UpToDate);
 	cancel_read(&mut app, other, param_id);
 	settle(&mut app);
-	assert_eq!(stored(&mut app, TREE).unwrap().0, DirtyState::UpToDate);
+	assert_eq!(stored(&mut app, *TREE).unwrap().0, DirtyState::UpToDate);
 }
 
 #[test]
@@ -799,17 +801,17 @@ fn nodes_can_be_read_without_loading_them() {
 	let mut app = app();
 	app.register_component_as::<dyn simple_api::RequesterAPI<SceneNodeData>, Reader>();
 	let reader = app.world_mut().spawn(Reader::default()).id();
-	let param_id = read(&mut app, reader, TREE, DirtyState::UpToDate);
+	let param_id = read(&mut app, reader, *TREE, DirtyState::UpToDate);
 	settle(&mut app);
 	let tree = Some((DirtyState::UpToDate, Some(entry(None, 150.0, 5, false))));
-	assert_eq!((stored(&mut app, TREE), loaded(&mut app)), (tree, vec![]));
+	assert_eq!((stored(&mut app, *TREE), loaded(&mut app)), (tree, vec![]));
 	// It is moved into the world and back, without asking the source again
-	source(&mut app).slow = [TREE].into();
-	assert_eq!((load(&mut app, &[(150, 5, 0)]), stored(&mut app, TREE)), (vec![TREE], tree));
-	assert_eq!((load(&mut app, &[]), stored(&mut app, TREE)), (vec![], tree));
+	source(&mut app).slow = [*TREE].into();
+	assert_eq!((load(&mut app, &[(150, 5, 0)]), stored(&mut app, *TREE)), (vec![*TREE], tree));
+	assert_eq!((load(&mut app, &[]), stored(&mut app, *TREE)), (vec![], tree));
 	cancel_read(&mut app, reader, param_id);
-	assert_eq!(stored(&mut app, TREE), None);
-	assert!(!source(&mut app).readers.contains(TREE));
+	assert_eq!(stored(&mut app, *TREE), None);
+	assert!(!source(&mut app).readers.contains(*TREE));
 }
 
 /// Remembers everything that was ever listed.
@@ -835,12 +837,12 @@ fn unloaded_nodes_are_not_listed_until_they_are_split() {
 		let params = SceneNodeRequest { region: NonZeroRegion::new(IVec3::ZERO, UVec3::splat(10)).unwrap(), max_size: 0 };
 		requester.request(reader, &[streaming_api::StorageRequestArgs { params: &params, allowed_tick: DirtyState::UpToDate }]);
 	}).unwrap();
-	store(&mut app).set_transform(PLANET, Transform::IDENTITY);
+	store(&mut app).set_transform(*PLANET, Transform::IDENTITY);
 	settle(&mut app);
 	source(&mut app).slow_children = false;
 	settle(&mut app);
-	assert_eq!(loaded(&mut app), [PLANET, CITY, TOWER]);
-	assert!(!app.world().get::<ListReader>(reader).unwrap().0.contains(&SURFACE));
+	assert_eq!(loaded(&mut app), [*PLANET, *CITY, *TOWER]);
+	assert!(!app.world().get::<ListReader>(reader).unwrap().0.contains(&*SURFACE));
 }
 
 #[test]
@@ -848,13 +850,13 @@ fn readers_do_not_disturb_each_other() {
 	let mut app = app();
 	app.register_component_as::<dyn simple_api::RequesterAPI<SceneNodeData>, Reader>();
 	let [reader, other] = [(); 2].map(|_| app.world_mut().spawn(Reader::default()).id());
-	read(&mut app, reader, TREE, DirtyState::UpToDate);
+	read(&mut app, reader, *TREE, DirtyState::UpToDate);
 	settle(&mut app);
-	source(&mut app).diffs.push((TREE, None));
+	source(&mut app).diffs.push((*TREE, None));
 	settle(&mut app);
-	let param_id = read(&mut app, other, TREE, DirtyState::UpToDate);
+	let param_id = read(&mut app, other, *TREE, DirtyState::UpToDate);
 	cancel_read(&mut app, other, param_id);
-	source(&mut app).diffs.push((TREE, None));
+	source(&mut app).diffs.push((*TREE, None));
 	settle(&mut app);
 	assert_eq!(app.world().get::<Reader>(reader).unwrap().dirtied, 2);
 }
@@ -864,19 +866,19 @@ fn only_diffs_that_were_applied_are_dropped() {
 	let mut app = app();
 	app.register_component_as::<dyn simple_api::RequesterAPI<SceneNodeData>, Reader>();
 	let reader = app.world_mut().spawn(Reader::default()).id();
-	read(&mut app, reader, TREE, DirtyState::UpToDate);
+	read(&mut app, reader, *TREE, DirtyState::UpToDate);
 	settle(&mut app);
 	let to = |x| SceneNodeDiff::Transform(Transform::from_xyz(x, 0.0, 0.0));
-	source(&mut app).change(TREE, to(151.0));
+	source(&mut app).change(*TREE, to(151.0));
 	app.update();
 	let tick = app.world().resource::<StateTick>().current_tick();
-	source(&mut app).change(TREE, to(152.0));
-	source(&mut app).diffs.push((TREE, None));
-	source(&mut app).change(TREE, to(153.0));
+	source(&mut app).change(*TREE, to(152.0));
+	source(&mut app).diffs.push((*TREE, None));
+	source(&mut app).change(*TREE, to(153.0));
 	app.update();
-	read(&mut app, reader, TREE, DirtyState::Dirty { tick });
+	read(&mut app, reader, *TREE, DirtyState::Dirty { tick });
 	settle(&mut app);
-	let (dirty_state, tree) = stored(&mut app, TREE).unwrap();
+	let (dirty_state, tree) = stored(&mut app, *TREE).unwrap();
 	assert_eq!((dirty_state, tree.unwrap().transform.translation.x), (DirtyState::Dirty { tick }, 152.0));
 }
 
@@ -889,7 +891,7 @@ fn random_edits() {
 }
 
 fn edit_randomly(seed: u64) {
-	const LOADED: [SceneNodeId; 7] = [HOUSE, DOOR, TREE, PLANET, CITY, TOWER, LAKE];
+	let loaded_ids = [*HOUSE, *DOOR, *TREE, *PLANET, *CITY, *TOWER, *LAKE];
 	let mut random = seed.wrapping_mul(0x9E3779B97F4A7C15);
 	let mut next = |max: u64| {
 		random ^= random << 13;
@@ -903,9 +905,9 @@ fn edit_randomly(seed: u64) {
 	let mut read_params: HashMap<SceneNodeId, ParamId> = HashMap::new();
 	let mut other_loaders: Vec<(Entity, (i32, u32, u32))> = Vec::new();
 	let mut scene = source(&mut app).entries.clone();
-	scene.retain(|id, _| LOADED.contains(id));
+	scene.retain(|id, _| loaded_ids.contains(id));
 	for step in 0..25 {
-		let id = LOADED[next(7)];
+		let id = loaded_ids[next(7)];
 		let transform = Transform::from_xyz(next(1200) as f32, 0.0, 0.0);
 		let ancestors = |scene: &HashMap<SceneNodeId, SceneNodeEntry>, id| {
 			std::iter::successors(Some(id), |id| scene.get(id)?.parent).collect::<Vec<_>>()
@@ -917,7 +919,7 @@ fn edit_randomly(seed: u64) {
 				if is_alive(&scene, id) { scene.get_mut(&id).unwrap().transform = transform; }
 			}
 			5..9 => {
-				let parent = [None, Some(LOADED[next(7)])][next(2)];
+				let parent = [None, Some(loaded_ids[next(7)])][next(2)];
 				store(&mut app).change_parent(id, parent, transform);
 				if is_alive(&scene, id) && parent.is_none_or(|parent| is_alive(&scene, parent) && !ancestors(&scene, parent).contains(&id)) {
 					(scene.get_mut(&id).unwrap().parent, scene.get_mut(&id).unwrap().transform) = (parent, transform);
@@ -928,9 +930,9 @@ fn edit_randomly(seed: u64) {
 				if is_alive(&scene, id) { scene.remove(&id); }
 			}
 		}
-		source(&mut app).slow = (0..next(3)).map(|_| LOADED[next(7)]).collect();
+		source(&mut app).slow = (0..next(3)).map(|_| loaded_ids[next(7)]).collect();
 		if next(3) == 0 {
-			let id = LOADED[next(7)];
+			let id = loaded_ids[next(7)];
 			let param_id = read(&mut app, reader, id, DirtyState::UpToDate);
 			read_params.insert(id, param_id);
 		} else if next(3) == 0 {
@@ -995,13 +997,13 @@ fn edit_randomly(seed: u64) {
 			assert!(node(&app, *id).is_some() || is_unloaded || !requests.iter().any(|request| overlaps(range, request)), "{seed} {step} {id:?} is missing");
 		}
 	}
-	assert!(source(&mut app).given.iter().all(|id| LOADED.contains(id)));
+	assert!(source(&mut app).given.iter().all(|id| loaded_ids.contains(id)));
 }
 
 struct Mass;
 
 #[derive(Component, Clone, Debug, PartialEq)]
-struct MassComponent(u64);
+struct MassComponent(SceneNodeId);
 
 impl DataType for Mass {
 	type Params = SceneNodeId;
@@ -1014,7 +1016,7 @@ impl ComponentData for Mass {
 }
 
 async fn compute_mass(id: Params<SceneNodeId>, sender: SimpleSender<Mass>) {
-	sender.pass(Some(MassComponent(id.0.0)));
+	sender.pass(Some(MassComponent(*id)));
 }
 
 #[derive(Component)]
@@ -1030,10 +1032,10 @@ fn only_nodes_of_the_loader_that_wants_it_get_more_data() {
 	settle(&mut app);
 	let nodes = |app: &App, loader| {
 		let mut nodes: Vec<_> = app.world().get::<LoaderNodes>(loader).unwrap().iter().collect();
-		nodes.sort_by_key(|id| id.0);
+		nodes.sort();
 		nodes
 	};
-	assert_eq!((nodes(&app, loader), loaded(&mut app)), (vec![HOUSE, DOOR], vec![HOUSE, DOOR, TREE]));
+	assert_eq!((nodes(&app, loader), loaded(&mut app)), (vec![*HOUSE, *DOOR], vec![*HOUSE, *DOOR, *TREE]));
 	for id in nodes(&app, loader) {
 		let entity = node(&app, id).unwrap();
 		app.world_mut().commands().entity(entity).want::<Mass>(id);
@@ -1043,8 +1045,8 @@ fn only_nodes_of_the_loader_that_wants_it_get_more_data() {
 		std::thread::sleep(std::time::Duration::from_millis(1));
 	}
 	let mass = |app: &App, id| app.world().get::<MassComponent>(node(app, id).unwrap()).cloned();
-	assert_eq!([HOUSE, DOOR, TREE].map(|id| mass(&app, id)), [Some(MassComponent(HOUSE.0)), Some(MassComponent(DOOR.0)), None]);
+	assert_eq!([*HOUSE, *DOOR, *TREE].map(|id| mass(&app, id)), [Some(MassComponent(*HOUSE)), Some(MassComponent(*DOOR)), None]);
 	app.world_mut().despawn(loader);
 	settle(&mut app);
-	assert_eq!(loaded(&mut app), [HOUSE, DOOR, TREE]);
+	assert_eq!(loaded(&mut app), [*HOUSE, *DOOR, *TREE]);
 }

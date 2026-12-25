@@ -25,7 +25,7 @@ use bile_data::{
 };
 use bile_math::NonZeroRegion;
 use bile_scene::{
-	LoaderNodes, NodeBounds, NodeListings, NodeReaders, SceneChildrenData, SceneLoader, SceneNode, SceneNodeData, SceneNodeEntry, SceneNodeId,
+	LoaderNodes, NodeBounds, NodeListings, NodeReaders, SceneChildrenData, SceneLoader, SceneNodeAllocator, SceneNodeData, SceneNodeEntry, SceneNodeId,
 	SceneNodeIndex, SceneNodeRequest, SceneNodesData, SceneQuery, UnloadedNode,
 	store::{SceneStore, SceneStorePlugin},
 };
@@ -55,7 +55,7 @@ const PUSH_DISTANCE: f32 = 20.0;
 
 /// The world is an unloaded cell. It is split into four smaller ones where it is too large, and the smallest into rocks
 /// and floating islands. An island has an unloaded node with the rocks that are on it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SceneryNode {
 	Cell { level: u8, cell: UVec2 },
 	Rock { cell: UVec2, index: u8 },
@@ -64,35 +64,28 @@ enum SceneryNode {
 	IslandRock { cell: UVec2, index: u8 },
 }
 
+#[derive(Resource, Default)]
+struct SceneryIds {
+	by_node: HashMap<SceneryNode, SceneNodeId>,
+	by_id: IdMap<SceneNodeId, SceneryNode>,
+}
+
+impl SceneryIds {
+	fn id(&mut self, node: SceneryNode, allocator: &mut SceneNodeAllocator) -> SceneNodeId {
+		if let Some(&id) = self.by_node.get(&node) { return id; }
+		let id = allocator.alloc();
+		self.by_node.insert(node, id);
+		self.by_id.insert(id, node);
+		id
+	}
+
+	fn node(&self, id: SceneNodeId) -> Option<SceneryNode> {
+		self.by_id.get(id).copied()
+	}
+}
+
 impl SceneryNode {
 	const ROOT: Self = Self::Cell { level: ROOT_LEVEL, cell: UVec2::ZERO };
-	const TAG: u64 = 0x5CE << 52; // No other nodes have ids with it
-
-	// A node always has the same id, so it can be unloaded and generated again
-	fn id(self) -> SceneNodeId {
-		let (kind, index, cell) = match self {
-			Self::Cell { level, cell } => (0, level, cell),
-			Self::Rock { cell, index } => (1, index, cell),
-			Self::Island { cell } => (2, 0, cell),
-			Self::IslandRocks { cell } => (3, 0, cell),
-			Self::IslandRock { cell, index } => (4, index, cell),
-		};
-		SceneNodeId::from_raw(Self::TAG | kind << 48 | (index as u64) << 40 | (cell.x as u64) << 20 | cell.y as u64)
-	}
-
-	fn from_id(SceneNodeId(id): SceneNodeId) -> Option<Self> {
-		if id & (0xFFF << 52) != Self::TAG { return None; }
-		let cell = UVec2::new((id >> 20) as u32 & 0xFFFFF, id as u32 & 0xFFFFF);
-		let index = (id >> 40) as u8;
-		match id >> 48 & 0xF {
-			0 => Some(Self::Cell { level: index, cell }),
-			1 => Some(Self::Rock { cell, index }),
-			2 => Some(Self::Island { cell }),
-			3 => Some(Self::IslandRocks { cell }),
-			4 => Some(Self::IslandRock { cell, index }),
-			_ => None,
-		}
-	}
 
 	fn children(self) -> Vec<Self> {
 		match self {
@@ -108,7 +101,7 @@ impl SceneryNode {
 	}
 
 	/// `None` for the rocks that stand on the terrain, they have a [`rock_entry`].
-	fn entry(self) -> Option<SceneNodeEntry> {
+	fn entry(self, ids: &mut SceneryIds, allocator: &mut SceneNodeAllocator) -> Option<SceneNodeEntry> {
 		let entry = match self {
 			Self::Cell { level, cell } => {
 				let size = CELL_SIZE << level;
@@ -131,7 +124,7 @@ impl SceneryNode {
 				}
 			}
 			Self::IslandRocks { cell } => SceneNodeEntry {
-				parent: Some(Self::Island { cell }.id()),
+				parent: Some(ids.id(Self::Island { cell }, allocator)),
 				transform: Transform::IDENTITY,
 				bounds: island_bounds(-(ROCK_RADII[0] as i32)),
 				unloaded: true,
@@ -140,7 +133,7 @@ impl SceneryNode {
 				let salt = 200 + index as u32 * 3;
 				let position = Vec2::from_angle(hash(cell, salt) * TAU) * hash(cell, salt + 1).sqrt() * (ISLAND_RADIUS as f32 - ROCK_MARGIN);
 				SceneNodeEntry {
-					parent: Some(Self::Island { cell }.id()),
+					parent: Some(ids.id(Self::Island { cell }, allocator)),
 					transform: Transform::from_xyz(position.x, 0.0, position.y).with_rotation(Quat::from_rotation_y(hash(cell, salt + 2) * TAU)),
 					bounds: rock_bounds(ROCK_RADII[0]),
 					unloaded: false,
@@ -238,20 +231,21 @@ impl ProducingNodeAPI<SceneChildrenData> for ScenerySource {
 struct SceneryFulfillerParams;
 
 impl DynParam<simple_api::FulfillerParams<SceneNodeData>> for SceneryFulfillerParams {
-	type Param = simple_api::Requester<'static, 'static, Heightmap>;
+	type Param = (simple_api::Requester<'static, 'static, Heightmap>, Res<'static, SceneryIds>);
 }
 
 impl simple_api::FulfillerAPI<SceneNodeData> for ScenerySource {
-	fn cost(&self, _: &mut simple_api::DynFulfillerParams<SceneNodeData>, requests: &[simple_api::CostArgs<'_, SceneNodeData>]) -> SmallVec<[Option<f32>; 4]> {
+	fn cost(&self, fulfiller_params: &mut simple_api::DynFulfillerParams<SceneNodeData>, requests: &[simple_api::CostArgs<'_, SceneNodeData>]) -> SmallVec<[Option<f32>; 4]> {
+		let (_, ids) = fulfiller_params.get::<SceneryFulfillerParams>();
 		requests.iter()
-			.map(|request| (SceneryNode::from_id(*request.params).is_some() && !self.given.contains(request.params)).then_some(1.0))
+			.map(|request| (ids.node(*request.params).is_some() && !self.given.contains(request.params)).then_some(1.0))
 			.collect()
 	}
 
 	fn request(&mut self, fulfiller_params: &mut simple_api::DynFulfillerParams<SceneNodeData>, requests: &mut Vec<simple_api::RequestArgs<SceneNodeData>>) {
-		let mut requester = fulfiller_params.get::<SceneryFulfillerParams>();
+		let (mut requester, ids) = fulfiller_params.get::<SceneryFulfillerParams>();
 		for request in requests.iter() {
-			let Some(SceneryNode::Rock { cell, index }) = SceneryNode::from_id(request.params) else { continue };
+			let Some(SceneryNode::Rock { cell, index }) = ids.node(request.params) else { continue };
 			self.ground.request(&mut requester, self.self_entity, rock_tile(cell, index), request.allowed_tick);
 		}
 		self.readers.request(requests);
@@ -276,8 +270,8 @@ impl OwnershipFulfillerAPI<SceneNodeData> for ScenerySource {
 
 impl ScenerySource {
 	/// The rocks on the terrain that something reads.
-	fn read_rocks(&self) -> impl Iterator<Item = (ParamId, TileKey)> {
-		self.readers.iter().filter_map(|(id, param_id)| match SceneryNode::from_id(id)? {
+	fn read_rocks<'a>(&'a self, ids: &'a SceneryIds) -> impl Iterator<Item = (ParamId, TileKey)> + 'a {
+		self.readers.iter().filter_map(|(id, param_id)| match ids.node(id)? {
 			SceneryNode::Rock { cell, index } => Some((param_id, rock_tile(cell, index))),
 			_ => None,
 		})
@@ -291,13 +285,14 @@ struct SceneryView<'a> {
 }
 
 impl SceneryView<'_> {
-	fn find_nodes(&self, request: SceneNodeRequest) -> Vec<SceneNodeId> {
+	fn find_nodes(&self, request: SceneNodeRequest, ids: &mut SceneryIds, allocator: &mut SceneNodeAllocator) -> Vec<SceneNodeId> {
 		let mut found = Vec::new();
 		let mut queue = vec![(SceneryNode::ROOT, Transform::IDENTITY)];
 		while let Some((node, parent_transform)) = queue.pop() {
-			if self.given.contains(&node.id()) { continue; }
-			let Some(entry) = node.entry() else {
-				found.push(node.id());
+			let id = ids.id(node, allocator);
+			if self.given.contains(&id) { continue; }
+			let Some(entry) = node.entry(ids, allocator) else {
+				found.push(id);
 				continue;
 			};
 			let world_transform = parent_transform * entry.transform;
@@ -306,11 +301,11 @@ impl SceneryView<'_> {
 				let is_split = self.requests.iter()
 					.any(|other| other.max_size < entry.bounds.size().max_element() && other.overlaps(&world_transform, entry.bounds));
 				if !is_split {
-					found.push(node.id());
+					found.push(id);
 					continue;
 				}
 			} else {
-				found.push(node.id());
+				found.push(id);
 			}
 			let children_transform = if entry.unloaded { parent_transform } else { world_transform };
 			queue.extend(node.children().into_iter().map(|child| (child, children_transform)));
@@ -321,23 +316,25 @@ impl SceneryView<'_> {
 
 fn dirty_lists(
 	mut source: Single<&mut ScenerySource>,
+	mut ids: ResMut<SceneryIds>,
+	mut allocator: ResMut<SceneNodeAllocator>,
 	mut lists: gather::DataDirtier<SceneNodesData>,
 	mut children_lists: gather::DataDirtier<SceneChildrenData>,
 ) {
 	let ScenerySource { given, listings, children, changed, .. } = &mut **source;
 	if !std::mem::take(changed) && !listings.changed() && !children.changed() { return; }
 	let view = SceneryView { given, requests: listings.requests().copied().collect() };
-	listings.update(&mut lists, |&request| Some(view.find_nodes(request).into_iter().collect()));
+	listings.update(&mut lists, |&request| Some(view.find_nodes(request, &mut ids, &mut allocator).into_iter().collect()));
 	children.update(&mut children_lists, |id| {
-		let node = SceneryNode::from_id(*id).filter(|_| !given.contains(id));
-		Some(node.into_iter().flat_map(SceneryNode::children).map(SceneryNode::id).filter(|id| !given.contains(id)).collect())
+		let node = ids.node(*id).filter(|_| !given.contains(id));
+		Some(node.into_iter().flat_map(SceneryNode::children).map(|child| ids.id(child, &mut allocator)).filter(|id| !given.contains(id)).collect())
 	});
 }
 
-fn dirty_rocks(mut source: Single<&mut ScenerySource>, mut dirtier: simple_api::DataDirtier<SceneNodeData>) {
+fn dirty_rocks(mut source: Single<&mut ScenerySource>, ids: Res<SceneryIds>, mut dirtier: simple_api::DataDirtier<SceneNodeData>) {
 	if source.ground.dirtied.is_empty() { return; }
 	let ground_dirtied = std::mem::take(&mut source.ground.dirtied);
-	let dirtied: Vec<_> = source.read_rocks()
+	let dirtied: Vec<_> = source.read_rocks(&ids)
 		.filter_map(|(param_id, tile_key)| {
 			let &last_clean_tick = ground_dirtied.get(&tile_key)?;
 			Some(simple_api::DirtyDataArgs { param_id, last_clean_tick, diff: None })
@@ -348,6 +345,8 @@ fn dirty_rocks(mut source: Single<&mut ScenerySource>, mut dirtier: simple_api::
 
 fn pass_scenery(
 	mut source: Single<&mut ScenerySource>,
+	mut ids: ResMut<SceneryIds>,
+	mut allocator: ResMut<SceneNodeAllocator>,
 	mut lists: gather::DataPasser<SceneNodesData>,
 	mut children_lists: gather::DataPasser<SceneChildrenData>,
 	mut nodes: simple_api::DataPasser<SceneNodeData>,
@@ -356,12 +355,12 @@ fn pass_scenery(
 	listings.answer(*self_entity, &mut lists);
 	children.answer(*self_entity, &mut children_lists);
 	readers.answer(*self_entity, &mut nodes, |id| {
-		let node = SceneryNode::from_id(id)?;
+		let node = ids.node(id)?;
 		if let SceneryNode::Rock { cell, index } = node {
 			let (heights, dirty_state) = ground.heights(rock_tile(cell, index))?;
 			return Some((Some(rock_entry(cell, index, heights)), *dirty_state));
 		}
-		Some((node.entry(), DirtyState::UpToDate))
+		Some((node.entry(&mut ids, &mut allocator), DirtyState::UpToDate))
 	});
 }
 
@@ -426,8 +425,8 @@ impl RockGround {
 	}
 }
 
-fn cancel_ground(mut source: Single<&mut ScenerySource>, mut requester: Requester<Heightmap>) {
-	let used: HashSet<TileKey> = source.read_rocks().map(|(_, tile_key)| tile_key).collect();
+fn cancel_ground(mut source: Single<&mut ScenerySource>, ids: Res<SceneryIds>, mut requester: Requester<Heightmap>) {
+	let used: HashSet<TileKey> = source.read_rocks(&ids).map(|(_, tile_key)| tile_key).collect();
 	let ScenerySource { self_entity, ground: RockGround { tiles, by_param, .. }, .. } = &mut **source;
 	let mut cancels = Vec::new();
 	tiles.retain(|tile_key, tile| {
@@ -440,10 +439,10 @@ fn cancel_ground(mut source: Single<&mut ScenerySource>, mut requester: Requeste
 }
 
 /// Heights that got dirty before a waiting rock was passed are requested again.
-fn restart_stale_ground(mut source: Single<&mut ScenerySource>, mut requester: Requester<Heightmap>) {
+fn restart_stale_ground(mut source: Single<&mut ScenerySource>, ids: Res<SceneryIds>, mut requester: Requester<Heightmap>) {
 	let ScenerySource { self_entity, ground, readers, .. } = &mut **source;
 	for (id, allowed_tick) in readers.waiting() {
-		let Some(SceneryNode::Rock { cell, index }) = SceneryNode::from_id(id) else { continue };
+		let Some(SceneryNode::Rock { cell, index }) = ids.node(id) else { continue };
 		ground.request(&mut requester, *self_entity, rock_tile(cell, index), allowed_tick);
 	}
 }
@@ -454,7 +453,7 @@ fn restart_stale_ground(mut source: Single<&mut ScenerySource>, mut requester: R
 struct SceneryMesh;
 
 impl DataType for SceneryMesh {
-	type Params = SceneNodeId;
+	type Params = SceneryNode;
 	type Data = Option<Mesh3d>;
 	type Diff = ();
 }
@@ -463,12 +462,12 @@ impl ComponentData for SceneryMesh {
 	type Component = Mesh3d;
 }
 
-async fn build_scenery_mesh(id: Params<SceneNodeId>, sender: SimpleSender<SceneryMesh>, meshes: MainThread<SResMut<Assets<Mesh>>>) {
-	let mesh = match SceneryNode::from_id(*id) {
-		Some(SceneryNode::Rock { cell, index }) => rock_mesh(rock_radius(index), cell, index as u32),
-		Some(SceneryNode::IslandRock { cell, index }) => rock_mesh(ROCK_RADII[0], cell, 200 + index as u32),
-		Some(SceneryNode::Island { .. }) => island_mesh(),
-		Some(SceneryNode::Cell { .. } | SceneryNode::IslandRocks { .. }) | None => {
+async fn build_scenery_mesh(node: Params<SceneryNode>, sender: SimpleSender<SceneryMesh>, meshes: MainThread<SResMut<Assets<Mesh>>>) {
+	let mesh = match *node {
+		SceneryNode::Rock { cell, index } => rock_mesh(rock_radius(index), cell, index as u32),
+		SceneryNode::IslandRock { cell, index } => rock_mesh(ROCK_RADII[0], cell, 200 + index as u32),
+		SceneryNode::Island { .. } => island_mesh(),
+		SceneryNode::Cell { .. } | SceneryNode::IslandRocks { .. } => {
 			sender.pass(None);
 			return;
 		}
@@ -500,14 +499,16 @@ fn island_mesh() -> Mesh {
 fn want_meshes(
 	mut commands: Commands,
 	index: Res<SceneNodeIndex>,
+	ids: Res<SceneryIds>,
 	loaders: Query<&LoaderNodes, With<MainRendering>>,
 	ignored: Query<(), Or<(With<Want<SceneryMesh>>, With<UnloadedNode>)>>,
 	wanting: Query<(Entity, &SceneNodeId), With<Want<SceneryMesh>>>,
 ) {
-	let rendered: HashSet<SceneNodeId> = loaders.iter().flat_map(LoaderNodes::iter).filter(|&id| SceneryNode::from_id(id).is_some()).collect();
+	let rendered: HashSet<SceneNodeId> = loaders.iter().flat_map(LoaderNodes::iter).filter(|&id| ids.node(id).is_some()).collect();
 	for &id in &rendered {
+		let Some(node) = ids.node(id) else { continue };
 		let Some(entity) = index.entity(id).filter(|&entity| !ignored.contains(entity)) else { continue };
-		commands.entity(entity).want::<SceneryMesh>(id);
+		commands.entity(entity).want::<SceneryMesh>(node);
 	}
 	for (entity, &id) in &wanting {
 		if !rendered.contains(&id) { commands.entity(entity).unwant::<SceneryMesh>().remove::<MeshMaterial3d<StandardMaterial>>(); }
@@ -520,9 +521,9 @@ struct SceneryMaterials {
 	island: Handle<StandardMaterial>,
 }
 
-fn add_scenery_materials(mut commands: Commands, materials: Res<SceneryMaterials>, nodes: Query<(Entity, &SceneNodeId), (With<Want<SceneryMesh>>, Added<Mesh3d>)>) {
+fn add_scenery_materials(mut commands: Commands, materials: Res<SceneryMaterials>, ids: Res<SceneryIds>, nodes: Query<(Entity, &SceneNodeId), (With<Want<SceneryMesh>>, Added<Mesh3d>)>) {
 	for (entity, &id) in &nodes {
-		let is_island = matches!(SceneryNode::from_id(id), Some(SceneryNode::Island { .. }));
+		let is_island = matches!(ids.node(id), Some(SceneryNode::Island { .. }));
 		commands.entity(entity).insert(MeshMaterial3d(if is_island { materials.island.clone() } else { materials.rock.clone() }));
 	}
 }
@@ -561,6 +562,7 @@ fn edit_scenery(
 	keys: Res<ButtonInput<KeyCode>>,
 	camera: Single<&GlobalTransform, With<LodCamera>>,
 	scene: SceneQuery,
+	ids: Res<SceneryIds>,
 	nodes: Query<(&SceneNodeId, &Transform, Option<&ChildOf>), Without<UnloadedNode>>,
 	transforms: Query<&GlobalTransform>,
 	mut store: Single<&mut SceneStore>,
@@ -570,7 +572,7 @@ fn edit_scenery(
 	let mut looked_at = None;
 	scene.raycast(camera.translation(), *camera.forward(), None, |hit| {
 		let (&id, &transform, parent) = nodes.get(hit.entity).ok()?;
-		SceneryNode::from_id(id)?;
+		ids.node(id)?;
 		looked_at = Some((id, transform, parent.map(ChildOf::parent)));
 		Some(hit.bounds_distance)
 	});
@@ -595,7 +597,8 @@ impl Plugin for SceneryPlugin {
 			.register_ownership_fulfiller::<SceneNodeData, ScenerySource>()
 			.register_component_as::<dyn RequesterAPI<Heightmap>, ScenerySource>()
 			.register_dyn_param::<simple_api::FulfillerParams<SceneNodeData>, SceneryFulfillerParams>()
-			.register_required_components::<SceneNode, Visibility>()
+			.init_resource::<SceneryIds>()
+			.register_required_components::<SceneNodeId, Visibility>()
 			.add_component_data::<SceneryMesh>()
 			.compute_simple::<SceneryMesh>()
 			.run(build_scenery_mesh)

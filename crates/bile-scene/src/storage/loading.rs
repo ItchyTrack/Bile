@@ -6,7 +6,7 @@ use bile_data::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use crate::{NodeBounds, SceneNode, SceneNodeData, SceneNodeEntry, SceneNodeId, UnloadedNode, loader::{LoaderNodes, LoaderWants}, source::as_of_now};
+use crate::{NodeBounds, SceneNodeData, SceneNodeEntry, SceneNodeId, UnloadedNode, loader::{LoaderNodes, LoaderWants}, source::as_of_now};
 use super::{Entry, Location, NodeQuery, SceneStorage, read_node};
 
 // ============================ Wanting ============================
@@ -112,7 +112,7 @@ impl Loading<'_, '_, '_> {
 		let param_id = self.storage.params.id(&id)?;
 		let Entry { node, stored_data: Some((location, ..)), .. } = self.storage.entries.get_mut(param_id)? else { return None };
 		let Some(entity) = *node else {
-			let mut entity = self.commands.spawn((SceneNode, id, data.transform, NodeBounds::new(data.bounds)));
+			let mut entity = self.commands.spawn((id, data.transform, NodeBounds::new(data.bounds)));
 			if let Some(parent) = parent { entity.insert(ChildOf(parent)); }
 			if data.unloaded { entity.insert(UnloadedNode); }
 			(*node, *location) = (Some(entity.id()), Location::Node);
@@ -123,7 +123,7 @@ impl Loading<'_, '_, '_> {
 		let previous = read_node(self.nodes, entity);
 		let mut shown = data;
 		if self.incomplete.contains(&id) {
-			(shown.bounds, shown.unloaded) = (NodeBounds::union_region(previous.bounds, data.bounds), previous.unloaded);
+			(shown.bounds, shown.unloaded) = (previous.bounds.union(data.bounds), previous.unloaded);
 		}
 		let mut commands = self.commands.entity(entity);
 		if shown.parent != previous.parent {
