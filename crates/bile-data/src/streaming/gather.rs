@@ -7,7 +7,7 @@ use small_map::FxSmallSet;
 use smallvec::SmallVec;
 use tracy_client::span;
 
-use crate::{DataType, DirtyState, ParamId, StateTick, cancel_range::in_cancel_range, dyn_system_params::{DynParam, RegisterDynParam}, id::IdMap};
+use crate::{BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId, StateTick, cancel_range::in_cancel_range, dyn_system_params::{DynParam, RegisterDynParam}, id::IdMap};
 use super::api::{CancelArgs, DirtyDataArgs, DynFulfillerParams, DynStorageFulfillerParams, FulfillerAPI, FulfillerParams, StorageFulfillerAPI, StoragePushArgs, StreamId, CostArgs, RequestArgs};
 
 // ============================ Producing API ============================
@@ -37,6 +37,7 @@ struct GatherStream {
 pub struct GatherFulfiller<DT: DataType> {
 	streams: FxHashMap<StreamId, GatherStream>,
 	by_param: IdMap<ParamId, SmallVec<[StreamId; 1]>>,
+	empty_finishes: Vec<(StreamId, ParamId)>,
 	_marker: PhantomData<fn() -> DT>,
 }
 
@@ -45,6 +46,7 @@ impl<DT: DataType> Default for GatherFulfiller<DT> {
 		Self {
 			streams: FxHashMap::default(),
 			by_param: IdMap::default(),
+			empty_finishes: Vec::new(),
 			_marker: PhantomData,
 		}
 	}
@@ -68,7 +70,7 @@ impl<DT: DataType> GatherFulfiller<DT> {
 impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 	fn cost(
 		&self,
-		fulfiller_params: &mut DynFulfillerParams<DT>,
+		_fulfiller_params: &mut DynFulfillerParams<DT>,
 		requests: &[CostArgs<'_, DT>],
 	) -> SmallVec<[Option<f32>; 4]> {
 		let _zone = span!("streaming::GatherFulfiller::cost");
@@ -94,6 +96,9 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 				nodes,
 			});
 			self.by_param.get_or_default(param_id).push(stream_id);
+			if entities.is_empty() {
+				self.empty_finishes.push((stream_id, param_id));
+			}
 		}
 	}
 	fn cancel(
@@ -190,18 +195,51 @@ impl<DT: DataType> DataDirtier<'_, '_, DT> {
 	}
 }
 
+fn finish_empty_gather_streams<DT: DataType>(
+	mut gather: ResMut<GatherFulfiller<DT>>,
+	mut storage: Single<One<&'static mut dyn StorageFulfillerAPI<DT>>, With<IsResource>>,
+	mut storage_params: DynStorageFulfillerParams<DT>,
+) {
+	let pending = std::mem::take(&mut gather.empty_finishes);
+	if pending.is_empty() { return; }
+	let mut stream_ids: SmallVec<[StreamId; 8]> = SmallVec::with_capacity(pending.len());
+	for (stream_id, param_id) in pending {
+		if gather.streams.remove(&stream_id).is_some() {
+			if let Some(param_streams) = gather.by_param.get_mut(param_id) {
+				param_streams.retain(|&mut id| id != stream_id);
+				if param_streams.is_empty() {
+					gather.by_param.remove(param_id);
+				}
+			}
+			stream_ids.push(stream_id);
+		}
+	}
+	if !stream_ids.is_empty() {
+		storage.finish(&mut storage_params, &stream_ids);
+	}
+}
+
 pub trait BileRegisterGather {
+	fn register_gather<DT: DataType>(&mut self) -> &mut Self;
 	fn register_producer_gather<DT, C>(&mut self) -> &mut Self
 	where DT: DataType, C: Component + ProducingNodeAPI<DT>;
 }
 
 impl BileRegisterGather for App {
+	fn register_gather<DT: DataType>(&mut self) -> &mut Self {
+		if self.world().contains_resource::<GatherFulfiller<DT>>() {
+			return self;
+		}
+		self.init_resource::<GatherFulfiller<DT>>()
+			.register_component_as::<dyn FulfillerAPI<DT>, GatherFulfiller<DT>>()
+			.register_dyn_param::<FulfillerParams<DT>, GatherSystemParams<DT>>()
+			.add_systems(BileDataSchedule, finish_empty_gather_streams::<DT>.in_set(BileDataSystemSet::PassData))
+	}
+
 	fn register_producer_gather<DT, C>(&mut self) -> &mut Self
 	where DT: DataType, C: Component + ProducingNodeAPI<DT>,
 	{
-		self.init_resource::<GatherFulfiller<DT>>()
+		self.register_gather::<DT>()
 			.register_component_as::<dyn ProducingNodeAPI<DT>, C>()
-			.register_component_as::<dyn FulfillerAPI<DT>, GatherFulfiller<DT>>()
-			.register_dyn_param::<FulfillerParams<DT>, GatherSystemParams<DT>>()
 	}
 }
