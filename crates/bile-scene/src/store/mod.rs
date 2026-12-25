@@ -1,7 +1,7 @@
 use bevy::prelude::*;
 use bevy_trait_query::RegisterExt;
 use bile_data::{
-	BileDataSchedule, BileDataSystemSet, DirtyState, IdMap, ParamId,
+	BileDataSchedule, BileDataSystemSet, DirtyState, IdMap, ParamId, StateTick,
 	cancel_range::in_cancel_range,
 	dyn_system_params::{DynParam, RegisterDynParam},
 	simple::{
@@ -71,13 +71,13 @@ struct NodesList {
 	listed: Option<FxHashSet<SceneNodeId>>, // None if something has to be known first
 }
 
-/// A request for [`SceneChildrenData`].
+/// A request for [`SceneChildrenData`]. The ones for a node that is taken from another source are continued here.
 struct ChildrenList {
 	id: SceneNodeId,
 	allowed_ticks: SmallVec<[DirtyState; 1]>, // what was not canceled
 	unanswered: SmallVec<[StreamId; 1]>,
 	listed: FxHashSet<SceneNodeId>,
-	lost: bool, // the node is given to another source, that has to be asked instead
+	dirty_state: DirtyState, // of the answers, dirty since the node was given to another source
 }
 
 /// The requests for the [`SceneNodeData`] of a node.
@@ -400,7 +400,9 @@ fn apply_edits(
 			Preparation::Unknown | Preparation::Impossible(_) => waiting = None,
 			Preparation::Missing(missing) => {
 				for (id, entry) in missing {
+					let param_id = children.param_id(id);
 					let children = children.get(id).unwrap_or_default();
+					if let Some(param_id) = param_id { store.continue_children_list(param_id, id, children); }
 					store.store(id, entry, children.iter().filter_map(|&child| Some((child, scene.data(child)??))), &mut allocator);
 					transfers.push(TransferArgs { to: store_entity, params: id });
 				}
@@ -456,6 +458,16 @@ impl SceneStore {
 		self.groups.group(key).nodes.iter().copied().chain(smaller).collect()
 	}
 
+	/// Everything that reads the `children` keeps them, and gets the diffs from the store from now on.
+	fn continue_children_list(&mut self, param_id: ParamId, id: SceneNodeId, children: &[SceneNodeId]) {
+		let list = self.children_lists.get_or_insert_with(param_id, || ChildrenList {
+			id, allowed_ticks: SmallVec::new(), unanswered: SmallVec::new(), listed: FxHashSet::default(), dirty_state: DirtyState::UpToDate,
+		});
+		if !list.allowed_ticks.contains(&DirtyState::UpToDate) { list.allowed_ticks.push(DirtyState::UpToDate); }
+		list.listed = children.iter().copied().collect();
+		list.dirty_state = DirtyState::UpToDate;
+	}
+
 	fn reader(&mut self, id: SceneNodeId, param_id: ParamId) -> &mut Reader {
 		let reader = self.readers.entry(id).or_insert_with(|| Reader { param_id, waiting: SmallVec::new(), used: false });
 		if reader.param_id != param_id { self.readers_by_param.remove(reader.param_id); }
@@ -471,14 +483,17 @@ impl streaming_api::FulfillerAPI<SceneChildrenData> for SceneStore {
 		_: &mut streaming_api::DynFulfillerParams<SceneChildrenData>,
 		requests: &[streaming_api::CostArgs<'_, SceneChildrenData>],
 	) -> SmallVec<[Option<f32>; 4]> {
-		requests.iter().map(|request| self.has(*request.params).then_some(1.0)).collect()
+		// What is in a node is already known while it is transferred to the store
+		requests.iter().map(|request| (self.nodes.contains_key(request.params) || self.has(*request.params)).then_some(1.0)).collect()
 	}
 
 	fn request(&mut self, _: &mut streaming_api::DynFulfillerParams<SceneChildrenData>, requests: &mut Vec<streaming_api::RequestArgs<SceneChildrenData>>) {
 		for streaming_api::RequestArgs { stream_id, param_id, params: id, allowed_tick } in requests.drain(..) {
 			if !self.children_lists.contains(param_id) {
 				let listed = self.children(id);
-				self.children_lists.insert(param_id, ChildrenList { id, allowed_ticks: SmallVec::new(), unanswered: SmallVec::new(), listed, lost: false });
+				self.children_lists.insert(param_id, ChildrenList {
+					id, allowed_ticks: SmallVec::new(), unanswered: SmallVec::new(), listed, dirty_state: DirtyState::UpToDate,
+				});
 			}
 			let list = &mut self.children_lists[param_id];
 			if !list.allowed_ticks.contains(&allowed_tick) { list.allowed_ticks.push(allowed_tick); }
@@ -526,13 +541,15 @@ impl SimpleFulfillerAPI<SceneNodeData> for SceneStore {
 struct StoreOwnershipParams;
 
 impl DynParam<OwnershipFulfillerParams<SceneNodeData>> for StoreOwnershipParams {
-	type Param = ResMut<'static, SceneNodeAllocator>;
+	type Param = (ResMut<'static, SceneNodeAllocator>, Res<'static, StateTick>);
 }
 
 impl OwnershipFulfillerAPI<SceneNodeData> for SceneStore {
 	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<SceneNodeData>, params: &[&SceneNodeId]) {
-		let mut allocator = ownership_params.get::<StoreOwnershipParams>();
-		for (_, list) in self.children_lists.iter_mut() { list.lost |= params.contains(&&list.id); }
+		let (mut allocator, tick) = ownership_params.get::<StoreOwnershipParams>();
+		for (_, list) in self.children_lists.iter_mut() {
+			if params.contains(&&list.id) { list.dirty_state = DirtyState::Dirty { tick: tick.current_tick() }; }
+		}
 		for &&id in params {
 			let Some(node) = self.nodes.remove(&id) else { continue };
 			self.given.insert(id, node.entry);
@@ -546,7 +563,7 @@ impl OwnershipFulfillerAPI<SceneNodeData> for SceneStore {
 	}
 
 	fn gain_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<SceneNodeData>, gains: &mut Vec<GainOwnershipArgs<SceneNodeData>>) {
-		let mut allocator = ownership_params.get::<StoreOwnershipParams>();
+		let (mut allocator, _) = ownership_params.get::<StoreOwnershipParams>();
 		for GainOwnershipArgs { param_id, params: id, data, .. } in gains.drain(..) {
 			self.given.remove(&id);
 			let node = self.nodes.get_mut(&id).expect("Nodes are only transferred to the store by its edits");
@@ -594,6 +611,7 @@ fn update_lists(
 		*listed = found;
 	}
 	store.lists = lists;
+	needed.children.extend(store.nodes.keys()); // to dirty them, also for those that requested them from the previous source
 	(foreign.wanted, children.wanted) = (needed.nodes, needed.children);
 	if diffs.is_empty() { return; }
 	let last_clean_tick = dirtier.current_tick();
@@ -606,27 +624,19 @@ fn update_lists(
 fn update_children_lists(mut store: Single<&mut SceneStore>, mut dirtier: streaming_api::DataDirtier<SceneChildrenData>) {
 	if !store.changed || store.children_lists.is_empty() { return; }
 	let mut lists = std::mem::take(&mut store.children_lists);
-	let mut diffs: Vec<(ParamId, Option<SceneNodesDiff>)> = Vec::new();
-	let mut lost = Vec::new();
+	let mut diffs: Vec<(ParamId, SceneNodesDiff)> = Vec::new();
 	for (param_id, list) in lists.iter_mut() {
-		if list.lost {
-			if list.unanswered.is_empty() { lost.push(param_id); }
-			continue;
-		}
+		if list.dirty_state != DirtyState::UpToDate { continue; } // the new source dirties it
 		let children = store.children(list.id);
-		diffs.extend(children.difference(&list.listed).map(|&id| (param_id, Some(SceneNodesDiff::Added(id)))));
-		diffs.extend(list.listed.difference(&children).map(|&id| (param_id, Some(SceneNodesDiff::Removed(id)))));
+		diffs.extend(children.difference(&list.listed).map(|&id| (param_id, SceneNodesDiff::Added(id))));
+		diffs.extend(list.listed.difference(&children).map(|&id| (param_id, SceneNodesDiff::Removed(id))));
 		list.listed = children;
-	}
-	for param_id in lost {
-		lists.remove(param_id);
-		diffs.push((param_id, None));
 	}
 	store.children_lists = lists;
 	if diffs.is_empty() { return; }
 	let last_clean_tick = dirtier.current_tick();
 	let dirtied: Vec<_> = diffs.iter()
-		.map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id: *param_id, last_clean_tick, diff: diff.as_ref() })
+		.map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id: *param_id, last_clean_tick, diff: Some(diff) })
 		.collect();
 	dirtier.mark_dirty(&dirtied);
 }
@@ -659,14 +669,12 @@ fn pass_lists(store: Single<(Entity, &mut SceneStore)>, mut passer: gather::Data
 }
 
 fn pass_children_lists(mut store: Single<&mut SceneStore>, mut passer: streaming_api::DataPasser<SceneChildrenData>) {
-	let SceneStore { children_lists, changed, .. } = &mut **store;
 	let mut pushes = Vec::new();
 	let mut finishes = Vec::new();
-	for (_, ChildrenList { unanswered, listed, lost, .. }) in children_lists.iter_mut() {
+	for (_, ChildrenList { unanswered, listed, dirty_state, .. }) in store.children_lists.iter_mut() {
 		for stream_id in unanswered.drain(..) {
-			pushes.extend(listed.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: DirtyState::UpToDate, data }));
+			pushes.extend(listed.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: *dirty_state, data }));
 			finishes.push(stream_id);
-			*changed |= *lost; // is dirtied after the answer
 		}
 	}
 	if finishes.is_empty() { return; }

@@ -41,7 +41,9 @@ impl DataType for SceneNodesData {
 
 /// The nodes directly in a node, or what an unloaded node is split into. Only passed by the source that owns the node.
 ///
-/// A source that loses the ownership of the node has to dirty this without a diff, so that it is requested from the new one.
+/// It is not dirtied when the node gets another owner, because what is in the node stays the same. The new source keeps the
+/// request that it had to make before (see [`SceneNodeData`]), so it has the [`ParamId`](bile_data::ParamId) to dirty this
+/// with when it changes. Streams that the previous source did not finish are not [`DirtyState::UpToDate`] anymore.
 pub struct SceneChildrenData;
 
 impl DataType for SceneChildrenData {

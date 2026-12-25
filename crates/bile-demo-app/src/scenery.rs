@@ -8,14 +8,14 @@ use bevy::{ecs::system::lifetimeless::SResMut, mesh::VertexAttributeValues, prel
 use bevy_trait_query::RegisterExt;
 use bile_components::{AddComponentData, ComponentData, Want, WantCommands};
 use bile_data::{
-	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, IdMap, ParamId,
+	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, IdMap, ParamId, StateTick,
 	async_compute::{BileAddAsyncComputeSimple, MainThread, Params, SimpleSender},
 	cancel_range::in_cancel_range,
 	dyn_system_params::{DynParam, RegisterDynParam},
 	simple::{
 		api::{self as simple_api, Requester, RequesterAPI, SimpleRequesterAPI},
 		ownership::{
-			api::{DynOwnershipFulfillerParams, GainOwnershipArgs, OwnershipFulfillerAPI},
+			api::{DynOwnershipFulfillerParams, GainOwnershipArgs, OwnershipFulfillerAPI, OwnershipFulfillerParams},
 			storage::BileRegisterOwnershipFulfiller,
 		},
 	},
@@ -226,6 +226,7 @@ struct ChildrenList {
 	node: SceneryNode,
 	allowed_ticks: SmallVec<[DirtyState; 1]>, // what was not canceled
 	unanswered: SmallVec<[StreamId; 1]>,
+	dirty_state: DirtyState, // of the answers, dirty since the node was given to another source
 }
 
 /// The requests for the [`SceneNodeData`] of a node.
@@ -286,7 +287,7 @@ impl streaming_api::FulfillerAPI<SceneChildrenData> for ScenerySource {
 		for streaming_api::RequestArgs { stream_id, param_id, params: id, allowed_tick } in requests.drain(..) {
 			let Some(node) = ids.node(id) else { continue };
 			let list = self.children_lists.get_or_insert_with(param_id, || {
-				ChildrenList { id, node, allowed_ticks: SmallVec::new(), unanswered: SmallVec::new() }
+				ChildrenList { id, node, allowed_ticks: SmallVec::new(), unanswered: SmallVec::new(), dirty_state: DirtyState::UpToDate }
 			});
 			if !list.allowed_ticks.contains(&allowed_tick) { list.allowed_ticks.push(allowed_tick); }
 			list.unanswered.push(stream_id);
@@ -348,8 +349,18 @@ impl simple_api::FulfillerAPI<SceneNodeData> for ScenerySource {
 	}
 }
 
+struct SceneryOwnershipParams;
+
+impl DynParam<OwnershipFulfillerParams<SceneNodeData>> for SceneryOwnershipParams {
+	type Param = Res<'static, StateTick>;
+}
+
 impl OwnershipFulfillerAPI<SceneNodeData> for ScenerySource {
-	fn lose_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<SceneNodeData>, params: &[&SceneNodeId]) {
+	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<SceneNodeData>, params: &[&SceneNodeId]) {
+		let tick = ownership_params.get::<SceneryOwnershipParams>().current_tick();
+		for (_, list) in self.children_lists.iter_mut() {
+			if params.contains(&&list.id) { list.dirty_state = DirtyState::Dirty { tick }; }
+		}
 		for &&id in params {
 			self.given.insert(id);
 			self.newly_given.push(id);
@@ -443,19 +454,16 @@ fn dirty_children_lists(
 	let ScenerySource { newly_given, children_lists, .. } = &mut **source;
 	if newly_given.is_empty() { return; }
 	let newly_given = std::mem::take(newly_given);
-	let mut diffs: Vec<(ParamId, Option<SceneNodesDiff>)> = Vec::new();
+	let mut diffs: Vec<(ParamId, SceneNodesDiff)> = Vec::new();
 	for (param_id, list) in children_lists.iter() {
-		if newly_given.contains(&list.id) {
-			diffs.push((param_id, None)); // has to be requested from the new source
-			continue;
-		}
+		if list.dirty_state != DirtyState::UpToDate { continue; } // the new source dirties it
 		let children = list.node.children().into_iter().map(|child| ids.id(child, &mut allocator));
-		diffs.extend(children.filter(|id| newly_given.contains(id)).map(|id| (param_id, Some(SceneNodesDiff::Removed(id)))));
+		diffs.extend(children.filter(|id| newly_given.contains(id)).map(|id| (param_id, SceneNodesDiff::Removed(id))));
 	}
 	if diffs.is_empty() { return; }
 	let last_clean_tick = dirtier.current_tick();
 	let dirtied: Vec<_> = diffs.iter()
-		.map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id: *param_id, last_clean_tick, diff: diff.as_ref() })
+		.map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id: *param_id, last_clean_tick, diff: Some(diff) })
 		.collect();
 	dirtier.mark_dirty(&dirtied);
 }
@@ -494,18 +502,17 @@ fn pass_children_lists(
 	mut allocator: ResMut<SceneNodeAllocator>,
 	mut passer: streaming_api::DataPasser<SceneChildrenData>,
 ) {
-	let ScenerySource { given, newly_given, children_lists, .. } = &mut **source;
+	let ScenerySource { given, children_lists, .. } = &mut **source;
 	let mut pushes = Vec::new();
 	let mut finishes = Vec::new();
-	for (_, ChildrenList { id, node, unanswered, .. }) in children_lists.iter_mut() {
+	for (_, ChildrenList { node, unanswered, dirty_state, .. }) in children_lists.iter_mut() {
 		if unanswered.is_empty() { continue; }
-		if given.contains(id) { newly_given.push(*id); } // was given before this answer, so it is dirtied after it
 		let children: SmallVec<[SceneNodeId; 12]> = node.children().into_iter()
 			.map(|child| ids.id(child, &mut allocator))
 			.filter(|id| !given.contains(id))
 			.collect();
 		for stream_id in unanswered.drain(..) {
-			pushes.extend(children.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: DirtyState::UpToDate, data }));
+			pushes.extend(children.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: *dirty_state, data }));
 			finishes.push(stream_id);
 		}
 	}
@@ -782,6 +789,7 @@ impl Plugin for SceneryPlugin {
 			.register_ownership_fulfiller::<SceneNodeData, ScenerySource>()
 			.register_component_as::<dyn RequesterAPI<Heightmap>, ScenerySource>()
 			.register_dyn_param::<simple_api::FulfillerParams<SceneNodeData>, SceneryFulfillerParams>()
+			.register_dyn_param::<OwnershipFulfillerParams<SceneNodeData>, SceneryOwnershipParams>()
 			.init_resource::<SceneryIds>()
 			.register_required_components::<SceneNodeId, Visibility>()
 			.add_component_data::<SceneryMesh>()
