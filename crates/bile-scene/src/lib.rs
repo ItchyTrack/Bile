@@ -10,9 +10,7 @@ pub mod store;
 pub use bounds::NodeBounds;
 pub use bvh::{DerivedNodeBounds, RootSceneBvh, SceneBvh, update_scene_bvhs};
 pub use loader::{LoaderNodes, SceneLoader, SceneLoaderPlugin};
-pub use node::{
-	NodeBoundsData, NodeBoundsParts, SceneNodeAllocator, SceneNodeId, SceneNodeIndex, SceneNodePlugin, UnloadedNode,
-};
+pub use node::{SceneNodeAllocator, SceneNodeId, SceneNodeIndex, SceneNodePlugin, UnloadedNode};
 pub use query::{SceneQuery, SceneRaycastHit, effective_max_distance, invert_unit_transform};
 pub use source::{
 	NodeListings, NodeReaders, SceneChildrenData, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeRequest, SceneNodesData,
