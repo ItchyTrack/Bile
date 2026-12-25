@@ -92,7 +92,9 @@ impl ProducingNodeAPI<SceneChildrenData> for TestSource {
 
 impl SimpleFulfillerAPI<SceneNodeData> for TestSource {
 	fn cost(&self, requests: &[simple_api::CostArgs<'_, SceneNodeData>]) -> SmallVec<[Option<f32>; 4]> {
-		requests.iter().map(|request| (self.entries.contains_key(request.params) && !self.given.contains(request.params)).then_some(1.0)).collect()
+		// Also of one that was deleted, while something reads it
+		let is_known = |id: &SceneNodeId| self.entries.contains_key(id) || self.readers.contains(*id);
+		requests.iter().map(|request| (is_known(request.params) && !self.given.contains(request.params)).then_some(1.0)).collect()
 	}
 	fn request(&mut self, requests: &mut Vec<simple_api::RequestArgs<SceneNodeData>>) { self.readers.request(requests); }
 	fn cancel(&mut self, cancels: &[simple_api::CancelArgs]) { self.readers.cancel(cancels); }
@@ -984,7 +986,7 @@ fn edit_randomly(seed: u64) {
 			assert_eq!(dirty_state, Some(DirtyState::UpToDate), "{seed} {step} {id:?}");
 		}
 		let mut of_loaders: Vec<SceneNodeId> = app.world_mut().query::<&LoaderNodes>().iter(app.world()).flat_map(LoaderNodes::iter).collect();
-		of_loaders.sort_by_key(|id| id.0);
+		of_loaders.sort();
 		of_loaders.dedup();
 		assert_eq!(of_loaders, loaded(&mut app), "{seed} {step}");
 		for &id in read_params.keys().filter(|&&id| is_alive(&scene, id)) {
