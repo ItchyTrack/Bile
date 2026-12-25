@@ -82,6 +82,11 @@ impl SceneStorage {
 		self.entry(id)?.data(nodes)
 	}
 
+	/// If no source has the node now, because the new one did not get it yet.
+	pub(crate) fn is_transferred(&self, id: SceneNodeId) -> bool {
+		self.params.id(&id).is_some_and(|param_id| self.transfers.contains(param_id) || self.completed_transfers.contains(param_id))
+	}
+
 	/// If the loaders want the node, so its data stays here. Every node that is in the world is wanted.
 	pub(crate) fn is_wanted(&self, id: SceneNodeId) -> bool {
 		self.entry(id).is_some_and(|entry| entry.requesters.get(&self.entity).is_some())

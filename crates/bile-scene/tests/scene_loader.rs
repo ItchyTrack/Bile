@@ -1,4 +1,4 @@
-use std::{collections::{HashMap, HashSet}, sync::LazyLock};
+use std::{collections::{BTreeSet, HashMap, HashSet}, sync::LazyLock};
 
 use bevy::{ecs::system::RunSystemOnce, prelude::*};
 use bevy_trait_query::RegisterExt;
@@ -6,6 +6,7 @@ use bile_components::{AddComponentData, ComponentData, WantCommands};
 use bile_data::{
 	ArenaId, BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId, StateTick,
 	async_compute::{BileAddAsyncComputeSimple, Params, SimpleSender},
+	cancel_range::in_cancel_range,
 	simple::{
 		api::{self as simple_api, SimpleFulfillerAPI},
 		ownership::{
@@ -14,13 +15,13 @@ use bile_data::{
 		},
 	},
 	streaming::{
-		api as streaming_api,
+		api::{self as streaming_api, StreamId},
 		gather::{self, BileRegisterGather, ProducingNodeAPI},
 	},
 };
 use bile_math::NonZeroRegion;
 use bile_scene::{
-	LoaderNodes, NodeBounds, NodeListings, NodeReaders, SceneChildrenData, SceneLoader, SceneNodeAllocator, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeId,
+	LoaderNodes, NodeBounds, SceneChildrenData, SceneLoader, SceneNodeAllocator, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeId,
 	SceneNodeIndex, SceneNodeRequest, SceneNodes, SceneNodesData, SceneNodesDiff, UnloadedNode,
 	store::{SceneStore, SceneStorePlugin},
 };
@@ -47,15 +48,34 @@ struct TestSource {
 	slow: HashSet<SceneNodeId>, // not passed yet
 	slow_lists: bool,
 	slow_children: bool,
-	listings: NodeListings<SceneNodesData>,
-	children_listings: NodeListings<SceneChildrenData>,
-	readers: NodeReaders,
+	lists: HashMap<ParamId, TestList<SceneNodeRequest>>,
+	children_lists: HashMap<ParamId, TestList<SceneNodeId>>,
+	readers: HashMap<SceneNodeId, TestReader>,
 	diffs: Vec<(SceneNodeId, Option<SceneNodeDiff>)>,
+}
+
+/// All the lists are only requested as [`DirtyState::UpToDate`].
+struct TestList<T> {
+	params: T,
+	unanswered: Vec<StreamId>,
+	listed: Option<HashSet<SceneNodeId>>,
+}
+
+#[derive(Default)]
+struct TestReader {
+	param_id: Option<ParamId>,
+	waiting: BTreeSet<DirtyState>,
+	used: bool,
 }
 
 impl TestSource {
 	fn children(&self, id: SceneNodeId) -> impl Iterator<Item = SceneNodeId> {
 		self.children.get(&id).into_iter().flatten().copied().filter(|id| !self.given.contains(id) && self.entries.contains_key(id))
+	}
+
+	/// Also a node that was deleted, while something reads it.
+	fn has(&self, id: SceneNodeId) -> bool {
+		(self.entries.contains_key(&id) || self.readers.contains_key(&id)) && !self.given.contains(&id)
 	}
 
 	fn find_nodes(&self, request: SceneNodeRequest, all_requests: &[SceneNodeRequest]) -> Vec<SceneNodeId> {
@@ -81,69 +101,151 @@ impl TestSource {
 }
 
 impl ProducingNodeAPI<SceneNodesData> for TestSource {
-	fn request(&mut self, requests: &[streaming_api::RequestArgs<SceneNodesData>]) { self.listings.request(requests); }
-	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) { self.listings.cancel(cancels); }
+	fn request(&mut self, requests: &[streaming_api::RequestArgs<SceneNodesData>]) {
+		for request in requests {
+			let list = self.lists.entry(request.param_id).or_insert_with(|| TestList { params: request.params, unanswered: Vec::new(), listed: None });
+			list.unanswered.push(request.stream_id);
+		}
+	}
+	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
+		for cancel in cancels { self.lists.remove(&cancel.param_id); }
+	}
 }
 
-impl ProducingNodeAPI<SceneChildrenData> for TestSource {
-	fn request(&mut self, requests: &[streaming_api::RequestArgs<SceneChildrenData>]) { self.children_listings.request(requests); }
-	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) { self.children_listings.cancel(cancels); }
+impl streaming_api::FulfillerAPI<SceneChildrenData> for TestSource {
+	fn cost(
+		&self,
+		_: &mut streaming_api::DynFulfillerParams<SceneChildrenData>,
+		requests: &[streaming_api::CostArgs<'_, SceneChildrenData>],
+	) -> SmallVec<[Option<f32>; 4]> {
+		requests.iter().map(|request| self.has(*request.params).then_some(1.0)).collect()
+	}
+	fn request(&mut self, _: &mut streaming_api::DynFulfillerParams<SceneChildrenData>, requests: &mut Vec<streaming_api::RequestArgs<SceneChildrenData>>) {
+		for request in requests.drain(..) {
+			let list = self.children_lists.entry(request.param_id).or_insert_with(|| TestList { params: request.params, unanswered: Vec::new(), listed: None });
+			list.unanswered.push(request.stream_id);
+		}
+	}
+	fn cancel(&mut self, _: &mut streaming_api::DynFulfillerParams<SceneChildrenData>, cancels: &[streaming_api::CancelArgs]) {
+		for cancel in cancels { self.children_lists.remove(&cancel.param_id); }
+	}
 }
 
 impl SimpleFulfillerAPI<SceneNodeData> for TestSource {
 	fn cost(&self, requests: &[simple_api::CostArgs<'_, SceneNodeData>]) -> SmallVec<[Option<f32>; 4]> {
-		// Also of one that was deleted, while something reads it
-		let is_known = |id: &SceneNodeId| self.entries.contains_key(id) || self.readers.contains(*id);
-		requests.iter().map(|request| (is_known(request.params) && !self.given.contains(request.params)).then_some(1.0)).collect()
+		requests.iter().map(|request| self.has(*request.params).then_some(1.0)).collect()
 	}
-	fn request(&mut self, requests: &mut Vec<simple_api::RequestArgs<SceneNodeData>>) { self.readers.request(requests); }
-	fn cancel(&mut self, cancels: &[simple_api::CancelArgs]) { self.readers.cancel(cancels); }
+	fn request(&mut self, requests: &mut Vec<simple_api::RequestArgs<SceneNodeData>>) {
+		for simple_api::RequestArgs { param_id, params: id, allowed_tick } in requests.drain(..) {
+			let reader = self.readers.entry(id).or_default();
+			reader.param_id = Some(param_id);
+			reader.waiting.insert(allowed_tick);
+		}
+	}
+	fn cancel(&mut self, cancels: &[simple_api::CancelArgs]) {
+		for &simple_api::CancelArgs { param_id, latest, oldest } in cancels {
+			self.readers.retain(|_, reader| {
+				if reader.param_id != Some(param_id) { return true; }
+				reader.waiting.retain(|&allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
+				if latest == DirtyState::UpToDate && oldest.is_none() { reader.used = false; }
+				reader.used || !reader.waiting.is_empty()
+			});
+		}
+	}
 }
 
 impl SimpleOwnershipFulfillerAPI<SceneNodeData> for TestSource {
 	fn lose_ownership(&mut self, params: &[&SceneNodeId]) {
 		self.given.extend(params.iter().copied());
-		self.readers.give(params);
+		for id in params {
+			if let Some(reader) = self.readers.get_mut(id) { reader.waiting.retain(|&allowed_tick| allowed_tick == DirtyState::UpToDate); }
+		}
 	}
 	fn gain_ownership(&mut self, gains: &mut Vec<GainOwnershipArgs<SceneNodeData>>) {
 		for gain in gains.drain(..) {
 			self.given.remove(&gain.params);
 			self.entries.insert(gain.params, gain.data.flatten().unwrap());
+			let Some(param_id) = gain.param_id else { continue };
+			let reader = self.readers.entry(gain.params).or_default();
+			(reader.param_id, reader.used) = (Some(param_id), true);
 		}
 	}
+}
+
+fn list_diffs(param_id: ParamId, listed: &HashSet<SceneNodeId>, found: &HashSet<SceneNodeId>) -> Vec<(ParamId, Option<SceneNodesDiff>)> {
+	let added = found.difference(listed).map(|&id| SceneNodesDiff::Added(id));
+	added.chain(listed.difference(found).map(|&id| SceneNodesDiff::Removed(id))).map(|diff| (param_id, Some(diff))).collect()
 }
 
 fn dirty_test_data(
 	mut source: Single<&mut TestSource>,
 	mut lists: gather::DataDirtier<SceneNodesData>,
-	mut children: gather::DataDirtier<SceneChildrenData>,
+	mut children: streaming_api::DataDirtier<SceneChildrenData>,
 	mut nodes: simple_api::DataDirtier<SceneNodeData>,
 ) {
 	let last_clean_tick = nodes.current_tick();
 	for (id, diff) in std::mem::take(&mut source.diffs) {
-		let Some((_, param_id)) = source.readers.iter().find(|&(reader, _)| reader == id) else { continue };
+		let Some(param_id) = source.readers.get(&id).and_then(|reader| reader.param_id) else { continue };
 		nodes.mark_dirty(&[simple_api::DirtyDataArgs { param_id, last_clean_tick, diff: diff.as_ref() }]);
 	}
-	let mut listings = std::mem::take(&mut source.listings);
-	let requests: Vec<_> = listings.requests().copied().collect();
-	listings.update(&mut lists, |&request| Some(source.find_nodes(request, &requests).into_iter().collect()));
-	source.listings = listings;
-	let mut listings = std::mem::take(&mut source.children_listings);
-	listings.update(&mut children, |&id| Some(source.children(id).filter(|_| !source.given.contains(&id)).collect()));
-	source.children_listings = listings;
+
+	let mut diffs = Vec::new();
+	let requests: Vec<_> = source.lists.values().map(|list| list.params).collect();
+	for (param_id, mut list) in std::mem::take(&mut source.lists) {
+		let found: HashSet<_> = source.find_nodes(list.params, &requests).into_iter().collect();
+		if let Some(listed) = &list.listed { diffs.extend(list_diffs(param_id, listed, &found)); }
+		list.listed = Some(found);
+		source.lists.insert(param_id, list);
+	}
+	lists.mark_dirty(&diffs.iter().map(|&(param_id, ref diff)| streaming_api::DirtyDataArgs { param_id, last_clean_tick, diff: diff.as_ref() }).collect::<Vec<_>>());
+
+	let mut diffs = Vec::new();
+	for (param_id, mut list) in std::mem::take(&mut source.children_lists) {
+		if source.given.contains(&list.params) && list.listed.is_some() && list.unanswered.is_empty() {
+			diffs.push((param_id, None));
+			continue;
+		}
+		let found: HashSet<_> = source.children(list.params).collect();
+		if let Some(listed) = &list.listed { diffs.extend(list_diffs(param_id, listed, &found)); }
+		list.listed = Some(found);
+		source.children_lists.insert(param_id, list);
+	}
+	children.mark_dirty(&diffs.iter().map(|&(param_id, ref diff)| streaming_api::DirtyDataArgs { param_id, last_clean_tick, diff: diff.as_ref() }).collect::<Vec<_>>());
 }
 
 fn pass_test_data(
 	source: Single<(Entity, &mut TestSource)>,
 	mut lists: gather::DataPasser<SceneNodesData>,
-	mut children: gather::DataPasser<SceneChildrenData>,
+	mut children: streaming_api::DataPasser<SceneChildrenData>,
 	mut nodes: simple_api::DataPasser<SceneNodeData>,
 ) {
 	let (entity, mut source) = source.into_inner();
-	let TestSource { entries, slow, slow_lists, slow_children, listings, children_listings, readers, .. } = &mut *source;
-	if !*slow_lists { listings.answer(entity, &mut lists); }
-	if !*slow_children { children_listings.answer(entity, &mut children); }
-	readers.answer(entity, &mut nodes, |id| (!slow.contains(&id)).then(|| (entries.get(&id).copied(), DirtyState::UpToDate)));
+	let source = &mut *source;
+	for list in source.lists.values_mut().filter(|_| !source.slow_lists) {
+		let Some(listed) = &list.listed else { continue };
+		for stream_id in list.unanswered.drain(..) {
+			let pushes = listed.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: DirtyState::UpToDate, data });
+			lists.push(entity, &mut pushes.collect());
+			lists.finish(entity, &[stream_id]);
+		}
+	}
+	for list in source.children_lists.values_mut().filter(|_| !source.slow_children) {
+		let Some(listed) = &list.listed else { continue };
+		for stream_id in list.unanswered.drain(..) {
+			let pushes = listed.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: DirtyState::UpToDate, data });
+			children.push(&mut pushes.collect());
+			children.finish(&[stream_id]);
+		}
+	}
+	let mut passes = Vec::new();
+	source.readers.retain(|id, reader| {
+		let Some(param_id) = reader.param_id.filter(|_| !reader.waiting.is_empty() && !source.slow.contains(id)) else { return true };
+		reader.waiting.clear();
+		reader.used = true;
+		passes.push(simple_api::StoragePassDataArgs { param_id, dirty_state: DirtyState::UpToDate, data: source.entries.get(id).copied() });
+		!source.given.contains(id)
+	});
+	nodes.pass_data(entity, &mut passes);
 }
 
 fn entry(parent: Option<SceneNodeId>, x: f32, size: u32, unloaded: bool) -> SceneNodeEntry {
@@ -154,7 +256,7 @@ fn app() -> App {
 	let mut app = App::new();
 	app.add_plugins((MinimalPlugins, SceneStorePlugin))
 		.register_producer_gather::<SceneNodesData, TestSource>()
-		.register_producer_gather::<SceneChildrenData, TestSource>()
+		.register_component_as::<dyn streaming_api::FulfillerAPI<SceneChildrenData>, TestSource>()
 		.register_ownership_fulfiller::<SceneNodeData, TestSource>()
 		.add_systems(BileDataSchedule, (dirty_test_data.in_set(BileDataSystemSet::PropagateDirty), pass_test_data.in_set(BileDataSystemSet::PassData)));
 	{
@@ -402,7 +504,7 @@ fn unloads_when_only_the_loader_is_removed() {
 	app.world_mut().entity_mut(loader).remove::<SceneLoader>();
 	settle(&mut app);
 	assert_eq!(loaded(&mut app), []);
-	assert!(!source(&mut app).readers.contains(*TREE) && source(&mut app).listings.requests().next().is_none());
+	assert!(!source(&mut app).readers.contains_key(&*TREE) && source(&mut app).lists.is_empty());
 }
 
 #[test]
@@ -608,7 +710,7 @@ fn children_move_while_they_are_not_loaded() {
 	settle(&mut app);
 	assert_eq!(load(&mut app, &[(20, 1, 0)]), [*HOUSE]);
 	assert_eq!(load(&mut app, &[]), []);
-	assert!(!source(&mut app).readers.contains(*DOOR));
+	assert!(!source(&mut app).readers.contains_key(&*DOOR));
 	source(&mut app).change(*DOOR, SceneNodeDiff::Transform(Transform::IDENTITY));
 	assert_eq!(load(&mut app, &[(20, 1, 0)]), [*HOUSE, *DOOR]);
 }
@@ -642,7 +744,7 @@ fn stored_nodes_unload() {
 	let entity = node(&app, group).unwrap();
 	assert!(app.world().get::<UnloadedNode>(entity).is_some());
 	assert_eq!((bounds(&app, group), ![*HOUSE, *DOOR, *TREE].contains(&group)), ((300, 355), true));
-	assert!(!source(&mut app).readers.contains(*DOOR)); // nothing in it is read anymore
+	assert!(!source(&mut app).readers.contains_key(&*DOOR)); // nothing in it is read anymore
 	assert!(stored(&mut app, *HOUSE).is_none());
 
 	// It follows what is in it, also while that is not loaded
@@ -720,6 +822,22 @@ fn stored_nodes_can_be_given_back() {
 		assert_eq!((source(&mut app).entries[&*HOUSE].transform.translation.x, loaded(&mut app)), (x, vec![*HOUSE, *DOOR, *TREE]));
 		assert_eq!(world_x(&app, *DOOR), x + 5.0);
 	}
+}
+
+#[test]
+fn nodes_can_be_edited_while_they_are_given_back() {
+	let mut app = app();
+	load(&mut app, &[(0, 200, 0)]);
+	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(50.0, 0.0, 0.0));
+	settle(&mut app);
+	let to = app.world_mut().query_filtered::<Entity, With<TestSource>>().single(app.world()).unwrap();
+	app.world_mut().run_system_once(move |mut transferer: DataTransferer<SceneNodeData>| {
+		transferer.transfer(&mut vec![TransferArgs { to, params: *HOUSE }]);
+	}).unwrap();
+	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(60.0, 0.0, 0.0));
+	settle(&mut app);
+	assert_given(&mut app, &[*HOUSE]);
+	assert_eq!((loaded(&mut app), world_x(&app, *DOOR)), (vec![*HOUSE, *DOOR, *TREE], 65.0));
 }
 
 /// Counts what it is told about the nodes it requested.
@@ -813,7 +931,7 @@ fn nodes_can_be_read_without_loading_them() {
 	assert_eq!((load(&mut app, &[]), stored(&mut app, *TREE)), (vec![], tree));
 	cancel_read(&mut app, reader, param_id);
 	assert_eq!(stored(&mut app, *TREE), None);
-	assert!(!source(&mut app).readers.contains(*TREE));
+	assert!(!source(&mut app).readers.contains_key(&*TREE));
 }
 
 /// Remembers everything that was ever listed.
@@ -826,6 +944,59 @@ impl streaming_api::SimpleRequesterAPI<SceneNodesData> for ListReader {
 	fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<'_, SceneNodesData>]) {
 		self.0.extend(dirtied.iter().filter_map(|dirtied| if let Some(SceneNodesDiff::Added(id)) = dirtied.diff { Some(id) } else { None }));
 	}
+}
+
+/// `None` if it was dirtied without a diff.
+#[derive(Component, Default)]
+struct ChildrenReader(Option<HashSet<SceneNodeId>>);
+
+impl streaming_api::SimpleRequesterAPI<SceneChildrenData> for ChildrenReader {
+	fn push(&mut self, pushes: &mut Vec<streaming_api::PushArgs<SceneChildrenData>>) { self.0.get_or_insert_default().extend(pushes.drain(..).map(|push| push.data)); }
+	fn finish(&mut self, _: &[streaming_api::FinishArgs]) { self.0.get_or_insert_default(); }
+	fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<'_, SceneChildrenData>]) {
+		for dirtied in dirtied {
+			match (dirtied.diff, &mut self.0) {
+				(Some(&SceneNodesDiff::Added(id)), Some(children)) => { children.insert(id); }
+				(Some(SceneNodesDiff::Removed(id)), Some(children)) => { children.remove(id); }
+				_ => self.0 = None,
+			}
+		}
+	}
+}
+
+#[test]
+fn children_are_listed_by_the_source_of_the_node() {
+	let mut app = app();
+	app.register_component_as::<dyn streaming_api::RequesterAPI<SceneChildrenData>, ChildrenReader>();
+	let reader = app.world_mut().spawn(ChildrenReader::default()).id();
+	let read_house = move |mut requester: streaming_api::Requester<SceneChildrenData>| {
+		requester.request(reader, &[streaming_api::StorageRequestArgs { params: &*HOUSE, allowed_tick: DirtyState::UpToDate }])[0].1
+	};
+	let children = |app: &App| app.world().get::<ChildrenReader>(reader).unwrap().0.clone();
+	let param_id = app.world_mut().run_system_once(read_house).unwrap();
+	settle(&mut app);
+	assert_eq!(children(&app), Some([*DOOR].into()));
+
+	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(50.0, 0.0, 0.0));
+	settle(&mut app);
+	assert_eq!(children(&app), None);
+	app.world_mut().run_system_once(move |mut requester: streaming_api::Requester<SceneChildrenData>| {
+		requester.cancel(reader, &[streaming_api::CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None }]);
+	}).unwrap();
+	app.world_mut().run_system_once(read_house).unwrap();
+	settle(&mut app);
+	assert_eq!(children(&app), Some([*DOOR].into()));
+	store(&mut app).change_parent(*TREE, Some(*HOUSE), Transform::IDENTITY);
+	store(&mut app).delete(*DOOR);
+	settle(&mut app);
+	assert_eq!(children(&app), Some([*TREE].into()));
+
+	let to = app.world_mut().query_filtered::<Entity, With<TestSource>>().single(app.world()).unwrap();
+	app.world_mut().run_system_once(move |mut transferer: DataTransferer<SceneNodeData>| {
+		transferer.transfer(&mut vec![TransferArgs { to, params: *HOUSE }]);
+	}).unwrap();
+	settle(&mut app);
+	assert_eq!(children(&app), None);
 }
 
 #[test]

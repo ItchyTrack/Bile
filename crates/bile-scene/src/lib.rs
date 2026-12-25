@@ -13,7 +13,7 @@ pub use loader::{LoaderNodes, SceneLoader, SceneLoaderPlugin};
 pub use node::{SceneNodeAllocator, SceneNodeId, SceneNodeIndex, SceneNodePlugin, UnloadedNode};
 pub use query::{SceneQuery, SceneRaycastHit, effective_max_distance, invert_unit_transform};
 pub use source::{
-	NodeListings, NodeReaders, SceneChildrenData, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeRequest, SceneNodesData,
+	SceneChildrenData, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeRequest, SceneNodesData,
 	SceneNodesDiff,
 };
 pub use storage::{SceneNodes, SceneStorage};
