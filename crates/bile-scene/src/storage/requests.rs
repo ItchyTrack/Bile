@@ -4,12 +4,9 @@ use bile_data::{
 	DirtyState, ParamId,
 	cancel_range::{for_each_unheld_range, in_cancel_range},
 	dyn_system_params::DynParam,
-	simple::{
-		api::{
-			CancelArgs, CostArgs, DynFulfillerParams, DynStorageRequesterParams, FulfillerAPI, RequestArgs, StorageRequestArgs, StorageRequesterAPI,
-			StorageRequesterParams,
-		},
-		diff as diff_api,
+	simple::api::{
+		CancelArgs, CostArgs, DynFulfillerParams, DynStorageRequesterParams, FulfillerAPI, RequestArgs, StorageRequestArgs, StorageRequesterAPI,
+		StorageRequesterParams,
 	},
 };
 use small_map::FxSmallSet;
@@ -22,13 +19,8 @@ pub(super) struct RequesterSystemParams;
 
 impl DynParam<StorageRequesterParams<SceneNodeData>> for RequesterSystemParams {
 	type Param = (
-		ParamSet<'static, 'static, (
-			(Query<'static, 'static, (Entity, One<&'static mut dyn FulfillerAPI<SceneNodeData>>)>, DynFulfillerParams<'static, 'static, SceneNodeData>),
-			(
-				Query<'static, 'static, (Entity, One<&'static mut dyn diff_api::FulfillerAPI<SceneNodeData>>)>,
-				diff_api::DynFulfillerParams<'static, 'static, SceneNodeData>,
-			),
-		)>,
+		Query<'static, 'static, (Entity, One<&'static mut dyn FulfillerAPI<SceneNodeData>>)>,
+		DynFulfillerParams<'static, 'static, SceneNodeData>,
 		NodeQuery<'static, 'static>,
 	);
 }
@@ -78,7 +70,7 @@ impl StorageRequesterAPI<SceneNodeData> for SceneStorage {
 		requester: Entity,
 		requests: &[StorageRequestArgs<'_, SceneNodeData>],
 	) -> SmallVec<[(ParamId, Option<(Option<SceneNodeEntry>, DirtyState)>); 1]> {
-		let (mut fulfiller_set, nodes) = storage_params.get::<RequesterSystemParams>();
+		let (mut fulfillers, mut fulfiller_params, nodes) = storage_params.get::<RequesterSystemParams>();
 		let mut out: SmallVec<[(ParamId, Option<(Option<SceneNodeEntry>, DirtyState)>); 1]> = SmallVec::with_capacity(requests.len());
 		let mut transfer_probe_indices: SmallVec<[usize; 4]> = SmallVec::new();
 		let mut transfer_probe_reqs: SmallVec<[CostArgs<'_, SceneNodeData>; 4]> = SmallVec::new();
@@ -97,7 +89,6 @@ impl StorageRequesterAPI<SceneNodeData> for SceneStorage {
 		let mut blocked_during_transfer: SmallVec<[bool; 8]> = smallvec::smallvec![false; requests.len()];
 		if !transfer_probe_reqs.is_empty() {
 			let mut has_fulfillers: SmallVec<[bool; 8]> = smallvec::smallvec![false; transfer_probe_reqs.len()];
-			let (fulfillers, mut fulfiller_params) = fulfiller_set.p0();
 			for (_, fulfiller) in fulfillers.iter() {
 				let costs = fulfiller.cost(&mut fulfiller_params, &transfer_probe_reqs);
 				for (has, cost) in has_fulfillers.iter_mut().zip(costs) { *has |= cost.is_some(); }
@@ -131,41 +122,22 @@ impl StorageRequesterAPI<SceneNodeData> for SceneStorage {
 		}
 		if cost_args.is_empty() { return out; }
 
-		let mut best: SmallVec<[Option<(f32, Entity, bool)>; 8]> = smallvec::smallvec![None; cost_args.len()];
-		{
-			let (fulfillers, mut fulfiller_params) = fulfiller_set.p0();
-			for (entity, fulfiller) in fulfillers.iter() {
-				let costs = fulfiller.cost(&mut fulfiller_params, &cost_args);
-				for (best, cost) in best.iter_mut().zip(costs) {
-					if let Some(cost) = cost && best.is_none_or(|(best_cost, ..)| cost < best_cost) {
-						*best = Some((cost, entity, false));
-					}
-				}
+		let mut best: SmallVec<[Option<(f32, Entity)>; 8]> = smallvec::smallvec![None; cost_args.len()];
+		for (entity, fulfiller) in fulfillers.iter() {
+			let costs = fulfiller.cost(&mut fulfiller_params, &cost_args);
+			for (best, cost) in best.iter_mut().zip(costs) {
+				if let Some(cost) = cost && best.is_none_or(|(best_cost, _)| cost < best_cost) { *best = Some((cost, entity)); }
 			}
-		}
-		{
-			let (mut diff_fulfillers, mut diff_fulfiller_params) = fulfiller_set.p1();
-			let entries = &self.entries;
-			self.diffs.dispatch(
-				&cost_args,
-				&mut best,
-				|param_id| entries.get(param_id).is_some_and(|entry| entry.stored_data.is_some()),
-				|param_id| entries.get(param_id).and_then(|entry| entry.data(&nodes)).expect("diff winner has data"),
-				&mut diff_fulfillers,
-				&mut diff_fulfiller_params,
-			);
 		}
 
 		let mut winners: SmallVec<[(Entity, usize); 8]> = SmallVec::new();
 		for (miss_idx, winner) in best.into_iter().enumerate() {
 			match winner {
-				Some((_, _, true)) => {}
-				Some((_, entity, false)) => winners.push((entity, miss_idx)),
+				Some((_, entity)) => winners.push((entity, miss_idx)),
 				None => panic!("No source has {:?}", cost_args[miss_idx].params),
 			}
 		}
 		winners.sort_by_key(|(entity, _)| *entity);
-		let (mut fulfillers, mut fulfiller_params) = fulfiller_set.p0();
 		for chunk in winners.chunk_by(|a, b| a.0 == b.0) {
 			let entity = chunk[0].0;
 			let mut requests: Vec<RequestArgs<SceneNodeData>> = Vec::with_capacity(chunk.len());
@@ -199,13 +171,9 @@ impl StorageRequesterAPI<SceneNodeData> for SceneStorage {
 				let mut fulfillers: SmallVec<[Entity; 4]> = std::mem::take(&mut entry.fulfillers).into_iter().map(|(fulfiller, _)| fulfiller).collect();
 				if let Some(source) = source && !fulfillers.contains(&source) { fulfillers.push(source); }
 				cancel_grouped.extend(fulfillers.into_iter().map(|fulfiller| (fulfiller, CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None })));
-				self.diffs.clear_param(param_id);
 				self.remove_unused(param_id);
 			} else {
 				entry.cancel_unwaited(param_id, latest, oldest, &mut cancel_grouped);
-				// What the others wait for can be on its way as a diff
-				let is_waited_for = entry.requesters.iter().any(|(_, (waiting, _))| waiting.iter().any(|&tick| in_cancel_range(tick, latest, oldest)));
-				if !is_waited_for { self.diffs.cancel(param_id, latest, oldest); }
 			}
 
 			let entry = self.entries.get(param_id);
@@ -215,8 +183,7 @@ impl StorageRequesterAPI<SceneNodeData> for SceneStorage {
 		}
 		if cancel_grouped.is_empty() { return; }
 		cancel_grouped.sort_by_key(|(entity, _)| *entity);
-		let (mut fulfiller_set, _) = storage_params.get::<RequesterSystemParams>();
-		let (mut fulfillers, mut fulfiller_params) = fulfiller_set.p0();
+		let (mut fulfillers, mut fulfiller_params, _) = storage_params.get::<RequesterSystemParams>();
 		for chunk in cancel_grouped.chunk_by(|a, b| a.0 == b.0) {
 			let Ok((_, mut fulfiller)) = fulfillers.get_mut(chunk[0].0) else { continue };
 			let args: SmallVec<[CancelArgs; 8]> = chunk.iter().map(|&(_, CancelArgs { param_id, latest, oldest })| CancelArgs { param_id, latest, oldest }).collect();

@@ -5,7 +5,6 @@ use bile_data::{
 	dyn_system_params::RegisterDynParam,
 	simple::{
 		api::{StorageFulfillerAPI, StorageFulfillerParams, StorageRequesterAPI, StorageRequesterParams},
-		diff::{self as diff_api, BileRegisterDiff, DiffApplyArgs, DiffApplyingNode, StorageDiffFulfillerAPI},
 		ownership::api::{StorageOwnershipAPI, StorageOwnershipParams},
 	},
 };
@@ -30,7 +29,6 @@ pub struct SceneStorage {
 	entity: Entity, // the resource entity, the storage knows by it what the loaders want
 	params: ParamIdAllocator<SceneNodeId>,
 	entries: IdMap<ParamId, Entry>,
-	diffs: diff_api::DiffManager<SceneNodeData>,
 	transfers: IdMap<ParamId, PendingTransfer>,
 	completed_transfers: IdMap<ParamId, CompletedTransfer>,
 	moved: bool,       // the entities are updated at the end of the bile update
@@ -124,32 +122,6 @@ impl SceneNodes<'_, '_> {
 	}
 }
 
-// ============================ Diffs ============================
-
-#[derive(Component, Default)]
-struct SceneNodeDiffApplier {
-	passes: Vec<diff_api::StorageDiffPassDataArgs<SceneNodeData>>,
-}
-
-impl DiffApplyingNode<SceneNodeData> for SceneNodeDiffApplier {
-	fn diff_cost(&self, requests: &[diff_api::CostArgs<'_, SceneNodeData>]) -> SmallVec<[Option<f32>; 4]> {
-		smallvec::smallvec![Some(0.5); requests.len()]
-	}
-
-	fn apply(&mut self, requests: &mut Vec<DiffApplyArgs<SceneNodeData>>) {
-		for DiffApplyArgs { param_id, mut data, diffs, last_applied_tick, .. } in requests.drain(..) {
-			if let Some(entry) = &mut data {
-				for diff in diffs { entry.apply(diff); }
-			}
-			self.passes.push(diff_api::StorageDiffPassDataArgs { param_id, last_applied_tick, data });
-		}
-	}
-}
-
-fn pass_applied_diffs(mut applier: Single<&mut SceneNodeDiffApplier>, mut passer: diff_api::DataPasser<SceneNodeData>) {
-	if !applier.passes.is_empty() { passer.pass_data(&mut applier.passes); }
-}
-
 // ============================ Registering ============================
 
 pub(crate) trait AddSceneStorage {
@@ -162,7 +134,6 @@ impl AddSceneStorage for App {
 			entity: Entity::PLACEHOLDER,
 			params: ParamIdAllocator::default(),
 			entries: IdMap::default(),
-			diffs: diff_api::DiffManager::default(),
 			transfers: IdMap::default(),
 			completed_transfers: IdMap::default(),
 			moved: false,
@@ -170,19 +141,15 @@ impl AddSceneStorage for App {
 		});
 		let entity = self.world().resource_entity::<SceneStorage>().expect("It was just inserted");
 		self.world_mut().resource_mut::<SceneStorage>().entity = entity;
-		self.world_mut().spawn((Name::new("SceneNodeDiffApplier"), SceneNodeDiffApplier::default()));
 		self.register_component_as::<dyn StorageRequesterAPI<SceneNodeData>, SceneStorage>()
 			.register_component_as::<dyn StorageFulfillerAPI<SceneNodeData>, SceneStorage>()
-			.register_component_as::<dyn StorageDiffFulfillerAPI<SceneNodeData>, SceneStorage>()
 			.register_component_as::<dyn StorageOwnershipAPI<SceneNodeData>, SceneStorage>()
 			.register_dyn_param::<StorageRequesterParams<SceneNodeData>, requests::RequesterSystemParams>()
 			.register_dyn_param::<StorageFulfillerParams<SceneNodeData>, passes::FulfillerSystemParams>()
 			.register_dyn_param::<StorageOwnershipParams<SceneNodeData>, ownership::OwnershipSystemParams>()
-			.register_diff_applier::<SceneNodeData, SceneNodeDiffApplier>()
 			.add_systems(BileDataSchedule, (
 				loading::cancel_unwanted.after(update_wants).in_set(BileDataSystemSet::Cancel),
 				loading::request_wanted.in_set(BileDataSystemSet::Request),
-				pass_applied_diffs.in_set(BileDataSystemSet::PassData),
 				(ownership::finish_transfers, loading::load_nodes).chain().in_set(BileDataSystemSet::Store),
 			))
 	}
