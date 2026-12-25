@@ -25,10 +25,15 @@ impl SceneNodeRequest {
 /// The nodes that overlap the region of a request. Gathered from every source, each lists the nodes that it owns and that
 /// have no parent, and everything in them. What is in a node of another source it finds with [`SceneChildrenData`].
 ///
-/// A source has one tree of nodes that it shows to all the requests, so its unloaded nodes have to be small enough for
-/// every request they overlap, not only for the one they are listed for. When a new request splits an unloaded node, the
-/// other requests get the change as diffs. All of them have to be dirtied in the same
-/// [`PropagateDirty`](bile_data::BileDataSystemSet::PropagateDirty), so that they always show the same tree.
+/// A source has one tree of nodes that it shows to all the requests. An unloaded node is split when it is too large for one
+/// of the requests that it overlaps, and only then, also for the requests that it is small enough for. They get the change
+/// as diffs. All of them have to be dirtied in the same [`PropagateDirty`](bile_data::BileDataSystemSet::PropagateDirty), so
+/// that they always show the same tree.
+///
+/// This is not dirtied when a node gets another owner. The previous source stops to list the node and what is in it, and the
+/// new one goes on with the same, both without a diff. Only an unloaded node that the previous source has shown instead of it
+/// does not include it anymore, so the lists with that are dirtied. For this the nodes have to be transferred after
+/// `PropagateDirty` and before [`Cancel`](bile_data::BileDataSystemSet::Cancel), when both have the same requests.
 ///
 /// The parents of a node do not have to be listed, and loaded nodes outside of the region can be.
 pub struct SceneNodesData;
@@ -40,6 +45,8 @@ impl DataType for SceneNodesData {
 }
 
 /// The nodes directly in a node, or what an unloaded node is split into. Only passed by the source that owns the node.
+///
+/// An unloaded node can still list nodes that were taken from it, the new source of those knows where they are now.
 ///
 /// It is not dirtied when the node gets another owner, because what is in the node stays the same. The new source keeps the
 /// request that it had to make before (see [`SceneNodeData`]), so it has the [`ParamId`](bile_data::ParamId) to dirty this

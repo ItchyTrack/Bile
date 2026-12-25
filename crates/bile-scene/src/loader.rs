@@ -67,8 +67,8 @@ pub(crate) struct LoaderRequests {
 struct RequestedNodes {
 	param_id: ParamId,
 	stream_id: StreamId,
-	listed: Option<Vec<SceneNodeId>>, // twice if two sources list it, while one gives it to the other. None if it is not known
-	incoming: Vec<SceneNodeId>, // are listed when the stream is finished
+	listed: Option<FxHashSet<SceneNodeId>>, // None if it is not known
+	incoming: FxHashSet<SceneNodeId>, // are listed when the stream is finished
 	streaming: bool,
 	stale: bool,
 }
@@ -79,12 +79,12 @@ impl LoaderRequests {
 	}
 
 	/// `None` if it was not answered yet, or has to be answered again.
-	fn listed(&self, request: &SceneNodeRequest) -> Option<&[SceneNodeId]> {
-		self.requested.get(request)?.listed.as_deref()
+	fn listed(&self, request: &SceneNodeRequest) -> Option<&FxHashSet<SceneNodeId>> {
+		self.requested.get(request)?.listed.as_ref()
 	}
 
 	fn listed_for_used(&self) -> impl Iterator<Item = SceneNodeId> {
-		self.used.iter().flat_map(|request| self.listed(request).unwrap_or_default()).copied()
+		self.used.iter().filter_map(|request| self.listed(request)).flatten().copied()
 	}
 
 	fn is_known(&self, requests: &[SceneNodeRequest]) -> bool {
@@ -96,7 +96,7 @@ impl SimpleRequesterAPI<SceneNodesData> for LoaderRequests {
 	fn push(&mut self, pushes: &mut Vec<PushArgs<SceneNodesData>>) {
 		for PushArgs { stream_id, param_id, dirty_state, data: id } in pushes.drain(..) {
 			let Some(nodes) = self.streaming(stream_id, param_id) else { continue };
-			nodes.incoming.push(id);
+			nodes.incoming.insert(id);
 			nodes.stale |= dirty_state != DirtyState::UpToDate;
 		}
 	}
@@ -118,10 +118,8 @@ impl SimpleRequesterAPI<SceneNodesData> for LoaderRequests {
 			nodes.stale |= nodes.streaming || diff.is_none(); // the stream can be from before or after the diff
 			let Some(listed) = &mut nodes.listed else { continue };
 			match diff {
-				Some(&SceneNodesDiff::Added(id)) => listed.push(id),
-				Some(&SceneNodesDiff::Removed(id)) => {
-					if let Some(index) = listed.iter().position(|&listed| listed == id) { listed.swap_remove(index); }
-				}
+				Some(&SceneNodesDiff::Added(id)) => { listed.insert(id); }
+				Some(SceneNodesDiff::Removed(id)) => { listed.remove(id); }
 				None => nodes.listed = None, // some of them might not be in any source anymore
 			}
 			self.changed = true;
@@ -191,7 +189,7 @@ fn request_lists(mut loaders: Query<(Entity, &mut LoaderRequests)>, mut requeste
 		for (request, (stream_id, param_id)) in missing.into_iter().zip(streams) {
 			by_param.insert(param_id, request);
 			let listed = requested.remove(&request).and_then(|nodes| nodes.listed);
-			requested.insert(request, RequestedNodes { param_id, stream_id, listed, incoming: Vec::new(), streaming: true, stale: false });
+			requested.insert(request, RequestedNodes { param_id, stream_id, listed, incoming: FxHashSet::default(), streaming: true, stale: false });
 		}
 	}
 }

@@ -49,6 +49,7 @@ struct TestSource {
 	slow: HashSet<SceneNodeId>, // not passed yet
 	slow_lists: bool,
 	slow_children: bool,
+	taken: HashSet<SceneNodeId>, // listed again, but the other source did not pass the data yet
 	lists: HashMap<ParamId, TestList<SceneNodeRequest>>,
 	children_lists: HashMap<ParamId, TestList<SceneNodeId>>,
 	readers: HashMap<SceneNodeId, TestReader>,
@@ -60,6 +61,8 @@ struct TestList<T> {
 	params: T,
 	unanswered: Vec<StreamId>,
 	listed: Option<HashSet<SceneNodeId>>,
+	outdated: bool,
+	given: Option<(SceneNodeId, DirtyState)>, // while a stream was not answered
 }
 
 #[derive(Default)]
@@ -71,7 +74,23 @@ struct TestReader {
 
 impl TestSource {
 	fn children(&self, id: SceneNodeId) -> impl Iterator<Item = SceneNodeId> {
-		self.children.get(&id).into_iter().flatten().copied().filter(|id| !self.given.contains_key(id) && self.entries.contains_key(id))
+		self.children.get(&id).into_iter().flatten().copied().filter(|id| self.entries.contains_key(id))
+	}
+
+	fn is_in(&self, id: SceneNodeId, ancestor: SceneNodeId) -> bool {
+		id == ancestor || self.children.get(&ancestor).into_iter().flatten().any(|&child| self.is_in(id, child))
+	}
+
+	/// Goes on with what the other source has listed.
+	fn take(&mut self, id: SceneNodeId, entry: SceneNodeEntry) {
+		self.taken.insert(id);
+		self.entries.insert(id, entry);
+		let requests: Vec<_> = self.lists.values().map(|list| list.params).collect();
+		for (param_id, mut list) in std::mem::take(&mut self.lists) {
+			let found = self.find_nodes(list.params, &requests).into_iter().filter(|&found| self.is_in(found, id));
+			if let Some(listed) = &mut list.listed { listed.extend(found); }
+			self.lists.insert(param_id, list);
+		}
 	}
 
 	/// Also a node that was deleted, while something reads it.
@@ -79,9 +98,13 @@ impl TestSource {
 		(self.entries.contains_key(&id) || self.readers.contains_key(&id)) && !self.given.contains_key(&id)
 	}
 
+	fn is_listed(&self, id: SceneNodeId) -> bool {
+		!self.given.contains_key(&id) || self.taken.contains(&id)
+	}
+
 	fn find_nodes(&self, request: SceneNodeRequest, all_requests: &[SceneNodeRequest]) -> Vec<SceneNodeId> {
 		let mut found = Vec::new();
-		let mut queue: Vec<_> = [*WORLD, *PLANET].into_iter().filter(|id| !self.given.contains_key(id)).map(|id| (id, Transform::IDENTITY)).collect();
+		let mut queue: Vec<_> = [*WORLD, *PLANET].into_iter().filter(|&id| self.is_listed(id)).map(|id| (id, Transform::IDENTITY)).collect();
 		while let Some((id, parent_transform)) = queue.pop() {
 			let entry = self.entries[&id];
 			let world_transform = parent_transform * entry.transform;
@@ -90,7 +113,7 @@ impl TestSource {
 				&& all_requests.iter().any(|request| request.max_size < entry.bounds.size().max_element() && request.overlaps(&world_transform, entry.bounds));
 			if !is_split { found.push(id); }
 			if entry.unloaded && !is_split { continue; }
-			queue.extend(self.children(id).map(|child| (child, if entry.unloaded { parent_transform } else { world_transform })));
+			queue.extend(self.children(id).filter(|&child| self.is_listed(child)).map(|child| (child, if entry.unloaded { parent_transform } else { world_transform })));
 		}
 		found
 	}
@@ -104,7 +127,7 @@ impl TestSource {
 impl ProducingNodeAPI<SceneNodesData> for TestSource {
 	fn request(&mut self, requests: &[streaming_api::RequestArgs<SceneNodesData>]) {
 		for request in requests {
-			let list = self.lists.entry(request.param_id).or_insert_with(|| TestList { params: request.params, unanswered: Vec::new(), listed: None });
+			let list = self.lists.entry(request.param_id).or_insert_with(|| TestList { params: request.params, unanswered: Vec::new(), listed: None, outdated: false, given: None });
 			list.unanswered.push(request.stream_id);
 		}
 	}
@@ -123,7 +146,7 @@ impl streaming_api::FulfillerAPI<SceneChildrenData> for TestSource {
 	}
 	fn request(&mut self, _: &mut streaming_api::DynFulfillerParams<SceneChildrenData>, requests: &mut Vec<streaming_api::RequestArgs<SceneChildrenData>>) {
 		for request in requests.drain(..) {
-			let list = self.children_lists.entry(request.param_id).or_insert_with(|| TestList { params: request.params, unanswered: Vec::new(), listed: None });
+			let list = self.children_lists.entry(request.param_id).or_insert_with(|| TestList { params: request.params, unanswered: Vec::new(), listed: None, outdated: false, given: None });
 			list.unanswered.push(request.stream_id);
 		}
 	}
@@ -165,13 +188,23 @@ impl OwnershipFulfillerAPI<SceneNodeData> for TestSource {
 	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<SceneNodeData>, params: &[&SceneNodeId]) {
 		let tick = ownership_params.get::<TestOwnershipParams>().current_tick();
 		for &&id in params {
-			self.given.insert(id, DirtyState::Dirty { tick });
+			let dirty_state = DirtyState::Dirty { tick };
+			self.given.insert(id, dirty_state);
+			for (param_id, mut list) in std::mem::take(&mut self.lists) {
+				if let Some(listed) = &mut list.listed {
+					listed.retain(|&listed| !self.is_in(listed, id));
+					list.outdated |= listed.iter().any(|&listed| self.entries[&listed].unloaded && self.is_in(id, listed));
+				}
+				if !list.unanswered.is_empty() { list.given = Some((id, dirty_state)); }
+				self.lists.insert(param_id, list);
+			}
 			if let Some(reader) = self.readers.get_mut(&id) { reader.waiting.retain(|&allowed_tick| allowed_tick == DirtyState::UpToDate); }
 		}
 	}
 	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<SceneNodeData>, gains: &mut Vec<GainOwnershipArgs<SceneNodeData>>) {
 		for gain in gains.drain(..) {
 			self.given.remove(&gain.params);
+			self.taken.remove(&gain.params);
 			for list in self.children_lists.values_mut().filter(|list| list.params == gain.params) { list.listed = None; }
 			self.entries.insert(gain.params, gain.data.flatten().unwrap());
 			let Some(param_id) = gain.param_id else { continue };
@@ -202,7 +235,11 @@ fn dirty_test_data(
 	let requests: Vec<_> = source.lists.values().map(|list| list.params).collect();
 	for (param_id, mut list) in std::mem::take(&mut source.lists) {
 		let found: HashSet<_> = source.find_nodes(list.params, &requests).into_iter().collect();
-		if let Some(listed) = &list.listed { diffs.extend(list_diffs(param_id, listed, &found)); }
+		if std::mem::take(&mut list.outdated) {
+			diffs.push((param_id, None));
+		} else if let Some(listed) = &list.listed {
+			diffs.extend(list_diffs(param_id, listed, &found));
+		}
 		list.listed = Some(found);
 		source.lists.insert(param_id, list);
 	}
@@ -230,7 +267,9 @@ fn pass_test_data(
 	let source = &mut *source;
 	for list in source.lists.values_mut().filter(|_| !source.slow_lists) {
 		let Some(listed) = &list.listed else { continue };
+		let given = list.given.take();
 		for stream_id in list.unanswered.drain(..) {
+			lists.push(entity, &mut given.map(|(data, dirty_state)| streaming_api::StoragePushArgs { stream_id, dirty_state, data }).into_iter().collect());
 			let pushes = listed.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: DirtyState::UpToDate, data });
 			lists.push(entity, &mut pushes.collect());
 			lists.finish(entity, &[stream_id]);
@@ -260,6 +299,27 @@ fn entry(parent: Option<SceneNodeId>, x: f32, size: u32, unloaded: bool) -> Scen
 	SceneNodeEntry { parent, transform: Transform::from_xyz(x, 0.0, 0.0), bounds: NonZeroRegion::new(IVec3::ZERO, UVec3::splat(size)).unwrap(), unloaded }
 }
 
+/// Are transferred when all the sources have the same requests.
+#[derive(Resource, Default)]
+struct Transfers(Vec<(Entity, SceneNodeId)>);
+
+fn transfer_nodes(mut transfers: ResMut<Transfers>, mut params: ParamSet<((Query<&mut TestSource>, SceneNodes), DataTransferer<SceneNodeData>)>) {
+	if transfers.0.is_empty() { return; }
+	let transfers = std::mem::take(&mut transfers.0);
+	let (mut sources, scene) = params.p0();
+	for &(to, id) in &transfers {
+		let Ok(mut source) = sources.get_mut(to) else { continue };
+		let (_, entry) = scene.get(id).expect("What takes a node has to know it");
+		source.take(id, entry.unwrap());
+	}
+	params.p1().transfer(&mut transfers.into_iter().map(|(to, params)| TransferArgs { to, params }).collect());
+}
+
+fn give_back(app: &mut App, id: SceneNodeId) {
+	let to = app.world_mut().query_filtered::<Entity, With<TestSource>>().single(app.world()).unwrap();
+	app.world_mut().resource_mut::<Transfers>().0.push((to, id));
+}
+
 fn app() -> App {
 	let mut app = App::new();
 	app.add_plugins((MinimalPlugins, SceneStorePlugin))
@@ -267,7 +327,12 @@ fn app() -> App {
 		.register_component_as::<dyn streaming_api::FulfillerAPI<SceneChildrenData>, TestSource>()
 		.register_ownership_fulfiller::<SceneNodeData, TestSource>()
 		.register_dyn_param::<OwnershipFulfillerParams<SceneNodeData>, TestOwnershipParams>()
-		.add_systems(BileDataSchedule, (dirty_test_data.in_set(BileDataSystemSet::PropagateDirty), pass_test_data.in_set(BileDataSystemSet::PassData)));
+		.init_resource::<Transfers>()
+		.add_systems(BileDataSchedule, (
+			dirty_test_data.in_set(BileDataSystemSet::PropagateDirty),
+			transfer_nodes.after(BileDataSystemSet::PropagateDirty).before(BileDataSystemSet::Cancel),
+			pass_test_data.in_set(BileDataSystemSet::PassData),
+		));
 	{
 		let mut allocator = app.world_mut().resource_mut::<SceneNodeAllocator>();
 		let allocated: Vec<_> = (0..11).map(|_| allocator.alloc()).collect();
@@ -822,10 +887,7 @@ fn stored_nodes_can_be_given_back() {
 		store(&mut app).set_transform(*HOUSE, Transform::from_xyz(x, 0.0, 0.0));
 		settle(&mut app);
 		assert_given(&mut app, &[*HOUSE]);
-		let to = app.world_mut().query_filtered::<Entity, With<TestSource>>().single(app.world()).unwrap();
-		app.world_mut().run_system_once(move |mut transferer: DataTransferer<SceneNodeData>| {
-			transferer.transfer(&mut vec![TransferArgs { to, params: *HOUSE }]);
-		}).unwrap();
+		give_back(&mut app, *HOUSE);
 		settle(&mut app);
 		assert_given(&mut app, &[]);
 		assert_eq!((source(&mut app).entries[&*HOUSE].transform.translation.x, loaded(&mut app)), (x, vec![*HOUSE, *DOOR, *TREE]));
@@ -834,15 +896,14 @@ fn stored_nodes_can_be_given_back() {
 }
 
 #[test]
-fn nodes_can_be_edited_while_they_are_given_back() {
+fn nodes_can_be_edited_right_after_they_are_given_back() {
 	let mut app = app();
 	load(&mut app, &[(0, 200, 0)]);
 	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(50.0, 0.0, 0.0));
 	settle(&mut app);
-	let to = app.world_mut().query_filtered::<Entity, With<TestSource>>().single(app.world()).unwrap();
-	app.world_mut().run_system_once(move |mut transferer: DataTransferer<SceneNodeData>| {
-		transferer.transfer(&mut vec![TransferArgs { to, params: *HOUSE }]);
-	}).unwrap();
+	give_back(&mut app, *HOUSE);
+	app.update();
+	assert_given(&mut app, &[]);
 	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(60.0, 0.0, 0.0));
 	settle(&mut app);
 	assert_given(&mut app, &[*HOUSE]);
@@ -943,15 +1004,166 @@ fn nodes_can_be_read_without_loading_them() {
 	assert!(!source(&mut app).readers.contains_key(&*TREE));
 }
 
-/// Remembers everything that was ever listed.
 #[derive(Component, Default)]
-struct ListReader(HashSet<SceneNodeId>);
+struct ListReader {
+	listed: HashSet<SceneNodeId>,
+	ever_listed: HashSet<SceneNodeId>,
+	dirtied: usize,
+	outdated: bool, // if it has to be requested again
+}
 
 impl streaming_api::SimpleRequesterAPI<SceneNodesData> for ListReader {
-	fn push(&mut self, pushes: &mut Vec<streaming_api::PushArgs<SceneNodesData>>) { self.0.extend(pushes.drain(..).map(|push| push.data)); }
+	fn push(&mut self, pushes: &mut Vec<streaming_api::PushArgs<SceneNodesData>>) {
+		for push in pushes.drain(..) {
+			self.listed.insert(push.data);
+			self.ever_listed.insert(push.data);
+			self.outdated |= push.dirty_state != DirtyState::UpToDate;
+		}
+	}
 	fn finish(&mut self, _: &[streaming_api::FinishArgs]) {}
 	fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<'_, SceneNodesData>]) {
-		self.0.extend(dirtied.iter().filter_map(|dirtied| if let Some(SceneNodesDiff::Added(id)) = dirtied.diff { Some(id) } else { None }));
+		self.dirtied += dirtied.len();
+		for dirtied in dirtied {
+			match dirtied.diff {
+				Some(&SceneNodesDiff::Added(id)) => {
+					self.listed.insert(id);
+					self.ever_listed.insert(id);
+				}
+				Some(SceneNodesDiff::Removed(id)) => { self.listed.remove(id); }
+				None => self.outdated = true,
+			}
+		}
+	}
+}
+
+fn read_list(app: &mut App, (x, size, max_size): (i32, u32, u32)) -> Entity {
+	let reader = app.world_mut().spawn(ListReader::default()).id();
+	app.world_mut().run_system_once(move |mut requester: streaming_api::Requester<SceneNodesData>| {
+		let params = SceneNodeRequest { region: NonZeroRegion::new(IVec3::new(x, 0, 0), UVec3::splat(size)).unwrap(), max_size };
+		requester.request(reader, &[streaming_api::StorageRequestArgs { params: &params, allowed_tick: DirtyState::UpToDate }]);
+	}).unwrap();
+	reader
+}
+
+/// What is listed, how often it was dirtied, and if it has to be requested again.
+fn list_result(app: &App, reader: Entity) -> (Vec<SceneNodeId>, usize, bool) {
+	let ListReader { listed, dirtied, outdated, .. } = app.world().get(reader).unwrap();
+	let mut listed: Vec<_> = listed.iter().copied().collect();
+	listed.sort();
+	(listed, *dirtied, *outdated)
+}
+
+#[test]
+fn lists_are_not_dirtied_by_another_owner() {
+	let mut app = app();
+	app.register_component_as::<dyn streaming_api::RequesterAPI<SceneNodesData>, ListReader>();
+	// The house could be shown as an unloaded node for the first one
+	let near = read_list(&mut app, (0, 200, 60));
+	let planet = read_list(&mut app, (1000, 60, 40));
+	request_nodes(&mut app, &[*HOUSE, *PLANET]);
+	settle(&mut app);
+	let assert_same = |app: &App| {
+		assert_eq!(list_result(app, near), (vec![*HOUSE, *DOOR, *TREE], 0, false));
+		assert_eq!(list_result(app, planet), (vec![*PLANET, *SURFACE], 0, false));
+	};
+	assert_same(&app);
+	for _ in 0..2 {
+		// Nothing is somewhere else after these
+		store(&mut app).set_transform(*HOUSE, Transform::from_xyz(10.0, 0.0, 0.0));
+		store(&mut app).set_transform(*PLANET, Transform::from_xyz(1000.0, 0.0, 0.0));
+		settle(&mut app);
+		assert_given(&mut app, &[*HOUSE, *PLANET]);
+		assert_same(&app);
+		give_back(&mut app, *HOUSE);
+		give_back(&mut app, *PLANET);
+		settle(&mut app);
+		assert_given(&mut app, &[]);
+		assert_same(&app);
+	}
+
+	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(300.0, 0.0, 0.0));
+	settle(&mut app);
+	assert_eq!(list_result(&app, near), (vec![*TREE], 2, false));
+	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(100.0, 0.0, 0.0));
+	settle(&mut app);
+	assert_eq!(list_result(&app, planet), (vec![*PLANET, *SURFACE], 0, false));
+	assert!(!list_result(&app, near).2);
+}
+
+#[test]
+fn nodes_taken_out_of_an_unloaded_node_are_listed() {
+	let mut app = app();
+	app.register_component_as::<dyn streaming_api::RequesterAPI<SceneNodesData>, ListReader>();
+	let reader = read_list(&mut app, (0, 200, 200));
+	settle(&mut app);
+	assert_eq!(list_result(&app, reader), (vec![*WORLD], 0, false));
+	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(10.0, 0.0, 0.0));
+	settle(&mut app);
+	assert_eq!(list_result(&app, reader), (vec![*WORLD], 1, true));
+	let reader = read_list(&mut app, (0, 200, 0));
+	settle(&mut app);
+	assert_eq!(list_result(&app, reader), (vec![*HOUSE, *DOOR, *TREE], 0, false));
+}
+
+#[test]
+fn nodes_given_out_of_a_stored_unloaded_node_are_listed() {
+	let mut app = app();
+	app.register_component_as::<dyn streaming_api::RequesterAPI<SceneNodesData>, ListReader>();
+	request_nodes(&mut app, &[*HOUSE]);
+	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(300.0, 0.0, 0.0));
+	settle(&mut app);
+	let reader = read_list(&mut app, (300, 10, 60));
+	settle(&mut app);
+	let (listed, dirtied, outdated) = list_result(&app, reader);
+	assert_eq!((listed.len(), listed.contains(&*HOUSE), dirtied, outdated), (1, false, 0, false));
+	give_back(&mut app, *HOUSE);
+	settle(&mut app);
+	assert!(list_result(&app, reader).2);
+}
+
+/// One source has passed its part of the list, the other one has not.
+#[test]
+fn lists_are_outdated_when_a_node_changes_owner_while_they_are_passed() {
+	for is_taken in [true, false] {
+		let mut app = app();
+		app.register_component_as::<dyn streaming_api::RequesterAPI<SceneNodesData>, ListReader>();
+		request_nodes(&mut app, &[*HOUSE, *PLANET]);
+		settle(&mut app);
+		store(&mut app).set_transform(*PLANET, Transform::from_xyz(-30.0, 0.0, 0.0));
+		if is_taken { source(&mut app).slow = [*DOOR].into(); }
+		store(&mut app).set_transform(*HOUSE, Transform::from_xyz(5000.0, 0.0, 0.0));
+		settle(&mut app);
+		assert_eq!(source(&mut app).given.contains_key(&*HOUSE), !is_taken);
+		// The store has to know what is on the planet for this one
+		source(&mut app).slow_children = true;
+		let reader = read_list(&mut app, (0, if is_taken { 12 } else { 6000 }, 0));
+		settle(&mut app);
+		source(&mut app).slow.clear();
+		if !is_taken { give_back(&mut app, *HOUSE); }
+		settle(&mut app);
+		assert_eq!(source(&mut app).given.contains_key(&*HOUSE), is_taken);
+		source(&mut app).slow_children = false;
+		settle(&mut app);
+		assert!(list_result(&app, reader).2, "{is_taken}");
+	}
+}
+
+#[test]
+fn nodes_can_be_taken_before_the_lists_are_passed() {
+	for slow_children in [false, true] {
+		let mut app = app();
+		request_nodes(&mut app, &[*HOUSE]);
+		settle(&mut app);
+		(source(&mut app).slow_lists, source(&mut app).slow_children) = (true, slow_children);
+		request(&mut app, &[(0, 200, 0)]);
+		store(&mut app).set_transform(*HOUSE, Transform::from_xyz(50.0, 0.0, 0.0));
+		settle(&mut app);
+		source(&mut app).slow_lists = false;
+		settle(&mut app);
+		source(&mut app).slow_children = false;
+		settle(&mut app);
+		assert_given(&mut app, &[*HOUSE]);
+		assert_eq!((loaded(&mut app), x(&app, *HOUSE)), (vec![*HOUSE, *DOOR, *TREE], 50.0));
 	}
 }
 
@@ -1002,6 +1214,7 @@ fn read_result(app: &App, reader: Entity) -> (Vec<SceneNodeId>, usize, bool) {
 fn children_are_not_dirtied_by_another_owner() {
 	let mut app = app();
 	app.register_component_as::<dyn streaming_api::RequesterAPI<SceneChildrenData>, ChildrenReader>();
+	request_nodes(&mut app, &[*HOUSE]);
 	let before = read_children(&mut app, *HOUSE, DirtyState::Dirty { tick: 0 }); // the store does not request it like this
 	settle(&mut app);
 	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(50.0, 0.0, 0.0));
@@ -1020,10 +1233,7 @@ fn children_are_not_dirtied_by_another_owner() {
 	assert_eq!(read_result(&app, before), (vec![*TREE], 2, false));
 	assert_eq!(read_result(&app, after), (vec![*TREE], 1, false));
 
-	let to = app.world_mut().query_filtered::<Entity, With<TestSource>>().single(app.world()).unwrap();
-	app.world_mut().run_system_once(move |mut transferer: DataTransferer<SceneNodeData>| {
-		transferer.transfer(&mut vec![TransferArgs { to, params: *HOUSE }]);
-	}).unwrap();
+	give_back(&mut app, *HOUSE);
 	settle(&mut app);
 	assert_eq!(read_result(&app, before), (vec![*TREE], 2, false));
 	assert_eq!(read_result(&app, after), (vec![*TREE], 1, false));
@@ -1050,18 +1260,12 @@ fn edits_wait_for_a_transfer_between_other_sources() {
 	request_nodes(&mut app, &[*HOUSE]);
 	settle(&mut app);
 	source(&mut app).slow = [*HOUSE].into();
-	let transfer = |app: &mut App, to: Entity| {
-		app.world_mut().run_system_once(move |mut transferer: DataTransferer<SceneNodeData>| {
-			transferer.transfer(&mut vec![TransferArgs { to, params: *HOUSE }]);
-		}).unwrap();
-	};
 	let other = app.world_mut().spawn_empty().id();
-	transfer(&mut app, other);
+	app.world_mut().resource_mut::<Transfers>().0.push((other, *HOUSE));
 	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(50.0, 0.0, 0.0));
 	settle(&mut app);
 	assert_eq!(x(&app, *HOUSE), 10.0);
-	let source_entity = app.world_mut().query_filtered::<Entity, With<TestSource>>().single(app.world()).unwrap();
-	transfer(&mut app, source_entity);
+	give_back(&mut app, *HOUSE);
 	source(&mut app).slow.clear();
 	settle(&mut app);
 	assert_given(&mut app, &[*HOUSE]);
@@ -1093,17 +1297,13 @@ fn unloaded_nodes_are_not_listed_until_they_are_split() {
 	app.register_component_as::<dyn streaming_api::RequesterAPI<SceneNodesData>, ListReader>();
 	load(&mut app, &[(0, 10, 0), (1000, 60, 40)]);
 	source(&mut app).slow_children = true;
-	let reader = app.world_mut().spawn(ListReader::default()).id();
-	app.world_mut().run_system_once(move |mut requester: streaming_api::Requester<SceneNodesData>| {
-		let params = SceneNodeRequest { region: NonZeroRegion::new(IVec3::ZERO, UVec3::splat(10)).unwrap(), max_size: 0 };
-		requester.request(reader, &[streaming_api::StorageRequestArgs { params: &params, allowed_tick: DirtyState::UpToDate }]);
-	}).unwrap();
+	let reader = read_list(&mut app, (0, 10, 0));
 	store(&mut app).set_transform(*PLANET, Transform::IDENTITY);
 	settle(&mut app);
 	source(&mut app).slow_children = false;
 	settle(&mut app);
 	assert_eq!(loaded(&mut app), [*PLANET, *CITY, *TOWER]);
-	assert!(!app.world().get::<ListReader>(reader).unwrap().0.contains(&*SURFACE));
+	assert!(!app.world().get::<ListReader>(reader).unwrap().ever_listed.contains(&*SURFACE));
 }
 
 #[test]
