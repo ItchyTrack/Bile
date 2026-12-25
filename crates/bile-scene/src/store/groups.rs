@@ -82,6 +82,11 @@ impl NodeGroups {
 		self.places.get(&id).map(|place| place.key.parent)
 	}
 
+	/// The groups that the node is in, from the smallest.
+	pub fn around(&self, id: SceneNodeId) -> impl Iterator<Item = GroupKey> {
+		std::iter::successors(self.places.get(&id).map(|place| place.key), |key| key.larger())
+	}
+
 	pub fn children(&self, parent: SceneNodeId) -> Vec<SceneNodeId> {
 		let mut children = Vec::new();
 		let mut queue: Vec<GroupKey> = self.largest(Some(parent)).collect();

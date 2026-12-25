@@ -101,6 +101,16 @@ impl SceneryNode {
 		}
 	}
 
+	/// The node itself, and those that it is in.
+	fn with_ancestors(self) -> impl Iterator<Item = Self> {
+		std::iter::successors(Some(self), |&node| match node {
+			Self::Cell { level, cell } => (level < ROOT_LEVEL).then(|| Self::Cell { level: level + 1, cell: cell / 2 }),
+			Self::Rock { cell, .. } | Self::Island { cell } => Some(Self::Cell { level: 0, cell }),
+			Self::IslandRocks { cell } => Some(Self::Island { cell }),
+			Self::IslandRock { cell, .. } => Some(Self::IslandRocks { cell }),
+		})
+	}
+
 	/// `None` for the rocks that stand on the terrain, they have a [`rock_entry`].
 	fn entry(self, ids: &mut SceneryIds, allocator: &mut SceneNodeAllocator) -> Option<SceneNodeEntry> {
 		let entry = match self {
@@ -203,7 +213,6 @@ struct ScenerySource {
 	self_entity: Entity,
 	ground: RockGround,
 	given: HashSet<SceneNodeId>,
-	newly_given: Vec<SceneNodeId>, // since the lists were updated
 	lists: IdMap<ParamId, NodesList>,
 	lists_changed: bool, // if there are other requests, what one of them splits is split for all of them
 	children_lists: IdMap<ParamId, ChildrenList>,
@@ -218,9 +227,10 @@ struct NodesList {
 	allowed_ticks: SmallVec<[DirtyState; 1]>, // what was not canceled
 	unanswered: SmallVec<[StreamId; 1]>,
 	listed: Option<HashSet<SceneNodeId>>, // None until the lists are updated
+	outdated: bool, // if a node was given away that one of the unloaded nodes was shown for
 }
 
-/// A request for [`SceneChildrenData`]. What is in a node only changes when some of it is given away.
+/// A request for [`SceneChildrenData`]. What is in a node never changes here.
 struct ChildrenList {
 	id: SceneNodeId,
 	node: SceneryNode,
@@ -242,7 +252,7 @@ impl ProducingNodeAPI<SceneNodesData> for ScenerySource {
 		self.lists_changed = true;
 		for &streaming_api::RequestArgs { stream_id, param_id, params: request, allowed_tick } in requests {
 			let list = self.lists.get_or_insert_with(param_id, || {
-				NodesList { request, allowed_ticks: SmallVec::new(), unanswered: SmallVec::new(), listed: None }
+				NodesList { request, allowed_ticks: SmallVec::new(), unanswered: SmallVec::new(), listed: None, outdated: false }
 			});
 			if !list.allowed_ticks.contains(&allowed_tick) { list.allowed_ticks.push(allowed_tick); }
 			list.unanswered.push(stream_id);
@@ -352,18 +362,26 @@ impl simple_api::FulfillerAPI<SceneNodeData> for ScenerySource {
 struct SceneryOwnershipParams;
 
 impl DynParam<OwnershipFulfillerParams<SceneNodeData>> for SceneryOwnershipParams {
-	type Param = Res<'static, StateTick>;
+	type Param = (Res<'static, StateTick>, Res<'static, SceneryIds>);
 }
 
 impl OwnershipFulfillerAPI<SceneNodeData> for ScenerySource {
 	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<SceneNodeData>, params: &[&SceneNodeId]) {
-		let tick = ownership_params.get::<SceneryOwnershipParams>().current_tick();
+		let (tick, ids) = ownership_params.get::<SceneryOwnershipParams>();
 		for (_, list) in self.children_lists.iter_mut() {
-			if params.contains(&&list.id) { list.dirty_state = DirtyState::Dirty { tick }; }
+			if params.contains(&&list.id) { list.dirty_state = DirtyState::Dirty { tick: tick.current_tick() }; }
+		}
+		// The new source goes on with what is listed
+		let nodes: HashSet<SceneryNode> = params.iter().filter_map(|&&id| ids.node(id)).collect();
+		for (_, NodesList { listed, outdated, .. }) in self.lists.iter_mut() {
+			let Some(listed) = listed else { continue };
+			listed.retain(|&id| !ids.node(id).is_some_and(|node| node.with_ancestors().any(|node| nodes.contains(&node))));
+			let mut around = nodes.iter().flat_map(|node| node.with_ancestors());
+			*outdated |= around.any(|node| ids.by_node.get(&node).is_some_and(|id| listed.contains(id)));
+			self.lists_changed |= *outdated;
 		}
 		for &&id in params {
 			self.given.insert(id);
-			self.newly_given.push(id);
 			// Only the new source still waits for the data
 			if let Some(reader) = self.readers.get_mut(&id) { reader.waiting.retain(|allowed_tick| *allowed_tick == DirtyState::UpToDate); }
 		}
@@ -425,45 +443,24 @@ fn dirty_lists(
 	mut allocator: ResMut<SceneNodeAllocator>,
 	mut dirtier: gather::DataDirtier<SceneNodesData>,
 ) {
-	let ScenerySource { given, newly_given, lists, lists_changed, .. } = &mut **source;
-	if !std::mem::take(lists_changed) && newly_given.is_empty() { return; }
+	let ScenerySource { given, lists, lists_changed, .. } = &mut **source;
+	if !std::mem::take(lists_changed) { return; }
 	let view = SceneryView { given, requests: lists.iter().map(|(_, list)| list.request).collect() };
-	let mut diffs: Vec<(ParamId, SceneNodesDiff)> = Vec::new();
-	for (param_id, NodesList { request, listed, .. }) in lists.iter_mut() {
+	let mut diffs: Vec<(ParamId, Option<SceneNodesDiff>)> = Vec::new();
+	for (param_id, NodesList { request, listed, outdated, .. }) in lists.iter_mut() {
 		let found: HashSet<SceneNodeId> = view.find_nodes(*request, &mut ids, &mut allocator).into_iter().collect();
-		if let Some(listed) = listed {
-			diffs.extend(found.difference(listed).map(|&id| (param_id, SceneNodesDiff::Added(id))));
-			diffs.extend(listed.difference(&found).map(|&id| (param_id, SceneNodesDiff::Removed(id))));
+		if std::mem::take(outdated) {
+			diffs.push((param_id, None));
+		} else if let Some(listed) = listed {
+			diffs.extend(found.difference(listed).map(|&id| (param_id, Some(SceneNodesDiff::Added(id)))));
+			diffs.extend(listed.difference(&found).map(|&id| (param_id, Some(SceneNodesDiff::Removed(id)))));
 		}
 		*listed = Some(found);
 	}
 	if diffs.is_empty() { return; }
 	let last_clean_tick = dirtier.current_tick();
 	let dirtied: Vec<_> = diffs.iter()
-		.map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id: *param_id, last_clean_tick, diff: Some(diff) })
-		.collect();
-	dirtier.mark_dirty(&dirtied);
-}
-
-fn dirty_children_lists(
-	mut source: Single<&mut ScenerySource>,
-	mut ids: ResMut<SceneryIds>,
-	mut allocator: ResMut<SceneNodeAllocator>,
-	mut dirtier: streaming_api::DataDirtier<SceneChildrenData>,
-) {
-	let ScenerySource { newly_given, children_lists, .. } = &mut **source;
-	if newly_given.is_empty() { return; }
-	let newly_given = std::mem::take(newly_given);
-	let mut diffs: Vec<(ParamId, SceneNodesDiff)> = Vec::new();
-	for (param_id, list) in children_lists.iter() {
-		if list.dirty_state != DirtyState::UpToDate { continue; } // the new source dirties it
-		let children = list.node.children().into_iter().map(|child| ids.id(child, &mut allocator));
-		diffs.extend(children.filter(|id| newly_given.contains(id)).map(|id| (param_id, SceneNodesDiff::Removed(id))));
-	}
-	if diffs.is_empty() { return; }
-	let last_clean_tick = dirtier.current_tick();
-	let dirtied: Vec<_> = diffs.iter()
-		.map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id: *param_id, last_clean_tick, diff: Some(diff) })
+		.map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id: *param_id, last_clean_tick, diff: diff.as_ref() })
 		.collect();
 	dirtier.mark_dirty(&dirtied);
 }
@@ -502,15 +499,11 @@ fn pass_children_lists(
 	mut allocator: ResMut<SceneNodeAllocator>,
 	mut passer: streaming_api::DataPasser<SceneChildrenData>,
 ) {
-	let ScenerySource { given, children_lists, .. } = &mut **source;
 	let mut pushes = Vec::new();
 	let mut finishes = Vec::new();
-	for (_, ChildrenList { node, unanswered, dirty_state, .. }) in children_lists.iter_mut() {
+	for (_, ChildrenList { node, unanswered, dirty_state, .. }) in source.children_lists.iter_mut() {
 		if unanswered.is_empty() { continue; }
-		let children: SmallVec<[SceneNodeId; 12]> = node.children().into_iter()
-			.map(|child| ids.id(child, &mut allocator))
-			.filter(|id| !given.contains(id))
-			.collect();
+		let children: SmallVec<[SceneNodeId; 12]> = node.children().into_iter().map(|child| ids.id(child, &mut allocator)).collect();
 		for stream_id in unanswered.drain(..) {
 			pushes.extend(children.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: *dirty_state, data }));
 			finishes.push(stream_id);
@@ -799,7 +792,7 @@ impl Plugin for SceneryPlugin {
 			.add_systems(Update, (follow_camera, edit_scenery, draw_unloaded_nodes))
 			.add_systems(PostUpdate, add_scenery_materials)
 			.add_systems(BileDataSchedule, (
-				(want_meshes, (dirty_lists, dirty_children_lists).chain(), dirty_rocks).in_set(BileDataSystemSet::PropagateDirty),
+				(want_meshes, dirty_lists, dirty_rocks).in_set(BileDataSystemSet::PropagateDirty),
 				cancel_ground.in_set(BileDataSystemSet::Cancel),
 				restart_stale_ground.in_set(BileDataSystemSet::Request),
 				(pass_lists, pass_children_lists, pass_nodes).in_set(BileDataSystemSet::PassData),
@@ -809,7 +802,6 @@ impl Plugin for SceneryPlugin {
 			self_entity: source,
 			ground: RockGround::default(),
 			given: HashSet::new(),
-			newly_given: Vec::new(),
 			lists: IdMap::default(),
 			lists_changed: false,
 			children_lists: IdMap::default(),
