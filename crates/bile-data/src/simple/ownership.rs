@@ -95,7 +95,7 @@ impl<DT: DataType> OwnershipTaker<'_, '_, DT> {
 		}
 		let mut failer = self.params.p1();
 		for (previous_owner, param_ids) in lost {
-			let fails: SmallVec<[FailArgs; 4]> = param_ids.into_iter().map(|param_id| FailArgs { param_id, earliest: Some(earliest) }).collect();
+			let fails: SmallVec<[FailArgs; 4]> = param_ids.into_iter().map(|param_id| FailArgs { param_id, oldest: Some(earliest) }).collect();
 			failer.fail(previous_owner, &fails);
 		}
 	}

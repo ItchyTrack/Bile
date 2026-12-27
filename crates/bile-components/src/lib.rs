@@ -567,13 +567,13 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 		let mut dirtied: SmallVec<[DirtyDataArgs<'_, DT>; 8]> = SmallVec::new();
 		let mut waited: SmallVec<[(FailArgs, DT::Params, DirtyState); 8]> = SmallVec::new();
 		for &args in fails {
-			let FailArgs { param_id, earliest } = args;
+			let FailArgs { param_id, oldest } = args;
 			let Some(entry) = self.entries.get_mut(param_id) else { continue; };
 			let Some(passed_on) = entry.fulfillers.get_mut(&fulfiller) else { continue; };
 			passed_on.retain(|dirty_state| !args.fails(*dirty_state));
 			if passed_on.is_empty() { entry.fulfillers.remove(&fulfiller); }
 			let is_source = entry.stored_data.as_ref().is_some_and(|&(_, _, source)| source == Some(fulfiller));
-			let dirtied_tick = is_source.then_some(earliest.unwrap_or(current_tick));
+			let dirtied_tick = is_source.then_some(oldest.unwrap_or(current_tick));
 			dirtied.extend(dirtied_tick.map(|dirtied_tick| DirtyDataArgs { param_id, dirtied_tick, diff: None }));
 
 			let params = self.params.get(param_id).expect("param_id must be allocated");
@@ -609,8 +609,7 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 			failed.extend(entry.requesters.iter().filter_map(|(&requester, (waiting, _))| Some((requester, args.for_requester(waiting, &ticks)?))));
 		}
 		for &(requester, args) in &failed {
-			let oldest = args.earliest.map(|tick| tick + 1);
-			self.cancel_requests(&mut storage_params.p0(), requester, &[CancelArgs { param_id: args.param_id, latest: DirtyState::UpToDate, oldest }], true);
+			self.cancel_requests(&mut storage_params.p0(), requester, &[CancelArgs { param_id: args.param_id, latest: DirtyState::UpToDate, oldest: args.oldest }], true);
 			if requester == self.entity { self.unsatisfied.insert(args.param_id); }
 		}
 		failed.sort_by_key(|(requester, _)| *requester);

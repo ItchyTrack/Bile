@@ -13,7 +13,7 @@ fn fail(app: &mut App, id: SceneNodeId) {
 	let param_id = param_id.or(given.map(|given| given.param_id)).unwrap();
 	let entity = app.world_mut().query_filtered::<Entity, With<TestSource>>().single(app.world()).unwrap();
 	app.world_mut().run_system_once(move |mut failer: simple_api::DataFailer<SceneNodeData>| {
-		failer.fail(entity, &[simple_api::FailArgs { param_id, earliest: None }]);
+		failer.fail(entity, &[simple_api::FailArgs { param_id, oldest: None }]);
 	}).unwrap();
 }
 
