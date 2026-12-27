@@ -65,6 +65,7 @@ pub(super) fn request_wanted(
 		if !requests.is_empty() {
 			let answers = storage.request(&mut storage_params, storage.entity, &requests);
 			storage.moved |= answers.iter().any(|(_, answer)| answer.is_some());
+			storage.unsatisfied |= answers.iter().any(|&(_, answer)| answer.is_some_and(|(_, dirty_state)| dirty_state != DirtyState::UpToDate));
 		}
 		next = next.into_iter().filter_map(|id| storage.data(id, &nodes)??.parent).collect();
 	}

@@ -108,7 +108,7 @@ pub struct FinishArgs {
 
 pub struct DirtyDataArgs<'a, DT: DataType> {
 	pub param_id: ParamId,
-	pub last_clean_tick: u64,
+	pub dirtied_tick: u64,
 	pub diff: Option<&'a DT::Diff>,
 }
 

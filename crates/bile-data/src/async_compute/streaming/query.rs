@@ -99,11 +99,11 @@ impl<DT: DataType> streaming_api::SimpleRequesterAPI<DT> for StreamQuerySlot<DT>
 			if let Some(streams) = self.in_flight_by_param.get(dirty.param_id) {
 				for &stream_id in streams {
 					if let Some(gathering) = self.in_flight.get_mut(&stream_id) {
-						gathering.min_dirty = gathering.min_dirty.min(DirtyState::Dirty { tick: dirty.last_clean_tick });
+						gathering.min_dirty = gathering.min_dirty.min(DirtyState::Dirty { tick: dirty.dirtied_tick });
 					}
 				}
 			}
-			record_dirtied(&mut self.dirtied, &dirty.param_id, dirty.last_clean_tick);
+			record_dirtied(&mut self.dirtied, &dirty.param_id, dirty.dirtied_tick);
 		}
 	}
 }

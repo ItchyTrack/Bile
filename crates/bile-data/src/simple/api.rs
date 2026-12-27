@@ -115,10 +115,38 @@ pub struct PassDataArgs<'a, DT: DataType> {
 pub struct DirtyDataArgs<'a, DT: DataType> {
 	/// Id of the Params for the data.
 	pub param_id: ParamId,
-	/// The last tick the data was clean (Set [`DirtyState::Dirty`]`{ last_clean_tick }`).
-	pub last_clean_tick: u64,
+	/// The tick with the change that made the data dirty (Set [`DirtyState::Dirty`]`{ tick: dirtied_tick }`).
+	pub dirtied_tick: u64,
 	/// An optinal diff that represents the changes that happened to the data.
 	pub diff: Option<&'a DT::Diff>,
+}
+
+/// The args passed to [`StorageFulfillerAPI`] and [`RequesterAPI`] when data can no longer be provided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FailArgs {
+	/// Id of the Params for the data.
+	pub param_id: ParamId,
+	/// The first tick whose changes can not be provided, so data that is [`DirtyState::Dirty`]`{ tick: earliest }` still can.
+	/// None if nothing can be provided.
+	pub earliest: Option<u64>,
+}
+
+impl FailArgs {
+	/// Checks if a request for data with this dirty state fails.
+	pub fn fails(&self, dirty_state: DirtyState) -> bool {
+		self.earliest.is_none_or(|tick| dirty_state > DirtyState::Dirty { tick })
+	}
+
+	/// What fails for a requester that is `waiting`, when no other fulfiller can fulfill the `unfulfilled` requests. The oldest
+	/// one of them that it waits for fails, and every newer request. Older requests still have a fulfiller.
+	pub fn for_requester(self, waiting: &[DirtyState], unfulfilled: &[DirtyState]) -> Option<Self> {
+		let oldest = waiting.iter().filter(|dirty_state| unfulfilled.contains(dirty_state)).min()?;
+		let earliest = match waiting.iter().filter(|dirty_state| *dirty_state < oldest).max() {
+			Some(&DirtyState::Dirty { tick }) => self.earliest.max(Some(tick)),
+			_ => self.earliest,
+		};
+		Some(Self { earliest, ..self })
+	}
 }
 
 /// API that the storage uses to talk to requesters.
@@ -134,12 +162,23 @@ pub trait RequesterAPI<DT: DataType> {
 		requester_params: &mut DynRequesterParams<DT>,
 		dirtied: &[DirtyDataArgs<'_, DT>],
 	);
+	/// No fulfiller can provide the data. The requests that wait for it and [fail](FailArgs::fails) are already canceled, but
+	/// data that was passed before is still used until the requester cancels it.
+	///
+	/// The requester can request it again later or do without it. If it is also a fulfiller that needs the data for what was
+	/// requested from it, then it fails that too.
+	fn fail(
+		&mut self,
+		requester_params: &mut DynRequesterParams<DT>,
+		fails: &[FailArgs],
+	);
 }
 
 /// [`RequesterAPI`] for nodes that do not need [`DynRequesterParams`].
 pub trait SimpleRequesterAPI<DT: DataType>: 'static {
 	fn pass_data(&mut self, passed: &[PassDataArgs<'_, DT>]);
 	fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<'_, DT>]);
+	fn fail(&mut self, fails: &[FailArgs]);
 }
 
 impl<DT: DataType, T: SimpleRequesterAPI<DT>> RequesterAPI<DT> for T {
@@ -148,6 +187,9 @@ impl<DT: DataType, T: SimpleRequesterAPI<DT>> RequesterAPI<DT> for T {
 	}
 	fn dirty_data(&mut self, _requester_params: &mut DynRequesterParams<DT>, dirtied: &[DirtyDataArgs<'_, DT>]) {
 		SimpleRequesterAPI::dirty_data(self, dirtied);
+	}
+	fn fail(&mut self, _requester_params: &mut DynRequesterParams<DT>, fails: &[FailArgs]) {
+		SimpleRequesterAPI::fail(self, fails);
 	}
 }
 
@@ -162,6 +204,13 @@ impl<DT: DataType> Default for StorageFulfillerParams<DT> {
 
 /// The [`DynSystemParams`] that the [`StorageFulfillerAPI`] impl needs.
 pub type DynStorageFulfillerParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, StorageFulfillerParams<DT>>;
+
+/// The params that the [`StorageFulfillerAPI::fail`] impl needs, to request from other fulfillers and to tell the requesters.
+pub type StorageFailParams<'w, 's, DT: DataType> = ParamSet<'w, 's, (
+	DynStorageRequesterParams<'static, 'static, DT>,
+	DynStorageFulfillerParams<'static, 'static, DT>,
+	Res<'static, StateTick>,
+)>;
 
 pub struct StoragePassDataArgs<DT: DataType> {
 	pub param_id: ParamId,
@@ -181,6 +230,18 @@ pub trait StorageFulfillerAPI<DT: DataType> {
 		&mut self,
 		storage_params: &mut DynStorageFulfillerParams<DT>,
 		dirtied: &[DirtyDataArgs<'_, DT>],
+	);
+	/// The fulfiller can no longer provide the data. Its requests that [fail](FailArgs::fails) count as canceled, so it must
+	/// not pass anything newer than `earliest` for the others, and it does not dirty the data anymore. Every param is only
+	/// once in the `fails`. Later requests are not affected, it can still say in its cost that it has no data for them.
+	///
+	/// The storage requests what is still waited for from another fulfiller. Only if none can provide it, the requesters fail
+	/// too. Data that was already passed gets dirty, so that it is requested again where it has to stay up to date.
+	fn fail(
+		&mut self,
+		storage_params: &mut StorageFailParams<DT>,
+		fulfiller: Entity,
+		fails: &[FailArgs],
 	);
 }
 
@@ -212,6 +273,25 @@ impl<DT: DataType> DataDirtier<'_, '_, DT> {
 	pub fn mark_dirty(&mut self, dirtied: &[DirtyDataArgs<'_, DT>]) {
 		let _zone = span!("simple::DataDirtier::dirty_data");
 		self.storage.dirty_data(&mut self.storage_params, dirtied);
+	}
+}
+
+/// This wraps [`StorageFulfillerAPI::fail`] without the [`StorageFailParams`] argument.
+///
+/// Other fulfillers can get requests from it, so a system needs a [`ParamSet`] to use it next to a fulfiller.
+#[derive(SystemParam)]
+pub struct DataFailer<'w, 's, DT: DataType> {
+	storage: Single<'w, 's, One<&'static mut dyn StorageFulfillerAPI<DT>>, With<IsResource>>,
+	storage_params: StorageFailParams<'w, 's, DT>,
+}
+
+impl<DT: DataType> DataFailer<'_, '_, DT> {
+	pub fn fail(&mut self, fulfiller: Entity, fails: &[FailArgs]) {
+		let _zone = span!("simple::DataFailer::fail");
+		let mut fails: SmallVec<[FailArgs; 8]> = fails.into();
+		fails.sort_by_key(|args| (args.param_id, args.earliest)); // None is the first
+		fails.dedup_by_key(|args| args.param_id);
+		self.storage.fail(&mut self.storage_params, fulfiller, &fails);
 	}
 }
 

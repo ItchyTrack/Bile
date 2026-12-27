@@ -6,10 +6,7 @@ use bile_data::{
 	dyn_system_params::{DynParam, RegisterDynParam},
 	simple::{
 		api::{self as simple_api, SimpleFulfillerAPI},
-		ownership::{
-			api::{DataTransferer, DynOwnershipFulfillerParams, GainOwnershipArgs, OwnershipFulfillerAPI, OwnershipFulfillerParams, TransferArgs},
-			storage::BileRegisterOwnershipFulfiller,
-		},
+		ownership::{BileRegisterOwnershipFulfiller, DynOwnershipFulfillerParams, OwnershipFulfillerAPI, OwnershipFulfillerParams, OwnershipTaker},
 	},
 	streaming::{
 		api::{self as streaming_api, StreamId},
@@ -25,7 +22,7 @@ mod groups;
 
 use crate::{
 	SceneChildrenData, SceneLoaderPlugin, SceneNodeAllocator, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeId,
-	SceneNodeRequest, SceneNodes, SceneNodesData, SceneNodesDiff,
+	SceneNodeRequest, SceneNodes, SceneNodesData, SceneNodesDiff, source::as_of_now,
 };
 use self::foreign::{ForeignChildren, ForeignNodes, cancel_foreign_children, cancel_foreign_nodes, request_foreign_children, request_foreign_nodes};
 use self::groups::{GroupKey, NodeGroups};
@@ -35,7 +32,7 @@ use self::groups::{GroupKey, NodeGroups};
 /// An edit takes the ownership of the node from the source that had it, and of its ancestors because their bounds include
 /// it. The nodes in a stored node stay with their source, the store only knows their ids and where they are.
 ///
-/// Nodes are only transferred to the store by its edits, because it asks what is in them before.
+/// It asks what is in a node before it takes it, and applies the edits when the previous owner has passed the node.
 #[derive(Component, Default)]
 #[require(ForeignNodes, ForeignChildren)]
 pub struct SceneStore {
@@ -50,7 +47,8 @@ pub struct SceneStore {
 	readers_by_param: IdMap<ParamId, SceneNodeId>,
 	waiting: FxHashSet<SceneNodeId>, // the nodes with readers that wait
 	diffs: Diffs, // of the edits, and of the bounds and groups that changed with them
-	given: FxHashMap<SceneNodeId, Option<SceneNodeEntry>>, // the new source still has to get the data
+	awaited: FxHashMap<SceneNodeId, DirtyState>, // the stored nodes that the previous owner has to pass, at least this fresh
+	given: Vec<GivenNode>,
 	changed: bool, // since the lists were updated
 	requests_changed: bool, // also since then, what one request splits is split for all of them
 }
@@ -61,7 +59,16 @@ type Diffs = Vec<(SceneNodeId, Option<SceneNodeDiff>)>;
 struct StoredNode {
 	entry: Option<SceneNodeEntry>, // None if it was deleted
 	own_bounds: NonZeroRegion, // the ones it had when it was stored, the entry's also include where the children are now
-	owned: bool, // false while waiting for ownership transfer from the other source
+	outdated: bool, // if the previous owner failed to pass it, the entry can be older than that of other nodes
+}
+
+/// A node that another source took, until it is passed for the requests from before that.
+struct GivenNode {
+	id: SceneNodeId,
+	param_id: ParamId,
+	entry: Option<SceneNodeEntry>,
+	dirty_state: DirtyState, // since then it belongs to the other source
+	awaited: Option<DirtyState>, // if it was taken again before the store got it
 }
 
 /// A request for [`SceneNodesData`].
@@ -138,11 +145,13 @@ impl SceneStore {
 	fn update_bounds(&mut self, id: Option<SceneNodeId>, allocator: &mut SceneNodeAllocator) {
 		let mut next = id;
 		while let Some(id) = next {
-			let Some(StoredNode { entry: Some(entry), own_bounds, owned }) = self.nodes.get_mut(&id) else { return };
+			// Until all are passed they can be inside of each other, and it is done again after that
+			if self.awaited.contains_key(&id) { return; }
+			let Some(StoredNode { entry: Some(entry), own_bounds, .. }) = self.nodes.get_mut(&id) else { return };
 			let bounds = self.groups.bounds(id).map_or(*own_bounds, |children| own_bounds.union(children));
 			if entry.bounds != bounds {
 				entry.bounds = bounds;
-				if *owned { self.diffs.push((id, Some(SceneNodeDiff::Bounds(bounds)))); }
+				self.diffs.push((id, Some(SceneNodeDiff::Bounds(bounds))));
 			}
 			self.groups.place(id, entry, &mut self.diffs, allocator);
 			next = entry.parent;
@@ -156,7 +165,7 @@ impl SceneStore {
 			let Some(child_entry) = child_entry.filter(|entry| entry.parent == Some(id)) else { continue };
 			self.groups.place(child, &child_entry, &mut self.diffs, allocator);
 		}
-		self.nodes.insert(id, StoredNode { entry: Some(entry), own_bounds: entry.bounds, owned: false });
+		self.nodes.insert(id, StoredNode { entry: Some(entry), own_bounds: entry.bounds, outdated: false });
 		self.update_bounds(Some(id), allocator);
 	}
 
@@ -184,6 +193,42 @@ impl SceneStore {
 		}
 		self.update_bounds(Some(id), allocator);
 		self.update_bounds(previous_parent, allocator);
+	}
+
+	/// The nodes that the previous owners have passed can be edited from now on. If one `failed`, then what the store knew of
+	/// the node when it took it is the newest that there is.
+	fn finish_taking(&mut self, scene: &SceneNodes, failed: &[SceneNodeId], allocator: &mut SceneNodeAllocator) {
+		let passed = |id, awaited| scene.get(id).filter(|&(dirty_state, _)| dirty_state >= awaited).map(|(_, entry)| entry);
+		for node in &mut self.given {
+			let entry = node.awaited.and_then(|awaited| passed(node.id, awaited));
+			if entry.is_some() || failed.contains(&node.id) { node.awaited = None; }
+			if let Some(entry) = entry { node.entry = entry; }
+		}
+		let taken: Vec<_> = self.awaited.iter()
+			.map(|(&id, &awaited)| (id, passed(id, awaited)))
+			.filter(|(id, entry)| entry.is_some() || failed.contains(id))
+			.collect();
+		for (id, entry) in taken {
+			self.awaited.remove(&id);
+			match entry {
+				Some(Some(entry)) => { self.nodes.insert(id, StoredNode { entry: Some(entry), own_bounds: entry.bounds, outdated: false }); }
+				Some(None) => self.delete_node(id, allocator),
+				None => self.nodes.get_mut(&id).expect("It was awaited").outdated = true,
+			}
+			if self.passed_ancestors(id).skip(1).any(|ancestor| ancestor == id) {
+				// The parent of an outdated node was moved into it
+				let outdated = self.passed_ancestors(id).skip(1).take_while(|&ancestor| ancestor != id).find(|id| self.nodes[id].outdated).unwrap_or(id);
+				let transform = self.nodes[&outdated].entry.expect("It is a parent").transform;
+				self.apply(outdated, Edit::Parent(None, transform), allocator);
+			} else {
+				self.update_bounds(Some(id), allocator);
+			}
+		}
+	}
+
+	/// From the node on, until one that the previous owner still has to pass.
+	fn passed_ancestors(&self, id: SceneNodeId) -> impl Iterator<Item = SceneNodeId> {
+		std::iter::successors(Some(id), |id| self.nodes.get(id)?.entry?.parent.filter(|parent| !self.awaited.contains_key(parent)))
 	}
 
 	/// The children of other sources can still change, like when terrain under them is edited.
@@ -328,13 +373,15 @@ impl SceneStore {
 			let mut next = start;
 			let mut visited = FxHashSet::default();
 			while let Some(ancestor) = next {
-				if !visited.insert(ancestor) || (is_new_parent && ancestor == id) { return Preparation::Impossible("it would be inside of itself"); }
+				if !visited.insert(ancestor) || (is_new_parent && ancestor == id) {
+					return if waiting { Preparation::Waiting } else { Preparation::Impossible("it would be inside of itself") };
+				}
 				changes.insert(ancestor);
 				let stored = self.nodes.get(&ancestor);
 				if stored.is_none() { needed.nodes.insert(ancestor); }
 				let entry = match stored {
 					Some(node) => {
-						waiting |= !node.owned;
+						waiting |= self.awaited.contains_key(&ancestor);
 						node.entry
 					}
 					None => match scene.data(ancestor) {
@@ -384,6 +431,7 @@ fn apply_edits(
 ) {
 	let (mut store, mut foreign, mut children) = store.into_inner();
 	let store = &mut *store;
+	store.finish_taking(&scene, &std::mem::take(&mut foreign.failed), &mut allocator);
 	if std::mem::take(&mut foreign.changed) {
 		store.follow_children(&foreign, &scene, &mut allocator);
 		store.changed = true;
@@ -421,13 +469,24 @@ fn apply_edits(
 fn take_nodes(
 	mut params: ParamSet<(
 		(Single<(Entity, &mut SceneStore, &ForeignNodes, &ForeignChildren)>, SceneNodes, ResMut<SceneNodeAllocator>),
-		DataTransferer<SceneNodeData>,
+		simple_api::Requester<SceneNodeData>,
+		OwnershipTaker<SceneNodeData>,
 	)>,
+	tick: Res<StateTick>,
 ) {
+	let (store, ..) = params.p0();
+	let (store_entity, store, ..) = store.into_inner();
+	let missing: FxHashSet<SceneNodeId> = store.missing.iter().flatten().copied().collect();
+	if missing.is_empty() { return; }
+	// From the previous owners, ForeignNodes gets the answers
+	let now = as_of_now(&tick);
+	let requests: Vec<_> = missing.iter().map(|id| simple_api::StorageRequestArgs { params: id, allowed_tick: now }).collect();
+	params.p1().request(store_entity, &requests);
+
 	let (store, scene, mut allocator) = params.p0();
-	let (store_entity, mut store, foreign, children) = store.into_inner();
+	let (_, mut store, foreign, children) = store.into_inner();
 	let store = &mut *store;
-	let mut transfers = Vec::new();
+	let mut taken = Vec::new();
 	for mut missing in std::mem::take(&mut store.missing) {
 		missing.retain(|id| !store.nodes.contains_key(id));
 		let entries: Option<Vec<_>> = missing.iter().map(|&id| {
@@ -443,10 +502,11 @@ fn take_nodes(
 			let children = children.get(id).unwrap_or_default();
 			if let Some(param_id) = param_id { store.continue_children_list(param_id, id, children); }
 			store.store(id, entry, children.iter().filter_map(|&child| Some((child, scene.data(child)??))), &mut allocator);
-			transfers.push(TransferArgs { to: store_entity, params: id });
+			store.awaited.insert(id, now);
+			taken.push(id);
 		}
 	}
-	if !transfers.is_empty() { params.p1().transfer(&mut transfers); }
+	if !taken.is_empty() { params.p2().take(store_entity, &taken); }
 }
 
 // ============================ Source ============================
@@ -477,11 +537,8 @@ impl ProducingNodeAPI<SceneNodesData> for SceneStore {
 impl SceneStore {
 	/// If the store is the source of the node, or of an unloaded node that it made.
 	fn has(&self, id: SceneNodeId) -> bool {
-		match self.nodes.get(&id) {
-			Some(node) => node.owned,
-			// An unloaded node can be gone while something still reads it
-			None => self.groups.key(id).is_some() || (self.readers.contains_key(&id) && !self.given.contains_key(&id)),
-		}
+		// An unloaded node can be gone while something still reads it
+		self.nodes.contains_key(&id) || self.groups.key(id).is_some() || self.readers.contains_key(&id)
 	}
 
 	fn children(&self, id: SceneNodeId) -> FxHashSet<SceneNodeId> {
@@ -533,8 +590,7 @@ impl streaming_api::FulfillerAPI<SceneChildrenData> for SceneStore {
 		_: &mut streaming_api::DynFulfillerParams<SceneChildrenData>,
 		requests: &[streaming_api::CostArgs<'_, SceneChildrenData>],
 	) -> SmallVec<[Option<f32>; 4]> {
-		// What is in a node is already known while it is transferred to the store
-		requests.iter().map(|request| (self.nodes.contains_key(request.params) || self.has(*request.params)).then_some(1.0)).collect()
+		requests.iter().map(|request| self.has(*request.params).then_some(1.0)).collect()
 	}
 
 	fn request(&mut self, _: &mut streaming_api::DynFulfillerParams<SceneChildrenData>, requests: &mut Vec<streaming_api::RequestArgs<SceneChildrenData>>) {
@@ -591,50 +647,45 @@ impl SimpleFulfillerAPI<SceneNodeData> for SceneStore {
 struct StoreOwnershipParams;
 
 impl DynParam<OwnershipFulfillerParams<SceneNodeData>> for StoreOwnershipParams {
-	type Param = (ResMut<'static, SceneNodeAllocator>, Res<'static, StateTick>);
+	type Param = ResMut<'static, SceneNodeAllocator>;
 }
 
 impl OwnershipFulfillerAPI<SceneNodeData> for SceneStore {
-	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<SceneNodeData>, params: &[&SceneNodeId]) {
-		let (mut allocator, tick) = ownership_params.get::<StoreOwnershipParams>();
-		for (_, list) in self.children_lists.iter_mut() {
-			if params.contains(&&list.id) { list.dirty_state = DirtyState::Dirty { tick: tick.current_tick() }; }
-		}
-		for &&id in params {
+	fn lose_ownership(
+		&mut self,
+		ownership_params: &mut DynOwnershipFulfillerParams<SceneNodeData>,
+		params: &[SceneNodeId],
+		earliest: u64,
+	) -> SmallVec<[ParamId; 4]> {
+		let mut allocator = ownership_params.get::<StoreOwnershipParams>();
+		let dirty_state = DirtyState::Dirty { tick: earliest };
+		let mut requested = SmallVec::new();
+		for &id in params {
+			let Some(node) = self.nodes.remove(&id) else { continue };
+			let awaited = self.awaited.remove(&id);
+			if let Some(reader) = self.readers.remove(&id) {
+				let param_id = reader.param_id;
+				self.readers_by_param.remove(param_id);
+				self.waiting.remove(&id);
+				requested.push(param_id);
+				if reader.waiting.iter().any(|allowed_tick| *allowed_tick <= dirty_state) {
+					self.given.push(GivenNode { id, param_id, entry: node.entry, dirty_state, awaited });
+				}
+			}
+			for (_, list) in self.children_lists.iter_mut().filter(|(_, list)| list.id == id) { list.dirty_state = dirty_state; }
 			for (_, list) in self.lists.iter_mut() {
 				if let Some(listed) = &mut list.listed {
 					listed.retain(|_, root| *root != id);
 					list.outdated |= self.groups.around(id).any(|key| listed.contains_key(&self.groups.group(key).id));
 				}
-				if !list.unanswered.is_empty() { list.given = Some((id, DirtyState::Dirty { tick: tick.current_tick() })); }
+				if !list.unanswered.is_empty() { list.given = Some((id, dirty_state)); }
 			}
-			let Some(node) = self.nodes.remove(&id) else { continue };
-			self.given.insert(id, node.entry);
-			// Only the new source still waits for the data
-			if let Some(reader) = self.readers.get_mut(&id) { reader.waiting.retain(|allowed_tick| *allowed_tick == DirtyState::UpToDate); }
 			// The new source lists what is in it, and it too if it is not in a stored node
 			for child in self.groups.children(id) { self.groups.remove(child, &mut self.diffs, &mut allocator); }
 			if self.groups.parent(id) == Some(None) { self.groups.remove(id, &mut self.diffs, &mut allocator); }
+			self.changed = true;
 		}
-		self.changed = true;
-	}
-
-	fn gain_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<SceneNodeData>, gains: &mut Vec<GainOwnershipArgs<SceneNodeData>>) {
-		let (mut allocator, _) = ownership_params.get::<StoreOwnershipParams>();
-		for GainOwnershipArgs { param_id, params: id, data, .. } in gains.drain(..) {
-			self.given.remove(&id);
-			let node = self.nodes.get_mut(&id).expect("Nodes are only transferred to the store by its edits");
-			node.owned = true;
-			match data.flatten() {
-				Some(entry) => {
-					(node.entry, node.own_bounds) = (Some(entry), entry.bounds);
-					self.update_bounds(Some(id), &mut allocator);
-				}
-				None => self.delete_node(id, &mut allocator),
-			}
-			if let Some(param_id) = param_id { self.reader(id, param_id).used = true; }
-		}
-		self.changed = true;
+		requested
 	}
 }
 
@@ -676,12 +727,13 @@ fn update_lists(
 		*listed = found;
 	}
 	store.lists = lists;
+	needed.nodes.extend(store.awaited.keys().copied().chain(store.given.iter().filter(|node| node.awaited.is_some()).map(|node| node.id)));
 	needed.children.extend(store.nodes.keys()); // to dirty them, also for those that requested them from the previous source
 	(foreign.wanted, children.wanted) = (needed.nodes, needed.children);
 	if diffs.is_empty() { return; }
-	let last_clean_tick = dirtier.current_tick();
+	let dirtied_tick = dirtier.current_tick();
 	let dirtied: Vec<_> = diffs.iter()
-		.map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id: *param_id, last_clean_tick, diff: diff.as_ref() })
+		.map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id: *param_id, dirtied_tick, diff: diff.as_ref() })
 		.collect();
 	dirtier.mark_dirty(&dirtied);
 }
@@ -699,9 +751,9 @@ fn update_children_lists(mut store: Single<&mut SceneStore>, mut dirtier: stream
 	}
 	store.children_lists = lists;
 	if diffs.is_empty() { return; }
-	let last_clean_tick = dirtier.current_tick();
+	let dirtied_tick = dirtier.current_tick();
 	let dirtied: Vec<_> = diffs.iter()
-		.map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id: *param_id, last_clean_tick, diff: Some(diff) })
+		.map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id: *param_id, dirtied_tick, diff: Some(diff) })
 		.collect();
 	dirtier.mark_dirty(&dirtied);
 }
@@ -710,9 +762,9 @@ fn dirty_nodes(mut store: Single<&mut SceneStore>, mut dirtier: simple_api::Data
 	store.changed = false;
 	if store.diffs.is_empty() { return; }
 	let diffs = std::mem::take(&mut store.diffs);
-	let last_clean_tick = dirtier.current_tick();
+	let dirtied_tick = dirtier.current_tick();
 	let dirtied: Vec<_> = diffs.iter()
-		.filter_map(|(id, diff)| Some(simple_api::DirtyDataArgs { param_id: store.readers.get(id)?.param_id, last_clean_tick, diff: diff.as_ref() }))
+		.filter_map(|(id, diff)| Some(simple_api::DirtyDataArgs { param_id: store.readers.get(id)?.param_id, dirtied_tick, diff: diff.as_ref() }))
 		.collect();
 	if !dirtied.is_empty() { dirtier.mark_dirty(&dirtied); }
 }
@@ -751,22 +803,19 @@ fn pass_children_lists(mut store: Single<&mut SceneStore>, mut passer: streaming
 
 fn pass_nodes(store: Single<(Entity, &mut SceneStore)>, mut passer: simple_api::DataPasser<SceneNodeData>) {
 	let (entity, mut store) = store.into_inner();
-	if store.waiting.is_empty() { return; }
-	let mut passes = Vec::new();
-	for id in std::mem::take(&mut store.waiting) {
-		let Some(reader) = store.readers.get_mut(&id).filter(|reader| !reader.waiting.is_empty()) else { continue };
+	let SceneStore { waiting, awaited, given, .. } = &mut *store;
+	let mut passes: Vec<_> = given.extract_if(.., |node| node.awaited.is_none())
+		.map(|GivenNode { param_id, entry, dirty_state, .. }| simple_api::StoragePassDataArgs { param_id, dirty_state, data: entry })
+		.collect();
+	let ready: Vec<SceneNodeId> = waiting.extract_if(|id| !awaited.contains_key(id)).collect();
+	for id in ready {
+		let data = store.entry(id);
+		let Some(reader) = store.readers.get_mut(&id) else { continue };
 		reader.waiting.clear();
 		reader.used = true;
-		let param_id = reader.param_id;
-		let given = store.given.remove(&id);
-		let data = given.unwrap_or_else(|| store.entry(id));
-		passes.push(simple_api::StoragePassDataArgs { param_id, dirty_state: DirtyState::UpToDate, data });
-		if given.is_some() {
-			store.readers.remove(&id);
-			store.readers_by_param.remove(param_id);
-		}
+		passes.push(simple_api::StoragePassDataArgs { param_id: reader.param_id, dirty_state: DirtyState::UpToDate, data });
 	}
-	passer.pass_data(entity, &mut passes);
+	if !passes.is_empty() { passer.pass_data(entity, &mut passes); }
 }
 
 /// Adds a [`SceneStore`], so that nodes can be edited.

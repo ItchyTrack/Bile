@@ -3,21 +3,16 @@ use bevy_trait_query::RegisterExt;
 use bile_data::{
 	BileDataSchedule, BileDataSystemSet, DirtyState, IdMap, ParamId, ParamIdAllocator,
 	dyn_system_params::RegisterDynParam,
-	simple::{
-		api::{StorageFulfillerAPI, StorageFulfillerParams, StorageRequesterAPI, StorageRequesterParams},
-		ownership::api::{StorageOwnershipAPI, StorageOwnershipParams},
-	},
+	simple::api::{StorageFulfillerAPI, StorageFulfillerParams, StorageRequesterAPI, StorageRequesterParams},
 };
 use small_map::FxSmallMap;
 use smallvec::SmallVec;
 
 mod loading;
-mod ownership;
 mod passes;
 mod requests;
 
 use crate::{NodeBounds, SceneNodeData, SceneNodeEntry, SceneNodeId, UnloadedNode, loader::update_wants};
-use self::ownership::{CompletedTransfer, PendingTransfer};
 
 /// The storage of [`SceneNodeData`]. Keeps the data of the nodes that are in the world only in the components of their
 /// entities, and other data in a column for the requesters, so it is never stored twice.
@@ -29,8 +24,6 @@ pub struct SceneStorage {
 	entity: Entity, // the resource entity, the storage knows by it what the loaders want
 	params: ParamIdAllocator<SceneNodeId>,
 	entries: IdMap<ParamId, Entry>,
-	transfers: IdMap<ParamId, PendingTransfer>,
-	completed_transfers: IdMap<ParamId, CompletedTransfer>,
 	moved: bool,       // the entities are updated at the end of the bile update
 	unsatisfied: bool, // the loaders may want other nodes, or data that is not up to date
 }
@@ -80,11 +73,6 @@ impl SceneStorage {
 	/// The newest data of a node that something requested. `Some(None)` if it was deleted, `None` if it is not known.
 	pub(crate) fn data(&self, id: SceneNodeId, nodes: &NodeQuery) -> Option<Option<SceneNodeEntry>> {
 		self.entry(id)?.data(nodes)
-	}
-
-	/// If no source has the node now, because the new one did not get it yet.
-	pub(crate) fn is_transferred(&self, id: SceneNodeId) -> bool {
-		self.params.id(&id).is_some_and(|param_id| self.transfers.contains(param_id) || self.completed_transfers.contains(param_id))
 	}
 
 	/// If the loaders want the node, so its data stays here. Every node that is in the world is wanted.
@@ -139,8 +127,6 @@ impl AddSceneStorage for App {
 			entity: Entity::PLACEHOLDER,
 			params: ParamIdAllocator::default(),
 			entries: IdMap::default(),
-			transfers: IdMap::default(),
-			completed_transfers: IdMap::default(),
 			moved: false,
 			unsatisfied: false,
 		});
@@ -148,14 +134,12 @@ impl AddSceneStorage for App {
 		self.world_mut().resource_mut::<SceneStorage>().entity = entity;
 		self.register_component_as::<dyn StorageRequesterAPI<SceneNodeData>, SceneStorage>()
 			.register_component_as::<dyn StorageFulfillerAPI<SceneNodeData>, SceneStorage>()
-			.register_component_as::<dyn StorageOwnershipAPI<SceneNodeData>, SceneStorage>()
 			.register_dyn_param::<StorageRequesterParams<SceneNodeData>, requests::RequesterSystemParams>()
 			.register_dyn_param::<StorageFulfillerParams<SceneNodeData>, passes::FulfillerSystemParams>()
-			.register_dyn_param::<StorageOwnershipParams<SceneNodeData>, ownership::OwnershipSystemParams>()
 			.add_systems(BileDataSchedule, (
 				loading::cancel_unwanted.after(update_wants).in_set(BileDataSystemSet::Cancel),
 				loading::request_wanted.in_set(BileDataSystemSet::Request),
-				(ownership::finish_transfers, loading::load_nodes).chain().in_set(BileDataSystemSet::Store),
+				loading::load_nodes.in_set(BileDataSystemSet::Store),
 			))
 	}
 }

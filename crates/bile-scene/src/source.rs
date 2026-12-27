@@ -32,7 +32,7 @@ impl SceneNodeRequest {
 ///
 /// This is not dirtied when a node gets another owner. The previous source stops to list the node and what is in it, and the
 /// new one goes on with the same, both without a diff. Only an unloaded node that the previous source has shown instead of it
-/// does not include it anymore, so the lists with that are dirtied. For this the nodes have to be transferred after
+/// does not include it anymore, so the lists with that are dirtied. For this the nodes have to be taken after
 /// `PropagateDirty` and before [`Cancel`](bile_data::BileDataSystemSet::Cancel), when both have the same requests.
 ///
 /// The parents of a node do not have to be listed, and loaded nodes outside of the region can be.
@@ -50,7 +50,7 @@ impl DataType for SceneNodesData {
 ///
 /// It is not dirtied when the node gets another owner, because what is in the node stays the same. The new source keeps the
 /// request that it had to make before (see [`SceneNodeData`]), so it has the [`ParamId`](bile_data::ParamId) to dirty this
-/// with when it changes. Streams that the previous source did not finish are not [`DirtyState::UpToDate`] anymore.
+/// with when it changes. Streams that the previous source did not finish are [`DirtyState::Dirty`] since the node was taken.
 pub struct SceneChildrenData;
 
 impl DataType for SceneChildrenData {
@@ -65,7 +65,7 @@ pub enum SceneNodesDiff {
 	Removed(SceneNodeId),
 }
 
-/// A single node, owned by one source at a time. `None` if it was deleted.
+/// A single node, [owned](bile_data::simple::ownership) by one source at a time. `None` if it was deleted.
 ///
 /// Only the source changes it, see [`SceneStore`](crate::store::SceneStore) for how to edit a node.
 ///

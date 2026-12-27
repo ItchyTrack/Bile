@@ -461,7 +461,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 	if !to_mark_dirty.is_empty() {
 		let mut dirtier = params.p2();
 		let dirtied: SmallVec<[simple_api::DirtyDataArgs<'_, DT>; 8]> = to_mark_dirty.iter()
-			.map(|&(param_id, tick)| simple_api::DirtyDataArgs { param_id, last_clean_tick: tick, diff: None })
+			.map(|&(param_id, tick)| simple_api::DirtyDataArgs { param_id, dirtied_tick: tick, diff: None })
 			.collect();
 		dirtier.mark_dirty(&dirtied);
 		drop(dirtied);

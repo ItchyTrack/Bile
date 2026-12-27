@@ -208,7 +208,7 @@ fn apply_height_edits(
 	}
 	let dirtied: SmallVec<[DirtyDataArgs<'_, Heightmap>; 8]> = source.live.iter()
 		.filter(|(tile_key, _)| touched(tile_key))
-		.map(|(_, &(param_id, ..))| DirtyDataArgs { param_id, last_clean_tick: tick, diff: Some(&raised) })
+		.map(|(_, &(param_id, ..))| DirtyDataArgs { param_id, dirtied_tick: tick, diff: Some(&raised) })
 		.collect();
 	if !dirtied.is_empty() {
 		dirtier.mark_dirty(&dirtied);

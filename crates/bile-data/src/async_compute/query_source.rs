@@ -59,7 +59,7 @@ pub trait QuerySource: Send + Sync + 'static {
 		releases: &[(ParamId, DirtyState)],
 	);
 
-	/// Drains newly reported dirty notifications for this slot (minimum clean tick per dependency `ParamId`).
+	/// Drains newly reported dirty notifications for this slot (first dirtied tick per dependency `ParamId`).
 	fn drain_dirtied<K: ?Sized + 'static>(
 		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
@@ -322,16 +322,16 @@ impl<P: Eq + Hash + Clone, Out: Eq + Hash + Clone> SingleDepTracker<P, Out> {
 	}
 }
 
-/// Records the minimum clean tick per dirtied parameter in a slot's buffer.
+/// Records the first tick that each parameter was dirtied at in a slot's buffer.
 pub fn record_dirtied<P: Eq + Hash + Clone>(
 	dirtied: &mut FxHashMap<P, u64>,
 	params: &P,
-	last_clean_tick: u64,
+	dirtied_tick: u64,
 ) {
 	if let Some(prev) = dirtied.get_mut(params) {
-		*prev = (*prev).min(last_clean_tick);
+		*prev = (*prev).min(dirtied_tick);
 	} else {
-		dirtied.insert(params.clone(), last_clean_tick);
+		dirtied.insert(params.clone(), dirtied_tick);
 	}
 }
 
