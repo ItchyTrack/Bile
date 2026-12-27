@@ -184,10 +184,9 @@ pub(super) fn update_children_lists(mut store: Single<&mut SceneStore>, scene: S
 	for (param_id, list) in lists.iter_mut() {
 		if list.dirty_state != DirtyState::UpToDate { continue; } // the new source dirties it
 		let mut children = store.children(list.id);
-		if store.nodes.get(&list.id).is_some_and(|node| node.entry.is_some()) {
-			// The previous owner has listed what is in it, also those whose new parent was not passed yet
+		if store.nodes.contains_key(&list.id) {
+			// The previous owner did not list those that were moved out of it, even if they were not passed yet
 			children.retain(|&id| list.listed.contains(&id) || !store.is_dirty(&scene, id));
-			children.extend(list.listed.iter().filter(|&&id| store.is_dirty(&scene, id)));
 		}
 		diffs.extend(children.difference(&list.listed).map(|&id| (param_id, SceneNodesDiff::Added(id))));
 		diffs.extend(list.listed.difference(&children).map(|&id| (param_id, SceneNodesDiff::Removed(id))));

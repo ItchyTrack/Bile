@@ -112,6 +112,24 @@ fn nodes_can_be_edited_when_only_some_of_the_new_parents_were_passed() {
 	assert_eq!([*HOUSE, *DOOR].map(|id| parent(&app, id)), [node(&app, *DOOR), None]);
 }
 
+/// The source has listed the children before it passes them, the store has to know both.
+#[test]
+fn nodes_are_taken_when_their_new_children_are_passed() {
+	let mut app = app();
+	load(&mut app, &[(0, 200, 0)]);
+	hold_back(&mut app, *TREE);
+	let mut changed = source(&mut app);
+	changed.entries.insert(*TREE, entry(Some(*HOUSE), 10.0, 5, false));
+	changed.children.extend([(*EAST, vec![]), (*HOUSE, vec![*DOOR, *TREE])]);
+	store(&mut app).set_transform(*HOUSE, at(50.0));
+	settle(&mut app);
+	assert_given(&mut app, &[]);
+	source(&mut app).slow.clear();
+	settle(&mut app);
+	assert_given(&mut app, &[*HOUSE]);
+	assert_eq!((loaded(&mut app), world_x(&app, *TREE)), (vec![*HOUSE, *DOOR, *TREE], 60.0));
+}
+
 // ============================ Lists ============================
 
 /// The lists of the source are already from after the node moved, but the store does not know where it is.
@@ -133,6 +151,30 @@ fn nodes_that_move_while_they_are_taken_are_listed() {
 		settle(&mut app);
 		assert_eq!(loaded(&mut app), if store_x == 150.0 { vec![*TREE] } else { vec![] });
 	}
+}
+
+#[test]
+fn nodes_that_were_moved_out_of_another_one_are_not_listed_in_it_again() {
+	let mut app = app();
+	load(&mut app, &[(0, 100, 0)]);
+	let list = read_list(&mut app, (60, 1, 0));
+	let children = read_children(&mut app, *HOUSE, DirtyState::UpToDate);
+	settle(&mut app);
+	hold_back(&mut app, *DOOR);
+	let mut changed = source(&mut app);
+	changed.entries.insert(*DOOR, entry(None, 60.0, 25, false));
+	changed.children.extend([(*WEST, vec![*HOUSE, *DOOR]), (*HOUSE, vec![])]);
+	settle(&mut app);
+	assert_eq!(list_result(&app, list).0, [*DOOR]);
+	store(&mut app).delete(*DOOR);
+	settle(&mut app);
+	assert_given(&mut app, &[*HOUSE, *DOOR]);
+	source(&mut app).slow.clear();
+	settle(&mut app);
+	assert_eq!(loaded(&mut app), [*HOUSE]);
+	let (listed, _, is_dirty) = list_result(&app, list);
+	assert!(listed.is_empty() || is_dirty, "{listed:?}");
+	assert_eq!(children_result(&app, children), (vec![], 1, false));
 }
 
 #[test]
@@ -268,24 +310,6 @@ fn children_can_be_requested_before_the_taken_node_is_passed() {
 	let reader = read_children(&mut app, *HOUSE, DirtyState::UpToDate);
 	settle(&mut app);
 	assert_eq!(children_result(&app, reader), (vec![*DOOR], 0, false));
-}
-
-#[test]
-fn children_are_not_dirtied_before_their_new_parent_is_passed() {
-	let mut app = app();
-	swap_house_and_door(&mut app);
-	settle(&mut app);
-	let reader = read_children(&mut app, *DOOR, DirtyState::UpToDate);
-	settle(&mut app);
-	store(&mut app).set_transform(*DOOR, at(50.0));
-	settle(&mut app);
-	assert_given(&mut app, &[*HOUSE, *DOOR]);
-	assert_eq!(children_result(&app, reader), (vec![*HOUSE], 0, false));
-	for id in [*DOOR, *HOUSE] {
-		source(&mut app).slow.remove(&id);
-		settle(&mut app);
-		assert_eq!(children_result(&app, reader), (vec![*HOUSE], 0, false));
-	}
 }
 
 #[test]

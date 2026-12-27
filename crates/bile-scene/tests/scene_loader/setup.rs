@@ -201,7 +201,8 @@ pub fn assert_given(app: &mut App, ids: &[SceneNodeId]) {
 	assert_eq!(source(app).given.keys().copied().collect::<HashSet<_>>(), ids.iter().copied().collect());
 }
 
-/// The door was in the house, now the house is in the door. Neither of them is passed.
+/// The door was in the house, now the house is in the door. Neither of them is passed. The house is listed in an unloaded node
+/// in the door, so the children of the door do not show that the data of the house is old.
 pub fn swap_house_and_door(app: &mut App) {
 	load(app, &[(0, 100, 0)]);
 	hold_back(app, *HOUSE);
@@ -209,7 +210,8 @@ pub fn swap_house_and_door(app: &mut App) {
 	let mut changed = source(app);
 	changed.entries.insert(*HOUSE, entry(Some(*DOOR), 5.0, 30, false));
 	changed.entries.insert(*DOOR, entry(None, 15.0, 40, false));
-	changed.children.extend([(*WEST, vec![*DOOR]), (*DOOR, vec![*HOUSE]), (*HOUSE, vec![])]);
+	changed.entries.insert(*SURFACE, entry(Some(*DOOR), 5.0, 30, true));
+	changed.children.extend([(*WEST, vec![*DOOR]), (*DOOR, vec![*SURFACE]), (*SURFACE, vec![*HOUSE]), (*HOUSE, vec![])]);
 }
 
 pub fn take_swapped_house_and_door(app: &mut App) {

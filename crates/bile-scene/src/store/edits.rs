@@ -70,7 +70,7 @@ impl SceneStore {
 				continue;
 			};
 			needed.nodes.extend(children);
-			waiting |= children.iter().any(|&child| scene.data(child).is_none());
+			waiting |= !self.are_passed(scene, id, children);
 		}
 		let requests: Vec<SceneNodeRequest> = self.lists.iter().map(|(_, list)| list.request).collect();
 		for &(id, entry) in &missing {

@@ -17,6 +17,14 @@ impl SceneStore {
 		scene.get(id).is_some_and(|(dirty_state, _)| dirty_state != DirtyState::UpToDate)
 	}
 
+	/// If what is in a node of another source is known. That a node is in it is known before the node is passed.
+	pub(super) fn are_passed(&self, scene: &SceneNodes, id: SceneNodeId, children: &[SceneNodeId]) -> bool {
+		children.iter().all(|child| {
+			let is_edited = self.nodes.contains_key(child) && !self.awaited.contains_key(child); // can be in another one
+			is_edited || scene.data(*child).is_some_and(|entry| entry.is_none_or(|entry| entry.parent == Some(id)))
+		})
+	}
+
 	/// Where a stored node is in the world, or what has no parent. `None` if it was deleted.
 	pub(super) fn world_transform(&self, id: Option<SceneNodeId>) -> Option<Transform> {
 		let Some(id) = id else { return Some(Transform::IDENTITY) };
