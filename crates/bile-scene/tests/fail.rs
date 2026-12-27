@@ -51,7 +51,7 @@ struct Reader {
 impl<DT: DataType> SimpleRequesterAPI<DT> for Reader {
 	fn pass_data(&mut self, passed: &[PassDataArgs<'_, DT>]) { self.passed.extend(passed.iter().map(|passed| passed.dirty_state)); }
 	fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<'_, DT>]) { self.dirtied.extend(dirtied.iter().map(|dirtied| dirtied.dirtied_tick)); }
-	fn fail(&mut self, fails: &[FailArgs]) { self.failed.extend(fails.iter().map(|fail| fail.earliest)); }
+	fn fail(&mut self, fails: &[FailArgs]) { self.failed.extend(fails.iter().map(|fail| fail.oldest)); }
 }
 
 /// Applies diffs when nothing else provides the data.
@@ -118,9 +118,9 @@ impl<DT: DataType<Data: Default>> Test<DT> {
 		}).unwrap();
 	}
 
-	fn fail(&mut self, source: Entity, earliest: Option<u64>) {
+	fn fail(&mut self, source: Entity, oldest: Option<u64>) {
 		let param_id = self.param_id.unwrap();
-		self.app.world_mut().run_system_once(move |mut failer: DataFailer<DT>| failer.fail(source, &[FailArgs { param_id, earliest }])).unwrap();
+		self.app.world_mut().run_system_once(move |mut failer: DataFailer<DT>| failer.fail(source, &[FailArgs { param_id, oldest }])).unwrap();
 	}
 
 	fn set_cost(&mut self, source: Entity, cost: Option<f32>) { self.app.world_mut().get_mut::<Source>(source).unwrap().cost = cost; }
@@ -257,7 +257,7 @@ fn the_earliest_failure_counts<DT: DataType<Data: Default>>(mut test: Test<DT>) 
 	let param_id = test.param_id.unwrap();
 	let fail = |test: &mut Test<DT>| {
 		test.app.world_mut().run_system_once(move |mut failer: DataFailer<DT>| {
-			failer.fail(first, &[Some(8), Some(5)].map(|earliest| FailArgs { param_id, earliest }));
+			failer.fail(first, &[Some(8), Some(5)].map(|oldest| FailArgs { param_id, oldest }));
 		}).unwrap();
 	};
 	fail(&mut test);

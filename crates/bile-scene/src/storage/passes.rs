@@ -128,13 +128,13 @@ impl StorageFulfillerAPI<SceneNodeData> for SceneStorage {
 		let mut dirtied: SmallVec<[DirtyDataArgs<'_, SceneNodeData>; 8]> = SmallVec::new();
 		let mut waited: SmallVec<[(FailArgs, SceneNodeId, DirtyState); 8]> = SmallVec::new();
 		for &args in fails {
-			let FailArgs { param_id, earliest } = args;
+			let FailArgs { param_id, oldest } = args;
 			let Some(entry) = self.entries.get_mut(param_id) else { continue };
 			let Some(passed_on) = entry.fulfillers.get_mut(&fulfiller) else { continue };
 			passed_on.retain(|dirty_state| !args.fails(*dirty_state));
 			if passed_on.is_empty() { entry.fulfillers.remove(&fulfiller); }
 			if entry.stored_data.as_ref().is_some_and(|&(_, _, source)| source == fulfiller) {
-				dirtied.push(DirtyDataArgs { param_id, dirtied_tick: earliest.unwrap_or(current_tick), diff: None });
+				dirtied.push(DirtyDataArgs { param_id, dirtied_tick: oldest.unwrap_or(current_tick), diff: None });
 			}
 
 			let id = *self.params.get(param_id).expect("param_id must be allocated");
@@ -166,8 +166,7 @@ impl StorageFulfillerAPI<SceneNodeData> for SceneStorage {
 			failed.extend(entry.requesters.iter().filter_map(|(&requester, (waiting, _))| Some((requester, args.for_requester(waiting, &ticks)?))));
 		}
 		for &(requester, args) in &failed {
-			let oldest = args.earliest.map(|tick| tick + 1);
-			self.cancel_requests(&mut storage_params.p0(), requester, &[CancelArgs { param_id: args.param_id, latest: DirtyState::UpToDate, oldest }], true);
+			self.cancel_requests(&mut storage_params.p0(), requester, &[CancelArgs { param_id: args.param_id, latest: DirtyState::UpToDate, oldest: args.oldest }], true);
 			self.unsatisfied |= requester == self.entity;
 		}
 		failed.sort_by_key(|(requester, _)| *requester);

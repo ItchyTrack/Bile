@@ -7,35 +7,36 @@ pub fn in_cancel_range(dirty_state: DirtyState, latest: DirtyState, oldest: Opti
 }
 
 pub fn cancel_range(latest: DirtyState, oldest: Option<u64>) -> (Bound<DirtyState>, Bound<DirtyState>) {
-	(oldest.map_or(Bound::Unbounded, |oldest| Bound::Included(DirtyState::Dirty { tick: oldest })), Bound::Included(latest))
+	(oldest.map_or(Bound::Unbounded, |oldest| Bound::Excluded(DirtyState::Dirty { tick: oldest })), Bound::Included(latest))
 }
 
-// Invokes `on_range` with each unheld sub-range of `[oldest, latest]` skipping `held`
+// Invokes `on_range` with each unheld sub-range of `(oldest, latest]` skipping `held`
 pub fn for_each_unheld_range(
 	held: impl IntoIterator<Item = DirtyState>,
 	latest: DirtyState,
 	oldest: Option<u64>,
 	mut on_range: impl FnMut(DirtyState, Option<u64>),
 ) {
-	// UpToDate is the tick after the last tick
-	let position = |state: DirtyState| match state { DirtyState::Dirty { tick } => tick as u128, DirtyState::UpToDate => u64::MAX as u128 + 1 };
-	let state = |position: u128| if position > u64::MAX as u128 { DirtyState::UpToDate } else { DirtyState::Dirty { tick: position as u64 } };
+	// UpToDate is the tick after the last tick; -1 represents unbounded below.
+	let position = |state: DirtyState| match state { DirtyState::Dirty { tick } => tick as i128, DirtyState::UpToDate => u64::MAX as i128 + 1 };
+	let state = |position: i128| if position > u64::MAX as i128 { DirtyState::UpToDate } else { DirtyState::Dirty { tick: position as u64 } };
+	let oldest_bound = |start: i128| (start >= 0).then(|| start as u64);
 	let mut iter = held.into_iter().filter(|&held| in_cancel_range(held, latest, oldest)).map(position);
-	let mut start = oldest.unwrap_or(0) as u128;
-	let end = position(latest) + 1;
+	let mut start = oldest.map_or(-1, |oldest| oldest as i128);
+	let end = position(latest);
 	let Some(first) = iter.next() else {
 		if start < end {
-			on_range(latest, (start > 0).then(|| start.min(u64::MAX as u128) as u64));
+			on_range(latest, oldest_bound(start));
 		}
 		return;
 	};
 	let Some(second) = iter.next() else {
-		if start < first {
-			on_range(state(first - 1), (start > 0).then(|| start.min(u64::MAX as u128) as u64));
+		if start + 1 < first {
+			on_range(state(first - 1), oldest_bound(start));
 		}
-		start = first + 1;
+		start = first;
 		if start < end {
-			on_range(latest, (start > 0).then(|| start.min(u64::MAX as u128) as u64));
+			on_range(latest, oldest_bound(start));
 		}
 		return;
 	};
@@ -45,17 +46,63 @@ pub fn for_each_unheld_range(
 	held.extend(iter);
 	held.sort_unstable();
 	held.dedup();
-	for end in held.into_iter().chain([end]) {
-		if start < end {
-			on_range(state(end - 1), (start > 0).then(|| start.min(u64::MAX as u128) as u64));
+	for stop in held.into_iter().chain([end + 1]) {
+		if start + 1 < stop {
+			on_range(state(stop - 1), oldest_bound(start));
 		}
-		start = end + 1;
+		start = stop;
 	}
 }
 
-// Removes held from [latest, oldest] returning a vector of bounds
+// Removes held from `(oldest, latest]` returning a vector of bounds
 pub fn unheld_ranges(held: impl IntoIterator<Item = DirtyState>, latest: DirtyState, oldest: Option<u64>) -> Vec<(DirtyState, Option<u64>)> {
 	let mut ranges = Vec::new();
 	for_each_unheld_range(held, latest, oldest, |latest, oldest| ranges.push((latest, oldest)));
 	ranges
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	const D0: DirtyState = DirtyState::Dirty { tick: 0 };
+	const D4: DirtyState = DirtyState::Dirty { tick: 4 };
+	const D5: DirtyState = DirtyState::Dirty { tick: 5 };
+	const D6: DirtyState = DirtyState::Dirty { tick: 6 };
+	const D7: DirtyState = DirtyState::Dirty { tick: 7 };
+	const DMAX: DirtyState = DirtyState::Dirty { tick: u64::MAX };
+	const MAX_MINUS_1: DirtyState = DirtyState::Dirty { tick: u64::MAX - 1 };
+	const UP_TO_DATE: DirtyState = DirtyState::UpToDate;
+
+	#[test]
+	fn in_cancel_range_excludes_oldest_tick() {
+		assert!(!in_cancel_range(D4, UP_TO_DATE, Some(5)));
+		assert!(!in_cancel_range(D5, UP_TO_DATE, Some(5)));
+		assert!(in_cancel_range(D6, UP_TO_DATE, Some(5)));
+		assert!(in_cancel_range(UP_TO_DATE, UP_TO_DATE, Some(5)));
+		assert!(!in_cancel_range(D6, D5, Some(5)));
+		assert!(!in_cancel_range(D5, D5, Some(5)));
+		assert!(in_cancel_range(D6, D6, Some(5)));
+		assert!(!in_cancel_range(D0, UP_TO_DATE, Some(0)));
+		assert!(in_cancel_range(D4, UP_TO_DATE, Some(0)));
+		assert!(!in_cancel_range(DMAX, UP_TO_DATE, Some(u64::MAX)));
+		assert!(in_cancel_range(UP_TO_DATE, UP_TO_DATE, Some(u64::MAX)));
+		assert!(in_cancel_range(D0, UP_TO_DATE, None));
+	}
+
+	#[test]
+	fn unheld_ranges_handles_boundaries() {
+		assert_eq!(unheld_ranges([], UP_TO_DATE, None), vec![(UP_TO_DATE, None)]);
+		assert_eq!(unheld_ranges([D0], UP_TO_DATE, None), vec![(UP_TO_DATE, Some(0))]);
+		assert_eq!(unheld_ranges([D5], UP_TO_DATE, None), vec![(D4, None), (UP_TO_DATE, Some(5))]);
+		assert_eq!(unheld_ranges([D5, D6], UP_TO_DATE, None), vec![(D4, None), (UP_TO_DATE, Some(6))]);
+		assert_eq!(unheld_ranges([D5, D7], UP_TO_DATE, None), vec![(D4, None), (D6, Some(5)), (UP_TO_DATE, Some(7))]);
+		assert_eq!(unheld_ranges([DMAX], UP_TO_DATE, None), vec![(MAX_MINUS_1, None), (UP_TO_DATE, Some(u64::MAX))]);
+		assert_eq!(unheld_ranges([UP_TO_DATE], UP_TO_DATE, None), vec![(DMAX, None)]);
+		assert_eq!(unheld_ranges([], D5, Some(5)), vec![]);
+		assert_eq!(unheld_ranges([], D4, Some(5)), vec![]);
+		assert_eq!(unheld_ranges([D5], D6, Some(5)), vec![(D6, Some(5))]);
+		assert_eq!(unheld_ranges([], D0, Some(0)), vec![]);
+		assert_eq!(unheld_ranges([], UP_TO_DATE, Some(u64::MAX)), vec![(UP_TO_DATE, Some(u64::MAX))]);
+	}
 }

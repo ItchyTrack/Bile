@@ -36,7 +36,7 @@ pub struct CancelArgs {
 	pub param_id: ParamId,
 	/// What is the lastest request dirty state that should be cancelled.
 	pub latest: DirtyState,
-	/// The oldest data that should be cancelled. None if everything before latest.
+	/// The oldest unclean tick that should be canceled, so [`DirtyState::Dirty`]`{ tick: oldest }` is kept. None if everything up to latest.
 	pub oldest: Option<u64>,
 }
 
@@ -126,26 +126,26 @@ pub struct DirtyDataArgs<'a, DT: DataType> {
 pub struct FailArgs {
 	/// Id of the Params for the data.
 	pub param_id: ParamId,
-	/// The first tick whose changes can not be provided, so data that is [`DirtyState::Dirty`]`{ tick: earliest }` still can.
+	/// The oldest tick whose changes can not be provided, so data that is [`DirtyState::Dirty`]`{ tick: oldest }` still can.
 	/// None if nothing can be provided.
-	pub earliest: Option<u64>,
+	pub oldest: Option<u64>,
 }
 
 impl FailArgs {
 	/// Checks if a request for data with this dirty state fails.
 	pub fn fails(&self, dirty_state: DirtyState) -> bool {
-		self.earliest.is_none_or(|tick| dirty_state > DirtyState::Dirty { tick })
+		self.oldest.is_none_or(|tick| dirty_state > DirtyState::Dirty { tick })
 	}
 
 	/// What fails for a requester that is `waiting`, when no other fulfiller can fulfill the `unfulfilled` requests. The oldest
 	/// one of them that it waits for fails, and every newer request. Older requests still have a fulfiller.
 	pub fn for_requester(self, waiting: &[DirtyState], unfulfilled: &[DirtyState]) -> Option<Self> {
-		let oldest = waiting.iter().filter(|dirty_state| unfulfilled.contains(dirty_state)).min()?;
-		let earliest = match waiting.iter().filter(|dirty_state| *dirty_state < oldest).max() {
-			Some(&DirtyState::Dirty { tick }) => self.earliest.max(Some(tick)),
-			_ => self.earliest,
+		let oldest_unfulfilled = waiting.iter().filter(|dirty_state| unfulfilled.contains(dirty_state)).min()?;
+		let oldest = match waiting.iter().filter(|dirty_state| *dirty_state < oldest_unfulfilled).max() {
+			Some(&DirtyState::Dirty { tick }) => self.oldest.max(Some(tick)),
+			_ => self.oldest,
 		};
-		Some(Self { earliest, ..self })
+		Some(Self { oldest, ..self })
 	}
 }
 
@@ -232,7 +232,7 @@ pub trait StorageFulfillerAPI<DT: DataType> {
 		dirtied: &[DirtyDataArgs<'_, DT>],
 	);
 	/// The fulfiller can no longer provide the data. Its requests that [fail](FailArgs::fails) count as canceled, so it must
-	/// not pass anything newer than `earliest` for the others, and it does not dirty the data anymore. Every param is only
+	/// not pass anything newer than `oldest` for the others, and it does not dirty the data anymore. Every param is only
 	/// once in the `fails`. Later requests are not affected, it can still say in its cost that it has no data for them.
 	///
 	/// The storage requests what is still waited for from another fulfiller. Only if none can provide it, the requesters fail
@@ -289,7 +289,7 @@ impl<DT: DataType> DataFailer<'_, '_, DT> {
 	pub fn fail(&mut self, fulfiller: Entity, fails: &[FailArgs]) {
 		let _zone = span!("simple::DataFailer::fail");
 		let mut fails: SmallVec<[FailArgs; 8]> = fails.into();
-		fails.sort_by_key(|args| (args.param_id, args.earliest)); // None is the first
+		fails.sort_by_key(|args| (args.param_id, args.oldest)); // None is the first
 		fails.dedup_by_key(|args| args.param_id);
 		self.storage.fail(&mut self.storage_params, fulfiller, &fails);
 	}
