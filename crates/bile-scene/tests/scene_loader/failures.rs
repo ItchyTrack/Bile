@@ -112,7 +112,7 @@ fn nodes_are_not_inside_of_themselves_when_the_previous_owner_fails() {
 	for (passed, failed, house_x) in [(*HOUSE, *DOOR, 55.0), (*DOOR, *HOUSE, 10.0)] {
 		for fails_first in [false, true] {
 			let mut app = app();
-			swap_house_and_door(&mut app);
+			take_swapped_house_and_door(&mut app);
 			if fails_first { fail(&mut app, failed) } else { pass(&mut app, passed) }
 			settle(&mut app);
 			if fails_first { pass(&mut app, passed) } else { fail(&mut app, failed) }

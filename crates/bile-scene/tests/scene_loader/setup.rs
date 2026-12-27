@@ -201,7 +201,7 @@ pub fn assert_given(app: &mut App, ids: &[SceneNodeId]) {
 	assert_eq!(source(app).given.keys().copied().collect::<HashSet<_>>(), ids.iter().copied().collect());
 }
 
-/// The door was in the house, now the house is in the door.
+/// The door was in the house, now the house is in the door. Neither of them is passed.
 pub fn swap_house_and_door(app: &mut App) {
 	load(app, &[(0, 100, 0)]);
 	hold_back(app, *HOUSE);
@@ -210,6 +210,10 @@ pub fn swap_house_and_door(app: &mut App) {
 	changed.entries.insert(*HOUSE, entry(Some(*DOOR), 5.0, 30, false));
 	changed.entries.insert(*DOOR, entry(None, 15.0, 40, false));
 	changed.children.extend([(*WEST, vec![*DOOR]), (*DOOR, vec![*HOUSE]), (*HOUSE, vec![])]);
+}
+
+pub fn take_swapped_house_and_door(app: &mut App) {
+	swap_house_and_door(app);
 	store(app).set_transform(*DOOR, at(50.0));
 	settle(app);
 	assert_given(app, &[*HOUSE, *DOOR]);

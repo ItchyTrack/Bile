@@ -77,17 +77,39 @@ fn nodes_can_be_taken_again_before_they_are_passed() {
 	assert_eq!((x(&app, *HOUSE), bounds(&app, *HOUSE)), (50.0, (0, 45)));
 }
 
-/// For a moment each of them is in the other one.
 #[test]
 fn taken_nodes_can_be_passed_one_after_the_other() {
+	for first in [*HOUSE, *DOOR] {
+		let mut app = app();
+		take_swapped_house_and_door(&mut app);
+		source(&mut app).slow.remove(&first);
+		settle(&mut app);
+		assert_eq!(loaded(&mut app), [*HOUSE, *DOOR]);
+		source(&mut app).slow.clear();
+		settle(&mut app);
+		assert_eq!((world_x(&app, *DOOR), world_x(&app, *HOUSE), bounds(&app, *DOOR)), (50.0, 55.0, (0, 40)));
+		assert_eq!(parent(&app, *HOUSE), node(&app, *DOOR));
+	}
+}
+
+/// What is stored has each of them in the other one.
+#[test]
+fn nodes_can_be_edited_when_only_some_of_the_new_parents_were_passed() {
 	let mut app = app();
 	swap_house_and_door(&mut app);
 	source(&mut app).slow.remove(&*HOUSE);
 	settle(&mut app);
+	store(&mut app).change_parent(*DOOR, None, at(50.0));
+	settle(&mut app);
+	assert_given(&mut app, &[]);
+	store(&mut app).set_transform(*HOUSE, at(7.0));
+	settle(&mut app);
+	assert_given(&mut app, &[*HOUSE, *DOOR]);
+	assert_eq!(loaded(&mut app), [*HOUSE, *DOOR]);
 	source(&mut app).slow.clear();
 	settle(&mut app);
-	assert_eq!((world_x(&app, *DOOR), world_x(&app, *HOUSE), bounds(&app, *DOOR)), (50.0, 55.0, (0, 40)));
-	assert_eq!(parent(&app, *HOUSE), node(&app, *DOOR));
+	assert_eq!((world_x(&app, *DOOR), world_x(&app, *HOUSE)), (50.0, 57.0));
+	assert_eq!([*HOUSE, *DOOR].map(|id| parent(&app, id)), [node(&app, *DOOR), None]);
 }
 
 // ============================ Lists ============================
