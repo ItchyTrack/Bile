@@ -1,7 +1,7 @@
 use bevy::prelude::*;
 use bevy_trait_query::One;
 use bile_data::{
-	DirtyState, ParamId, cancel_range::{for_each_unheld_range, in_cancel_range}, dyn_system_params::DynParam, setup::DirtiedTick, simple::api::{
+	DirtyState, ParamId, cancel_range::{CancelRange, cancel_sorted}, dyn_system_params::DynParam, simple::api::{
 		CancelArgs, CostArgs, DynFulfillerParams, DynStorageRequesterParams, FulfillerAPI, RequestArgs, StorageRequestArgs, StorageRequesterAPI,
 		StorageRequesterParams,
 	},
@@ -163,24 +163,24 @@ impl SceneStorage {
 		keep_used: bool,
 	) {
 		let mut cancel_grouped: SmallVec<[(Entity, CancelArgs); 8]> = SmallVec::new();
-		for &CancelArgs { param_id, latest, oldest } in cancels {
+		for &CancelArgs { param_id, range } in cancels {
 			let Some(entry) = self.entries.get_mut(param_id) else { continue };
 			let Some((waiting, usage)) = entry.requesters.get_mut(&requester) else { continue };
 			let prev_len = waiting.len();
-			waiting.retain(|w| !in_cancel_range(*w, latest, oldest));
+			waiting.retain(|&mut w| !range.contains(w));
 			let waited = waiting.len() != prev_len;
-			let used = !keep_used && usage.is_some_and(|usage| in_cancel_range(usage, latest, oldest));
+			let used = !keep_used && usage.is_some_and(|usage| range.contains(usage));
 			if used { *usage = None; }
 			if !waited && !used { continue; }
 			if waiting.is_empty() && usage.is_none() { entry.requesters.remove(&requester); }
 
 			if entry.requesters.is_empty() {
 				let fulfillers = std::mem::take(&mut entry.fulfillers);
-				cancel_grouped.extend(fulfillers.into_iter().map(|(fulfiller, _)| (fulfiller, CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None })));
+				cancel_grouped.extend(fulfillers.into_iter().map(|(fulfiller, _)| (fulfiller, CancelArgs { param_id, range: CancelRange::ALL })));
 				self.params.remove(param_id);
 				self.entries.remove(param_id);
 			} else {
-				entry.cancel_unwaited(param_id, latest, oldest, &mut cancel_grouped);
+				entry.cancel_unwaited(param_id, range, &mut cancel_grouped);
 			}
 		}
 		if cancel_grouped.is_empty() { return; }
@@ -188,7 +188,7 @@ impl SceneStorage {
 		let (mut fulfillers, mut fulfiller_params, _) = storage_params.get::<RequesterSystemParams>();
 		for chunk in cancel_grouped.chunk_by(|a, b| a.0 == b.0) {
 			let Ok((_, mut fulfiller)) = fulfillers.get_mut(chunk[0].0) else { continue };
-			let args: SmallVec<[CancelArgs; 8]> = chunk.iter().map(|&(_, CancelArgs { param_id, latest, oldest })| CancelArgs { param_id, latest, oldest }).collect();
+			let args: SmallVec<[CancelArgs; 8]> = chunk.iter().map(|&(_, cancel)| cancel).collect();
 			fulfiller.cancel(&mut fulfiller_params, &args);
 		}
 	}
@@ -197,24 +197,19 @@ impl SceneStorage {
 impl Entry {
 	/// Cancels the requests to the fulfillers in this range that no requester waits for anymore. The source of the stored data
 	/// keeps the request for that data, because it has to dirty it.
-	fn cancel_unwaited(&mut self, param_id: ParamId, latest: DirtyState, oldest: Option<DirtiedTick>, cancels: &mut SmallVec<[(Entity, CancelArgs); 8]>) {
+	fn cancel_unwaited(&mut self, param_id: ParamId, range: CancelRange, cancels: &mut SmallVec<[(Entity, CancelArgs); 8]>) {
 		let Self { requesters, fulfillers, stored_data, .. } = self;
 		let source = stored_data.as_ref().map(|&(_, dirty_state, source)| (dirty_state, source));
-		let unwaited = |dirty_state: &DirtyState| {
-			in_cancel_range(*dirty_state, latest, oldest) && !requesters.iter().any(|(_, (waiting, _))| waiting.contains(dirty_state))
-		};
-		if !fulfillers.iter().any(|(_, passed_on)| passed_on.iter().any(unwaited)) { return; }
 		fulfillers.retain(|&fulfiller, passed_on| {
-			let cancelled: SmallVec<[DirtyState; 8]> = passed_on.iter().copied().filter(unwaited).collect();
-			let held = passed_on.iter().copied().filter(|dirty_state| !cancelled.contains(dirty_state))
-				.chain(source.filter(|&(_, source)| source == fulfiller).map(|(dirty_state, _)| dirty_state));
-			let mut ranges: SmallVec<[(DirtyState, Option<DirtiedTick>); 8]> = SmallVec::new();
-			for_each_unheld_range(held, latest, oldest, |latest, oldest| {
-				if cancelled.iter().any(|&dirty_state| in_cancel_range(dirty_state, latest, oldest)) { ranges.push((latest, oldest)); }
-			});
-			passed_on.retain(|dirty_state| !ranges.iter().any(|&(latest, oldest)| in_cancel_range(*dirty_state, latest, oldest)));
-			cancels.extend(ranges.into_iter().map(|(latest, oldest)| (fulfiller, CancelArgs { param_id, latest, oldest })));
-			!passed_on.is_empty() || source.is_some_and(|(_, source)| source == fulfiller)
+			let keep = source.filter(|&(_, source)| source == fulfiller).map(|(dirty_state, _)| dirty_state);
+			cancel_sorted(
+				passed_on,
+				range,
+				keep,
+				|dirty_state| !requesters.iter().any(|(_, (waiting, _))| waiting.contains(&dirty_state)),
+				|sub| cancels.push((fulfiller, CancelArgs { param_id, range: sub })),
+			);
+			!passed_on.is_empty() || keep.is_some()
 		});
 	}
 }

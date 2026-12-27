@@ -43,7 +43,7 @@ where
 
 	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
 		for cancel in cancels {
-			self.core.events.push(StreamEvent::Cancel(cancel.param_id, cancel.latest, cancel.oldest));
+			self.core.events.push(StreamEvent::Cancel(cancel.param_id, cancel.range));
 		}
 	}
 }

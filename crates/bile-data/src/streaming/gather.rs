@@ -7,7 +7,7 @@ use small_map::FxSmallSet;
 use smallvec::SmallVec;
 use tracy_client::span;
 
-use crate::{BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId, StateTick, cancel_range::in_cancel_range, dyn_system_params::{DynParam, RegisterDynParam}, id::IdMap, setup::DirtiedTick};
+use crate::{BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId, StateTick, dyn_system_params::{DynParam, RegisterDynParam}, id::IdMap, setup::DirtiedTick};
 use super::api::{CancelArgs, DirtyDataArgs, DynFulfillerParams, DynStorageFulfillerParams, FulfillerAPI, FulfillerParams, StorageFulfillerAPI, StoragePushArgs, StreamId, CostArgs, RequestArgs};
 
 // ============================ Producing API ============================
@@ -110,12 +110,12 @@ impl<DT: DataType> FulfillerAPI<DT> for GatherFulfiller<DT> {
 		let Self { streams, by_param, .. } = self;
 		let mut deliveries: SmallVec<[(Entity, usize); 8]> = SmallVec::new();
 		let mut cancel_nodes: FxSmallSet<8, Entity> = FxSmallSet::default();
-		for (cancel_idx, &CancelArgs { param_id, latest, oldest }) in cancels.iter().enumerate() {
+		for (cancel_idx, &CancelArgs { param_id, range }) in cancels.iter().enumerate() {
 			let Some(param_streams) = by_param.get_mut(param_id) else { continue; };
 			cancel_nodes.clear();
 			param_streams.retain(|&mut stream_id| {
 				let Some(stream) = streams.get(&stream_id) else { return false; };
-				if !in_cancel_range(stream.allowed_tick, latest, oldest) { return true; }
+				if !range.contains(stream.allowed_tick) { return true; }
 				let stream = streams.remove(&stream_id).expect("stream just checked");
 				for (entity, _) in stream.nodes {
 					if cancel_nodes.insert(entity) {

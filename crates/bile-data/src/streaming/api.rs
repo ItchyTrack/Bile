@@ -48,9 +48,7 @@ pub struct StorageRequestArgs<'a, DT: DataType> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CancelArgs {
 	pub param_id: ParamId,
-	pub latest: DirtyState,
-	/// The oldest unclean tick that should be canceled, so [`DirtyState::Dirty`]`{ tick: oldest }` is kept. None if everything up to latest.
-	pub oldest: Option<DirtiedTick>,
+	pub range: crate::cancel_range::CancelRange,
 }
 
 #[bevy_trait_query::queryable]

@@ -4,7 +4,7 @@ use bevy::{ecs::system::RunSystemOnce, prelude::*};
 use bevy_trait_query::RegisterExt;
 use bile_components::{AddComponentData, ComponentData, WantCommands};
 use bile_data::{
-	ArenaId, BileDataPlugin, DataType, DirtyState, ParamId, StateTick, setup::DirtiedTick, simple::{
+	ArenaId, BileDataPlugin, DataType, DirtyState, ParamId, StateTick, cancel_range::CancelRange, setup::DirtiedTick, simple::{
 		api::{
 			CancelArgs, CostArgs, DataDirtier, DataFailer, DataPasser, DirtyDataArgs, FailArgs, FulfillerAPI, PassDataArgs, RequestArgs, Requester,
 			RequesterAPI, SimpleFulfillerAPI, SimpleRequesterAPI, StoragePassDataArgs, StorageRequestArgs,
@@ -404,7 +404,7 @@ fn applied_diffs_do_not_fail<DT: DataType<Data: Default, Diff = ()>>(mut test: T
 	test.fail(second, None);
 	assert_eq!([older, newer].map(|reader| test.reader(reader).failed.len()), [0, 0]);
 	test.app.world_mut().run_system_once(move |mut requester: Requester<DT>| {
-		requester.cancel(newer, &[CancelArgs { param_id, latest: UP_TO_DATE, oldest: None }]);
+		requester.cancel(newer, &[CancelArgs { param_id, range: CancelRange::ALL }]);
 	}).unwrap();
 	test.pass_diffs(4);
 	assert_eq!([older, newer].map(|reader| test.reader(reader).passed.len()), [1, 0]);

@@ -1,6 +1,6 @@
 use bevy::prelude::*;
 use bile_data::{
-	DirtyState, ParamId, StateTick,
+	DirtyState, ParamId, StateTick, cancel_range::CancelRange,
 	simple::api::{CancelArgs, DynStorageRequesterParams, StorageRequestArgs, StorageRequesterAPI},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -42,7 +42,7 @@ pub(super) fn cancel_unwanted(
 	}
 	let cancels: SmallVec<[CancelArgs; 8]> = storage.entries.iter()
 		.filter(|&(param_id, entry)| entry.requesters.get(&storage.entity).is_some() && storage.params.get(param_id).is_some_and(|id| !wanted.contains(id)))
-		.map(|(param_id, _)| CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None })
+		.map(|(param_id, _)| CancelArgs { param_id, range: CancelRange::ALL })
 		.collect();
 	if !cancels.is_empty() { storage.cancel(&mut storage_params, storage.entity, &cancels); }
 }

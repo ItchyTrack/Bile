@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet}, sync::Arc};
 
 use bevy::prelude::*;
 use bile_data::{
-	DirtyState, IdMap, ParamId, setup::DirtiedTick, simple::api::{self as simple_api, Requester, SimpleRequesterAPI},
+	DirtyState, IdMap, ParamId, cancel_range::CancelRange, setup::DirtiedTick, simple::api::{self as simple_api, Requester, SimpleRequesterAPI},
 };
 use bile_tiles::TileKey;
 
@@ -83,7 +83,7 @@ pub(super) fn cancel_ground(mut source: Single<&mut ScenerySource>, mut requeste
 	tiles.retain(|tile_key, tile| {
 		if used.contains(tile_key) { return true; }
 		by_param.remove(tile.param_id);
-		cancels.push(simple_api::CancelArgs { param_id: tile.param_id, latest: DirtyState::UpToDate, oldest: None });
+		cancels.push(simple_api::CancelArgs { param_id: tile.param_id, range: CancelRange::ALL });
 		false
 	});
 	if !cancels.is_empty() { requester.cancel(*self_entity, &cancels); }

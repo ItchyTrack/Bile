@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use bevy::prelude::*;
 use bile_data::{
-	DirtyState, ParamId, StateTick, cancel_range::in_cancel_range, setup::DirtiedTick, simple::{
+	DirtyState, ParamId, StateTick, cancel_range::CancelRange, setup::DirtiedTick, simple::{
 		api::{self as simple_api, SimpleFulfillerAPI},
 		ownership::{OwnershipTaker, SimpleOwnershipFulfillerAPI},
 	}, streaming::{
@@ -151,11 +151,11 @@ impl SimpleFulfillerAPI<SceneNodeData> for TestSource {
 		}
 	}
 	fn cancel(&mut self, cancels: &[simple_api::CancelArgs]) {
-		for &simple_api::CancelArgs { param_id, latest, oldest } in cancels {
+		for &simple_api::CancelArgs { param_id, range } in cancels {
 			self.readers.retain(|_, reader| {
 				if reader.param_id != Some(param_id) { return true; }
-				reader.waiting.retain(|&allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
-				if latest == DirtyState::UpToDate && oldest.is_none() { reader.used = false; }
+				reader.waiting.retain(|&allowed_tick| !range.contains(allowed_tick));
+				if range.is_all() { reader.used = false; }
 				reader.used || !reader.waiting.is_empty()
 			});
 		}
@@ -319,7 +319,7 @@ pub fn cancel_received(mut params: ParamSet<(Single<(Entity, &mut TestSource)>, 
 	let TestSource { own_requests, awaited, passing, .. } = &mut *source;
 	let cancels: Vec<_> = own_requests
 		.extract_if(|_, id| !awaited.contains_key(id) && !passing.iter().any(|lost| lost.id == *id && lost.awaited.is_some()))
-		.map(|(param_id, _)| simple_api::CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None })
+		.map(|(param_id, _)| simple_api::CancelArgs { param_id, range: CancelRange::ALL })
 		.collect();
 	params.p1().cancel(entity, &cancels);
 }

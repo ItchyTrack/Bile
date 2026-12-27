@@ -14,7 +14,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::{
-	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId, cancel_range::in_cancel_range, dyn_system_params::DynSystemParams, id::{EntryId, IdAllocator, IdMap}, setup::DirtiedTick, streaming::api as streaming_api,
+	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId, cancel_range::CancelRange, dyn_system_params::DynSystemParams, id::{EntryId, IdAllocator, IdMap}, setup::DirtiedTick, streaming::api as streaming_api,
 };
 use super::super::{
 	builder::{AsyncComputeBuilder, ComputeTarget, register_node_once},
@@ -173,12 +173,12 @@ impl StreamEntryState {
 		self.streams.push(ActiveStream { stream_id, allowed_tick, passed: false });
 	}
 
-	fn on_cancel(&mut self, latest: DirtyState, oldest: Option<DirtiedTick>) {
-		self.streams.retain(|s| !in_cancel_range(s.allowed_tick, latest, oldest));
-		if oldest.is_none() && latest == DirtyState::UpToDate {
+	fn on_cancel(&mut self, range: CancelRange) {
+		self.streams.retain(|s| !range.contains(s.allowed_tick));
+		if range.is_all() {
 			self.held.clear();
 		} else {
-			self.held.retain(|h| !in_cancel_range(*h, latest, oldest));
+			self.held.retain(|&h| !range.contains(h));
 		}
 	}
 
@@ -269,7 +269,7 @@ fn stream_on_stale_abort(
 
 pub(crate) enum StreamEvent<DT: DataType> {
 	Request(streaming_api::StreamId, ParamId, DT::Params, DirtyState),
-	Cancel(ParamId, DirtyState, Option<DirtiedTick>),
+	Cancel(ParamId, CancelRange),
 }
 
 enum StreamRunPhase<Q: NodeQuery, DT: DataType> {
@@ -704,10 +704,10 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 						entry.stream.on_request(stream_id, allowed_tick);
 						queue_evaluate(entry_id, entry, &mut core.to_evaluate);
 					}
-					StreamEvent::Cancel(param_id, latest, oldest) => {
+					StreamEvent::Cancel(param_id, range) => {
 						let Some(&entry_id) = core.by_param.get(param_id) else { continue };
 						let Some(entry) = core.entries.get_mut(entry_id) else { continue };
-						entry.stream.on_cancel(latest, oldest);
+						entry.stream.on_cancel(range);
 						if !entry.stream.is_active() {
 							core.by_param.remove(param_id);
 							let entry = core.entries.remove(entry_id).expect("just found");
@@ -1124,7 +1124,7 @@ where
 
 	fn cancel(&mut self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, cancels: &[streaming_api::CancelArgs]) {
 		for cancel in cancels {
-			self.core.events.push(StreamEvent::Cancel(cancel.param_id, cancel.latest, cancel.oldest));
+			self.core.events.push(StreamEvent::Cancel(cancel.param_id, cancel.range));
 		}
 	}
 }

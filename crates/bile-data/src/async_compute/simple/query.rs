@@ -105,8 +105,8 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 		let mut slot_data = slots.get_mut(slot).expect("SimpleQuerySlot entity missing");
 		let mut cancels: SmallVec<[simple_api::CancelArgs; 8]> = SmallVec::new();
 		for &(param_id, allowed_tick) in releases {
-			release_hold_id(&mut slot_data.active, param_id, allowed_tick, |latest, oldest| {
-				cancels.push(simple_api::CancelArgs { param_id, latest, oldest });
+			release_hold_id(&mut slot_data.active, param_id, allowed_tick, |range| {
+				cancels.push(simple_api::CancelArgs { param_id, range });
 			});
 		}
 		if !cancels.is_empty() {

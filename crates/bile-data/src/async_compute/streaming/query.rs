@@ -7,7 +7,7 @@ use small_map::FxSmallMap;
 use smallvec::SmallVec;
 
 use crate::{
-	DataType, DirtyState, ParamId, cancel_range::{for_each_unheld_range, in_cancel_range}, dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam}, id::IdMap, setup::DirtiedTick, streaming::api as streaming_api,
+	DataType, DirtyState, ParamId, cancel_range::{CancelRange, unheld_range_around}, dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam}, id::IdMap, setup::DirtiedTick, streaming::api as streaming_api,
 };
 use super::super::query_source::{CompletedBatch, QuerySource, mark_query_source_registered, record_dirtied};
 
@@ -227,14 +227,11 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 			if entry.ticks.is_empty() {
 				let removed_entry = slot_data.holds.remove(param_id).expect("just found");
 				slot_data.param_ids.remove(&removed_entry.params);
-				cancels.push(streaming_api::CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None });
+				cancels.push(streaming_api::CancelArgs { param_id, range: CancelRange::ALL });
 			} else {
-				let held = entry.ticks.iter().map(|(&tick, _)| tick);
-				for_each_unheld_range(held, DirtyState::UpToDate, None, |latest, oldest| {
-					if in_cancel_range(allowed_tick, latest, oldest) {
-						cancels.push(streaming_api::CancelArgs { param_id, latest, oldest });
-					}
-				});
+				if let Some(range) = unheld_range_around(entry.ticks.iter().map(|(&tick, _)| tick), allowed_tick) {
+					cancels.push(streaming_api::CancelArgs { param_id, range });
+				}
 			}
 		}
 		if !cancels.is_empty() {

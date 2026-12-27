@@ -1,7 +1,6 @@
 use bevy::prelude::*;
 use bile_data::{
 	DirtyState, ParamId,
-	cancel_range::in_cancel_range,
 	simple::api::{self as simple_api, SimpleFulfillerAPI},
 	streaming::{
 		api as streaming_api,
@@ -34,9 +33,9 @@ impl ProducingNodeAPI<SceneNodesData> for SceneStore {
 	}
 
 	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
-		for &streaming_api::CancelArgs { param_id, latest, oldest } in cancels {
+		for &streaming_api::CancelArgs { param_id, range } in cancels {
 			let Some(list) = self.lists.get_mut(param_id) else { continue };
-			list.allowed_ticks.retain(|allowed_tick| !in_cancel_range(*allowed_tick, latest, oldest));
+			list.allowed_ticks.retain(|&mut allowed_tick| !range.contains(allowed_tick));
 			if !list.allowed_ticks.is_empty() { continue; }
 			self.lists.remove(param_id);
 			self.requests_changed = true;
@@ -90,9 +89,9 @@ impl streaming_api::FulfillerAPI<SceneChildrenData> for SceneStore {
 	}
 
 	fn cancel(&mut self, _: &mut streaming_api::DynFulfillerParams<SceneChildrenData>, cancels: &[streaming_api::CancelArgs]) {
-		for &streaming_api::CancelArgs { param_id, latest, oldest } in cancels {
+		for &streaming_api::CancelArgs { param_id, range } in cancels {
 			let Some(list) = self.children_lists.get_mut(param_id) else { continue };
-			list.allowed_ticks.retain(|allowed_tick| !in_cancel_range(*allowed_tick, latest, oldest));
+			list.allowed_ticks.retain(|&mut allowed_tick| !range.contains(allowed_tick));
 			if list.allowed_ticks.is_empty() { self.children_lists.remove(param_id); }
 		}
 	}
@@ -112,11 +111,11 @@ impl SimpleFulfillerAPI<SceneNodeData> for SceneStore {
 	}
 
 	fn cancel(&mut self, cancels: &[simple_api::CancelArgs]) {
-		for &simple_api::CancelArgs { param_id, latest, oldest } in cancels {
+		for &simple_api::CancelArgs { param_id, range } in cancels {
 			let Some(&id) = self.readers_by_param.get(param_id) else { continue };
 			let Some(reader) = self.readers.get_mut(&id) else { continue };
-			reader.waiting.retain(|allowed_tick| !in_cancel_range(*allowed_tick, latest, oldest));
-			if latest == DirtyState::UpToDate && oldest.is_none() { reader.used = false; }
+			reader.waiting.retain(|&mut allowed_tick| !range.contains(allowed_tick));
+			if range.is_all() { reader.used = false; }
 			if !reader.waiting.is_empty() { continue; }
 			self.waiting.remove(&id);
 			if reader.used { continue; }
