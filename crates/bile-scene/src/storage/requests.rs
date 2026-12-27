@@ -58,8 +58,9 @@ impl Entry {
 		}
 	}
 
+	/// Also for newer data.
 	fn is_waiting(&self, requester: Entity, allowed_tick: DirtyState) -> bool {
-		self.requesters.get(&requester).is_some_and(|(waiting, _)| waiting.contains(&allowed_tick))
+		self.requesters.get(&requester).is_some_and(|(waiting, _)| waiting.iter().any(|w| *w >= allowed_tick))
 	}
 
 	pub(super) fn is_in_flight(&self, allowed_tick: DirtyState) -> bool {
@@ -68,7 +69,7 @@ impl Entry {
 }
 
 impl SceneStorage {
-	/// Requests from the best sources. If one `failed` then not from that, and not from what waits for the same data. Returns
+	/// Requests from the best sources. If one `failed` then not from that, and not from what waits for that data itself. Returns
 	/// the indices of what none of them has.
 	pub(super) fn pass_on(
 		&mut self,

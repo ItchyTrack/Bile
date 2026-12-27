@@ -3,7 +3,7 @@
 use bevy::prelude::*;
 use bile_data::DirtyState;
 
-use crate::{readers::{children_result, list_result, read_children, read_list}, setup::*};
+use crate::{readers::{Reader, children_result, list_result, read, read_children, read_list}, setup::*};
 
 #[test]
 fn stored_nodes_can_be_given_back() {
@@ -113,6 +113,27 @@ fn nodes_can_be_edited_when_only_some_of_the_new_parents_were_passed() {
 }
 
 // ============================ Lists ============================
+
+/// The lists of the source are already from after the node moved, but the store does not know where it is.
+#[test]
+fn nodes_that_move_while_they_are_taken_are_listed() {
+	for (listed_x, source_x, store_x) in [(151, 165.0, 150.0), (166, 165.0, 175.0)] {
+		let mut app = app();
+		load(&mut app, &[(listed_x, 1, 0)]);
+		let reader = app.world_mut().spawn(Reader::default()).id();
+		read(&mut app, reader, *TREE, DirtyState::UpToDate);
+		settle(&mut app);
+		hold_back(&mut app, *TREE);
+		source(&mut app).entries.get_mut(&*TREE).unwrap().transform = at(source_x);
+		settle(&mut app);
+		store(&mut app).set_transform(*TREE, at(store_x));
+		settle(&mut app);
+		assert_given(&mut app, &[*TREE]);
+		source(&mut app).slow.clear();
+		settle(&mut app);
+		assert_eq!(loaded(&mut app), if store_x == 150.0 { vec![*TREE] } else { vec![] });
+	}
+}
 
 #[test]
 fn lists_are_not_dirtied_by_another_owner() {
@@ -247,6 +268,24 @@ fn children_can_be_requested_before_the_taken_node_is_passed() {
 	let reader = read_children(&mut app, *HOUSE, DirtyState::UpToDate);
 	settle(&mut app);
 	assert_eq!(children_result(&app, reader), (vec![*DOOR], 0, false));
+}
+
+#[test]
+fn children_are_not_dirtied_before_their_new_parent_is_passed() {
+	let mut app = app();
+	swap_house_and_door(&mut app);
+	settle(&mut app);
+	let reader = read_children(&mut app, *DOOR, DirtyState::UpToDate);
+	settle(&mut app);
+	store(&mut app).set_transform(*DOOR, at(50.0));
+	settle(&mut app);
+	assert_given(&mut app, &[*HOUSE, *DOOR]);
+	assert_eq!(children_result(&app, reader), (vec![*HOUSE], 0, false));
+	for id in [*DOOR, *HOUSE] {
+		source(&mut app).slow.remove(&id);
+		settle(&mut app);
+		assert_eq!(children_result(&app, reader), (vec![*HOUSE], 0, false));
+	}
 }
 
 #[test]

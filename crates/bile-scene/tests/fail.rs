@@ -280,6 +280,21 @@ fn fulfillers_do_not_wait_for_themselves<DT: DataType<Data: Default>>(mut test: 
 	assert_eq!(test.source(second).requested, [BEFORE]);
 }
 
+/// The first one still owes the second one older data, that waits for it to pass newer data to the third one.
+fn fulfillers_do_not_wait_for_each_other<DT: DataType<Data: Default>>(mut test: Test<DT>) {
+	let (first, second) = (test.first, test.second);
+	test.app.world_mut().entity_mut(second).insert(Reader::default());
+	test.request(Some(second), BEFORE);
+	test.set_cost(first, None);
+	let third = test.app.world_mut().spawn((Source { cost: None, newest: UP_TO_DATE, requested: Vec::new(), param_id: None, canceled: 0 }, Reader::default())).id();
+	test.request(Some(third), UP_TO_DATE);
+	test.set_cost(second, None);
+	test.set_cost(third, Some(1.0));
+	test.fail(first, None);
+	assert_eq!((test.source(third).requested.len(), &test.reader(second).failed[..]), (0, &[None][..]));
+	assert_eq!(test.reader(third).failed, []);
+}
+
 fn data_stays_when_there_is_no_newer<DT: DataType<Data: Default>>(mut test: Test<DT>) {
 	let (first, second) = (test.first, test.second);
 	test.set_cost(second, None);
@@ -627,6 +642,7 @@ test_storages!(
 	what_failed_is_canceled_for_readers_of_older_data,
 	the_earliest_failure_counts,
 	fulfillers_do_not_wait_for_themselves,
+	fulfillers_do_not_wait_for_each_other,
 	data_stays_when_there_is_no_newer,
 	requesters_fail_when_nothing_else_has_the_data,
 );

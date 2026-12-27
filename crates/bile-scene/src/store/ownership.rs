@@ -15,7 +15,7 @@ use super::{ChildrenList, GivenNode, SceneStore, foreign::{ForeignChildren, Fore
 
 // ============================ Taking ============================
 
-/// Not in [`PropagateDirty`](BileDataSystemSet::PropagateDirty), so that both sources dirtied the lists for the same requests.
+/// Not in [`PropagateDirty`](bile_data::BileDataSystemSet::PropagateDirty), so that both sources dirtied the lists for the same requests.
 pub(super) fn take_nodes(
 	mut params: ParamSet<(
 		(Single<(Entity, &mut SceneStore, &ForeignNodes, &ForeignChildren)>, SceneNodes, ResMut<SceneNodeAllocator>),
@@ -42,16 +42,15 @@ pub(super) fn take_nodes(
 		let entries: Option<Vec<_>> = missing.iter().map(|&id| {
 			let entry = scene.data(id)??;
 			let is_parent_stored = entry.parent.is_none_or(|parent| missing.contains(&parent) || store.nodes.contains_key(&parent));
-			let is_known = children.get(id)?.iter().all(|&child| scene.data(child).is_some());
-			(is_parent_stored && is_known).then_some((id, entry))
+			let children = children.get(id)?;
+			let is_known = children.iter().all(|&child| scene.data(child).is_some());
+			(is_parent_stored && is_known).then_some((id, entry, children))
 		}).collect();
 		let Some(entries) = entries else { continue }; // was dirtied just now, the edit is still there to try it again
-		for (id, _) in entries.iter().filter(|(_, entry)| entry.parent.is_none()) { store.continue_lists(*id, &scene, foreign, children); }
-		for (id, entry) in entries {
-			let param_id = children.param_id(id);
-			let children = children.get(id).unwrap_or_default();
-			if let Some(param_id) = param_id { store.continue_children_list(param_id, id, children); }
-			store.store(id, entry, children.iter().filter_map(|&child| Some((child, scene.data(child)??))), &mut allocator);
+		for (id, ..) in entries.iter().filter(|(_, entry, _)| entry.parent.is_none()) { store.continue_lists(*id, &scene, foreign, children); }
+		for (id, entry, node_children) in entries {
+			if let Some(param_id) = children.param_id(id) { store.continue_children_list(param_id, id, node_children); }
+			store.store(id, entry, node_children.iter().filter_map(|&child| Some((child, scene.data(child)??))), &mut allocator);
 			store.awaited.insert(id, now);
 			taken.push(id);
 		}
@@ -65,14 +64,16 @@ impl SceneStore {
 		let mut lists = std::mem::take(&mut self.lists);
 		let requests: Vec<SceneNodeRequest> = lists.iter().map(|(_, list)| list.request).collect();
 		for (_, list) in lists.iter_mut() {
+			let mut visited = Needed::default();
 			let mut search = Search {
 				store: self, scene, foreign, children, all_requests: &requests, request: list.request, listed_groups: &FxHashSet::default(),
-				needed: &mut Needed::default(), found: ListedNodes::default(), complete: true,
+				needed: &mut visited, found: ListedNodes::default(), complete: true,
 			};
 			search.visit_node(id, None, &Transform::IDENTITY);
+			let (found, complete) = (search.found, search.complete);
 			match &mut list.listed {
-				Some(listed) if search.complete => listed.extend(search.found),
-				_ => list.outdated = true, // the other source can have passed the node already
+				Some(listed) if complete && !visited.nodes.iter().any(|&id| self.is_dirty(scene, id)) => listed.extend(found),
+				_ => list.outdated = true, // the other source can have listed something else, or passed the node already
 			}
 		}
 		self.lists = lists;
