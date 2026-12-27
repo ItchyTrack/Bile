@@ -2,7 +2,7 @@ use bevy::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{SceneNodeAllocator, SceneNodeEntry, SceneNodeId, SceneNodeRequest, SceneNodes};
-use super::{Edit, SceneStore, foreign::{ForeignChildren, ForeignNodes}, search::{ListedNodes, Needed, Search}};
+use super::{Edit, SceneStore, foreign::{ForeignChildren, ForeignNodes}, nodes::are_in, search::{ListedNodes, Needed, Search}};
 
 /// If the nodes that an edit changes are stored.
 enum Preparation {
@@ -70,7 +70,7 @@ impl SceneStore {
 				continue;
 			};
 			needed.nodes.extend(children);
-			waiting |= !self.are_passed(scene, id, children);
+			waiting |= !are_in(scene, children, id);
 		}
 		let requests: Vec<SceneNodeRequest> = self.lists.iter().map(|(_, list)| list.request).collect();
 		for &(id, entry) in &missing {

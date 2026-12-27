@@ -10,8 +10,8 @@ use bile_data::{
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
-use crate::{SceneNodeAllocator, SceneNodeData, SceneNodeId, SceneNodeRequest, SceneNodes, source::as_of_now};
-use super::{ChildrenList, GivenNode, SceneStore, foreign::{ForeignChildren, ForeignNodes}, search::{ListedNodes, Needed, Search}};
+use crate::{SceneNodeAllocator, SceneNodeData, SceneNodeEntry, SceneNodeId, SceneNodeRequest, SceneNodes, source::as_of_now};
+use super::{ChildrenList, GivenNode, SceneStore, foreign::{ForeignChildren, ForeignNodes}, nodes::are_in, search::{ListedNodes, Needed, Search}};
 
 // ============================ Taking ============================
 
@@ -43,10 +43,10 @@ pub(super) fn take_nodes(
 			let entry = scene.data(id)??;
 			let is_parent_stored = entry.parent.is_none_or(|parent| missing.contains(&parent) || store.nodes.contains_key(&parent));
 			let node_children = children.get(id)?;
-			(is_parent_stored && store.are_passed(&scene, id, node_children)).then_some((id, entry, node_children))
+			(is_parent_stored && are_in(&scene, node_children, id)).then_some((id, entry, node_children))
 		}).collect();
 		let Some(entries) = entries else { continue }; // was dirtied just now, the edit is still there to try it again
-		store.continue_lists(&entries.iter().map(|&(id, entry, _)| (id, entry.parent)).collect::<Vec<_>>(), &scene, foreign, children);
+		store.continue_lists(&entries, &scene, foreign, children);
 		for (id, entry, node_children) in entries {
 			if let Some(param_id) = children.param_id(id) { store.continue_children_list(param_id, id, node_children); }
 			store.store(id, entry, node_children.iter().filter_map(|&child| Some((child, scene.data(child)??))), &mut allocator);
@@ -58,18 +58,17 @@ pub(super) fn take_nodes(
 }
 
 impl SceneStore {
-	/// The other source has listed the nodes that are taken, here with their parents, and what is in them. The store lists the
-	/// same from now on.
-	fn continue_lists(&mut self, taken: &[(SceneNodeId, Option<SceneNodeId>)], scene: &SceneNodes, foreign: &ForeignNodes, children: &ForeignChildren) {
+	/// The other source has listed the nodes that are taken, and what is in them. The store lists the same from now on.
+	fn continue_lists(&mut self, taken: &[(SceneNodeId, SceneNodeEntry, &[SceneNodeId])], scene: &SceneNodes, foreign: &ForeignNodes, children: &ForeignChildren) {
 		let mut lists = std::mem::take(&mut self.lists);
 		let requests: Vec<SceneNodeRequest> = lists.iter().map(|(_, list)| list.request).collect();
 		for (_, list) in lists.iter_mut() {
-			let mut visited = Needed { nodes: taken.iter().map(|&(id, _)| id).collect(), ..default() };
+			let mut visited = Needed { nodes: taken.iter().map(|&(id, ..)| id).collect(), ..default() };
 			let mut search = Search {
 				store: self, scene, foreign, children, all_requests: &requests, request: list.request, listed_groups: &FxHashSet::default(),
 				needed: &mut visited, found: ListedNodes::default(), complete: true,
 			};
-			for &(id, _) in taken.iter().filter(|(_, parent)| parent.is_none()) { search.visit_node(id, None, &Transform::IDENTITY); }
+			for &(id, ..) in taken.iter().filter(|(_, entry, _)| entry.parent.is_none()) { search.visit_node(id, None, &Transform::IDENTITY); }
 			let (found, complete) = (search.found, search.complete);
 			match &mut list.listed {
 				Some(listed) if complete && !visited.nodes.iter().any(|&id| self.is_dirty(scene, id)) => listed.extend(found),

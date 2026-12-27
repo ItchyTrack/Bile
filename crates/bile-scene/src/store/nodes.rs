@@ -4,6 +4,12 @@ use bile_data::DirtyState;
 use crate::{SceneNodeAllocator, SceneNodeDiff, SceneNodeEntry, SceneNodeId, SceneNodes};
 use super::{Edit, SceneStore, StoredNode, foreign::ForeignNodes};
 
+/// If the data of all `children` is known, and has the parent that lists them. The source can change the list before it passes
+/// them again.
+pub(super) fn are_in(scene: &SceneNodes, children: &[SceneNodeId], parent: SceneNodeId) -> bool {
+	children.iter().all(|&child| scene.data(child).is_some_and(|entry| entry.is_none_or(|entry| entry.parent == Some(parent))))
+}
+
 impl SceneStore {
 	pub(super) fn entry(&self, id: SceneNodeId) -> Option<SceneNodeEntry> {
 		if let Some(node) = self.nodes.get(&id) { return node.entry; }
@@ -15,14 +21,6 @@ impl SceneStore {
 	pub(super) fn is_dirty(&self, scene: &SceneNodes, id: SceneNodeId) -> bool {
 		if self.nodes.contains_key(&id) { return self.awaited.contains_key(&id); }
 		scene.get(id).is_some_and(|(dirty_state, _)| dirty_state != DirtyState::UpToDate)
-	}
-
-	/// If what is in a node of another source is known. That a node is in it is known before the node is passed.
-	pub(super) fn are_passed(&self, scene: &SceneNodes, id: SceneNodeId, children: &[SceneNodeId]) -> bool {
-		children.iter().all(|child| {
-			let is_edited = self.nodes.contains_key(child) && !self.awaited.contains_key(child); // can be in another one
-			is_edited || scene.data(*child).is_some_and(|entry| entry.is_none_or(|entry| entry.parent == Some(id)))
-		})
 	}
 
 	/// Where a stored node is in the world, or what has no parent. `None` if it was deleted.

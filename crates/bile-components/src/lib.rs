@@ -214,13 +214,16 @@ impl<DT: ComponentData> ComponentStorage<DT> {
 	) -> SmallVec<[usize; 1]> {
 		let (mut fulfiller_set, components) = storage_params.get::<ComponentRequesterSystemParams<DT>>();
 		let mut best: SmallVec<[Option<(f32, Entity, bool)>; 8]> = smallvec::smallvec![None; cost_args.len()];
+		let waiting: SmallVec<[SmallVec<[Entity; 2]>; 8]> = cost_args.iter()
+			.map(|args| if failed.is_some() { self.entries[args.param_id].waiting_for(args.allowed_tick) } else { SmallVec::new() })
+			.collect();
 		{
 			let (fulfillers, mut fulfiller_params) = fulfiller_set.p0();
 			for (entity, fulfiller) in fulfillers.iter() {
 				if failed == Some(entity) { continue; }
 				let costs = fulfiller.cost(&mut fulfiller_params, cost_args);
-				for ((best, cost), args) in best.iter_mut().zip(costs).zip(cost_args) {
-					if failed.is_some() && self.entries[args.param_id].waiting_for(args.allowed_tick).contains(&entity) { continue; }
+				for ((best, cost), waiting) in best.iter_mut().zip(costs).zip(&waiting) {
+					if waiting.contains(&entity) { continue; }
 					if let Some(cost) = cost && best.is_none_or(|(best_cost, ..)| cost < best_cost) {
 						*best = Some((cost, entity, false));
 					}
@@ -587,14 +590,21 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 		if !dirtied.is_empty() { self.dirty_data(&mut storage_params.p1(), &dirtied); }
 		if waited.is_empty() { return; }
 
-		let cost_args: SmallVec<[CostArgs<'_, DT>; 8]> = waited.iter()
-			.map(|(args, params, allowed_tick)| CostArgs { param_id: args.param_id, params, allowed_tick: *allowed_tick })
-			.collect();
-		let unfulfilled = self.pass_on(&mut storage_params.p0(), &cost_args, Some(fulfiller));
+		// Newest first, so that what waits for the newer data now is not asked for the older data that this can depend on
+		waited.sort_by_key(|(.., allowed_tick)| std::cmp::Reverse(*allowed_tick));
+		let mut unfulfilled: SmallVec<[(FailArgs, DirtyState); 8]> = SmallVec::new();
+		for chunk in waited.chunk_by(|a, b| a.2 == b.2) {
+			let cost_args: SmallVec<[CostArgs<'_, DT>; 8]> = chunk.iter()
+				.map(|(args, params, allowed_tick)| CostArgs { param_id: args.param_id, params, allowed_tick: *allowed_tick })
+				.collect();
+			let indices = self.pass_on(&mut storage_params.p0(), &cost_args, Some(fulfiller));
+			unfulfilled.extend(indices.into_iter().map(|idx| (chunk[idx].0, chunk[idx].2)));
+		}
+		unfulfilled.sort_by_key(|(args, _)| args.param_id);
 		let mut failed: SmallVec<[(Entity, FailArgs); 8]> = SmallVec::new();
-		for chunk in unfulfilled.chunk_by(|&a, &b| waited[a].0 == waited[b].0) {
-			let args = waited[chunk[0]].0;
-			let ticks: SmallVec<[DirtyState; 2]> = chunk.iter().map(|&idx| waited[idx].2).collect();
+		for chunk in unfulfilled.chunk_by(|a, b| a.0 == b.0) {
+			let args = chunk[0].0;
+			let ticks: SmallVec<[DirtyState; 2]> = chunk.iter().map(|&(_, allowed_tick)| allowed_tick).collect();
 			let entry = self.entries.get(args.param_id).expect("It is still waited for");
 			failed.extend(entry.requesters.iter().filter_map(|(&requester, (waiting, _))| Some((requester, args.for_requester(waiting, &ticks)?))));
 		}

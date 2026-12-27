@@ -295,6 +295,18 @@ fn fulfillers_do_not_wait_for_each_other<DT: DataType<Data: Default>>(mut test: 
 	assert_eq!(test.reader(third).failed, []);
 }
 
+/// The first one fails for both at once, and each of them could ask the other one.
+fn fulfillers_that_fail_together_do_not_wait_for_each_other<DT: DataType<Data: Default>>(mut test: Test<DT>) {
+	let (first, second) = (test.first, test.second);
+	test.app.world_mut().entity_mut(second).insert(Reader::default());
+	let third = test.app.world_mut().spawn((Source { cost: Some(3.0), newest: BEFORE, requested: Vec::new(), param_id: None, canceled: 0 }, Reader::default())).id();
+	test.request(Some(second), BEFORE);
+	test.request(Some(third), UP_TO_DATE);
+	test.fail(first, None);
+	assert_eq!((&test.source(second).requested[..], &test.source(third).requested[..]), (&[UP_TO_DATE][..], &[][..]));
+	assert_eq!((&test.reader(second).failed[..], &test.reader(third).failed[..]), (&[None][..], &[][..]));
+}
+
 fn fulfillers_can_wait_for_newer_data_of_another_one<DT: DataType<Data: Default>>(mut test: Test<DT>) {
 	let (first, second) = (test.first, test.second);
 	test.app.world_mut().entity_mut(second).insert(Reader::default());
@@ -657,6 +669,7 @@ test_storages!(
 	the_earliest_failure_counts,
 	fulfillers_do_not_wait_for_themselves,
 	fulfillers_do_not_wait_for_each_other,
+	fulfillers_that_fail_together_do_not_wait_for_each_other,
 	fulfillers_can_wait_for_newer_data_of_another_one,
 	data_stays_when_there_is_no_newer,
 	requesters_fail_when_nothing_else_has_the_data,

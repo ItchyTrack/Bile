@@ -8,7 +8,8 @@
 //!    [failed](super::api::RequesterAPI::fail) the previous owner did not have it, so the node decides what the data is.
 //!
 //! After that it cancels its own request. The data stays the same, so the new owner does not dirty it until it makes the first
-//! edit. Only the storage dirties it once, without a diff, so that what uses it requests it again and the new owner knows of it.
+//! edit. Only the storage dirties it once without a diff, if the previous owner had passed it, so that what uses it requests it
+//! again and the new owner knows of it.
 
 use std::marker::PhantomData;
 
