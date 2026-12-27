@@ -98,7 +98,7 @@ fn on_remove_scene_node_id(
 	index.remove(remove.entity);
 }
 
-/// A scene node with something in it that is not loaded. It has no children, and its [`NodeBounds`] cover what is not loaded.
+/// A scene node with something in it that is not loaded. It has no children, and its [`NodeBounds`](crate::NodeBounds) cover what is not loaded.
 #[derive(Component, Default, Debug)]
 pub struct UnloadedNode;
 
