@@ -201,10 +201,10 @@ fn apply_height_edits(
 	let mut source = source.into_inner();
 	source.sampler = field.sampler.clone();
 	let touched = |tile_key: &TileKey| edited.iter().any(|rect| !footprint(*tile_key).intersect(*rect).is_empty());
-	let tick = dirtier.current_tick();
+	let tick = dirtier.dirtied_tick();
 
 	for (_, _, dirty_state) in source.tasks.iter_mut().filter(|(tile_key, ..)| touched(tile_key)) {
-		*dirty_state = (*dirty_state).min(DirtyState::Dirty { tick });
+		*dirty_state = (*dirty_state).min(DirtyState::Dirty(tick));
 	}
 	let dirtied: SmallVec<[DirtyDataArgs<'_, Heightmap>; 8]> = source.live.iter()
 		.filter(|(tile_key, _)| touched(tile_key))

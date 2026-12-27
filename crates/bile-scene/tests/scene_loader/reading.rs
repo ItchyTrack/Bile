@@ -83,15 +83,15 @@ fn only_diffs_that_were_applied_are_dropped() {
 	let to = |x| SceneNodeDiff::Transform(at(x));
 	source(&mut app).change(*TREE, to(151.0));
 	app.update();
-	let tick = app.world().resource::<StateTick>().current_tick();
+	let tick = app.world().resource::<StateTick>().dirtied_tick();
 	source(&mut app).change(*TREE, to(152.0));
 	source(&mut app).diffs.push((*TREE, None));
 	source(&mut app).change(*TREE, to(153.0));
 	app.update();
-	read(&mut app, reader, *TREE, DirtyState::Dirty { tick });
+	read(&mut app, reader, *TREE, DirtyState::Dirty(tick));
 	settle(&mut app);
 	let (dirty_state, tree) = stored(&mut app, *TREE).unwrap();
-	assert_eq!((dirty_state, tree.unwrap().transform.translation.x), (DirtyState::Dirty { tick }, 152.0));
+	assert_eq!((dirty_state, tree.unwrap().transform.translation.x), (DirtyState::Dirty(tick), 152.0));
 }
 
 #[test]

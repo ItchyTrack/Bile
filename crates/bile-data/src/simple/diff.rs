@@ -5,7 +5,7 @@ use bevy_trait_query::{One, RegisterExt};
 use smallvec::SmallVec;
 use tracy_client::span;
 
-use crate::{DirtyState, ParamId, dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam}, id::IdMap, setup::DataType};
+use crate::{DirtyState, ParamId, dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam}, id::IdMap, setup::{DataType, DirtiedTick}};
 use super::api::{CancelArgs, CostArgs as RegularCostArgs, DynStorageFulfillerParams};
 
 // ============================ Diff Fulfiller API ============================
@@ -31,7 +31,7 @@ pub struct RequestArgs<DT: DataType> {
 	pub allowed_tick: DirtyState,
 	pub data: DT::Data,
 	pub diffs: SmallVec<[DT::Diff; 1]>,
-	pub last_applied_tick: u64,
+	pub last_applied_tick: DirtiedTick,
 }
 
 // The diffs are the first dirties the stored data lacks, whole ticks up to the first dirty without a diff.
@@ -63,7 +63,7 @@ pub struct DiffApplyArgs<DT: DataType> {
 	pub params: DT::Params,
 	pub data: DT::Data,
 	pub diffs: SmallVec<[DT::Diff; 1]>,
-	pub last_applied_tick: u64,
+	pub last_applied_tick: DirtiedTick,
 }
 
 #[bevy_trait_query::queryable]
@@ -180,14 +180,14 @@ impl<DT: DataType> FulfillerAPI<DT> for Fulfiller<DT> {
 struct InFlight {
 	fulfiller: Entity,
 	wanted: DirtyState,
-	last_applied_tick: u64,
+	last_applied_tick: DirtiedTick,
 	applied_len: usize, // Number of diffs that it applies, from the front of `diffs`. More diffs with the same tick can arrive later
 }
 
 struct DiffEntry<DT: DataType> {
 	in_flight: SmallVec<[InFlight; 2]>,
-	diffs: Vec<(u64, DT::Diff)>,                         // Unapplied diffs by tick, in arrival order
-	breaks: Vec<(usize, u64, u64)>,                      // Diff-less dirties as (index in diffs, oldest tick, newest tick)
+	diffs: Vec<(DirtiedTick, DT::Diff)>,                         // Unapplied diffs by tick, in arrival order
+	breaks: Vec<(usize, DirtiedTick, DirtiedTick)>,                      // Diff-less dirties as (index in diffs, oldest tick, newest tick)
 }
 
 impl<DT: DataType> DiffEntry<DT> {
@@ -195,7 +195,7 @@ impl<DT: DataType> DiffEntry<DT> {
 	fn state_after(&self, count: usize) -> DirtyState {
 		let breaks = self.breaks.iter().filter(|&&(idx, ..)| idx >= count).map(|&(_, first, _)| first);
 		let first = self.diffs[count..].iter().map(|&(tick, _)| tick).chain(breaks).min();
-		first.map_or(DirtyState::UpToDate, |tick| DirtyState::Dirty { tick })
+		first.map_or(DirtyState::UpToDate, |tick| DirtyState::Dirty(tick))
 	}
 
 	fn drop_diffs(&mut self, count: usize) {
@@ -227,7 +227,7 @@ impl<DT: DataType> Default for DiffManager<DT> {
 }
 
 impl<DT: DataType> DiffManager<DT> {
-	pub fn record_dirty(&mut self, param_id: ParamId, dirtied_tick: u64, diff: Option<&DT::Diff>) {
+	pub fn record_dirty(&mut self, param_id: ParamId, dirtied_tick: DirtiedTick, diff: Option<&DT::Diff>) {
 		let entry = self.entries.get_or_default(param_id);
 		if let Some(diff) = diff {
 			entry.diffs.push((dirtied_tick, diff.clone()));
@@ -239,7 +239,7 @@ impl<DT: DataType> DiffManager<DT> {
 	}
 
 	pub fn rebase(&mut self, param_id: ParamId, dirty_state: DirtyState) {
-		let DirtyState::Dirty { tick } = dirty_state else { return self.clear_param(param_id); };
+		let DirtyState::Dirty(tick) = dirty_state else { return self.clear_param(param_id); };
 		let entry = self.entries.get_or_default(param_id);
 		entry.in_flight.retain(|in_flight| in_flight.wanted > dirty_state);
 		let drop_count = entry.diffs.partition_point(|&(t, _)| t < tick);
@@ -271,7 +271,7 @@ impl<DT: DataType> DiffManager<DT> {
 		&mut self,
 		fulfiller: Entity,
 		param_id: ParamId,
-		last_applied_tick: u64,
+		last_applied_tick: DirtiedTick,
 		stored_dirty_state: DirtyState,
 	) -> Option<DirtyState> {
 		let entry = self.entries.get_mut(param_id)?;
@@ -297,7 +297,7 @@ impl<DT: DataType> DiffManager<DT> {
 		diff_fulfiller_params: &mut DynFulfillerParams<'_, '_, DT>,
 	) {
 		if diff_fulfillers.is_empty() { return; }
-		let mut candidates: Vec<(usize, u64)> = Vec::new(); // (miss_idx, last_applied_tick)
+		let mut candidates: Vec<(usize, DirtiedTick)> = Vec::new(); // (miss_idx, last_applied_tick)
 		let mut diff_diffs: Vec<SmallVec<[DT::Diff; 1]>> = Vec::new();
 		for (miss_idx, arg) in cost_args.iter().enumerate() {
 			let Some(entry) = self.entries.get(arg.param_id) else { continue; };
@@ -330,7 +330,7 @@ impl<DT: DataType> DiffManager<DT> {
 		}
 		drop(diff_cost_args);
 
-		let mut diff_winners: Vec<(Entity, usize, usize, u64)> = Vec::new(); // (entity, miss_idx, pos, last_applied_tick)
+		let mut diff_winners: Vec<(Entity, usize, usize, DirtiedTick)> = Vec::new(); // (entity, miss_idx, pos, last_applied_tick)
 		for (pos, &(miss_idx, last_applied_tick)) in candidates.iter().enumerate() {
 			if let Some((_, entity, true)) = best[miss_idx] {
 				diff_winners.push((entity, miss_idx, pos, last_applied_tick));
@@ -370,7 +370,7 @@ impl<DT: DataType> DiffManager<DT> {
 
 pub struct StorageDiffPassDataArgs<DT: DataType> {
 	pub param_id: ParamId,
-	pub last_applied_tick: u64,
+	pub last_applied_tick: DirtiedTick,
 	pub data: DT::Data,
 }
 

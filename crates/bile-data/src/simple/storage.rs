@@ -10,6 +10,7 @@ use bevy_trait_query::{One, RegisterExt};
 use crate::dyn_system_params::{DynParam, RegisterDynParam};
 use crate::id::IdMap;
 use crate::params::ParamIdAllocator;
+use crate::setup::DirtiedTick;
 use crate::{cancel_range::{for_each_unheld_range, in_cancel_range}, DataType, DirtyState, ParamId};
 use super::api::{
 	StorageRequestArgs, CancelArgs, DirtyDataArgs, DynFulfillerParams, DynRequesterParams, DynStorageFulfillerParams, DynStorageRequesterParams, FailArgs, FulfillerAPI,
@@ -257,9 +258,9 @@ impl<DT: DataType> Storage<DT> {
 		keep_used: bool,
 	) {
 		let _zone = span!("simple::StorageRequesterAPI::cancel");
-		let mut cancel_grouped: SmallVec<[(Entity, ParamId, DirtyState, Option<u64>); 8]> = SmallVec::new();
+		let mut cancel_grouped: SmallVec<[(Entity, ParamId, DirtyState, Option<DirtiedTick>); 8]> = SmallVec::new();
 		let mut cancelled: SmallVec<[DirtyState; 8]> = SmallVec::new();
-		let mut cancel_ranges: SmallVec<[(DirtyState, Option<u64>); 8]> = SmallVec::new();
+		let mut cancel_ranges: SmallVec<[(DirtyState, Option<DirtiedTick>); 8]> = SmallVec::new();
 		for &CancelArgs { param_id, latest, oldest } in cancels {
 			let Some(entry) = self.entries.get_mut(param_id) else { continue; };
 			let Some((waiting, usage)) = entry.requesters.get_mut(&requester) else { continue; };
@@ -396,7 +397,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		for (idx, &DirtyDataArgs { param_id, dirtied_tick, diff }) in dirtied.iter().enumerate() {
 			let Some(entry) = self.entries.get_mut(param_id) else { continue; };
 			if let Some((_, stored, _)) = &mut entry.stored_data {
-				*stored = (*stored).min(DirtyState::Dirty { tick: dirtied_tick });
+				*stored = (*stored).min(DirtyState::Dirty(dirtied_tick));
 				self.diffs.record_dirty(param_id, dirtied_tick, diff);
 			}
 			for (&requester, _) in entry.requesters.iter() {
@@ -426,7 +427,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 
 	fn fail(&mut self, storage_params: &mut StorageFailParams<DT>, fulfiller: Entity, fails: &[FailArgs]) {
 		let _zone = span!("simple::Storage::fail");
-		let current_tick = storage_params.p2().current_tick();
+		let current_tick = storage_params.p2().dirtied_tick();
 		let mut dirtied: SmallVec<[DirtyDataArgs<'_, DT>; 8]> = SmallVec::new();
 		let mut waited: SmallVec<[(FailArgs, DT::Params, DirtyState); 8]> = SmallVec::new();
 		for &args in fails {
@@ -444,7 +445,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 			for &allowed_tick in entry.requesters.iter().flat_map(|(_, (waiting, _))| waiting) {
 				// The data stays dirty from `dirtied_tick` on, so diffs that are being applied only help if that is fresh enough
 				let in_flight = entry.fulfillers.iter().any(|(_, passed_on)| passed_on.contains(&allowed_tick))
-					|| self.diffs.is_in_flight(param_id, allowed_tick) && dirtied_tick.is_none_or(|tick| DirtyState::Dirty { tick } >= allowed_tick);
+					|| self.diffs.is_in_flight(param_id, allowed_tick) && dirtied_tick.is_none_or(|tick| DirtyState::Dirty(tick) >= allowed_tick);
 				if args.fails(allowed_tick) && !in_flight && seen.insert(allowed_tick) {
 					waited.push((args, params.clone(), allowed_tick));
 				}

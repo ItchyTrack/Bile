@@ -7,7 +7,7 @@ use bevy_trait_query::One;
 use smallvec::SmallVec;
 use tracy_client::span;
 
-use crate::{DataType, DirtyState, ParamId, StateTick, dyn_system_params::DynSystemParams};
+use crate::{DataType, DirtyState, ParamId, StateTick, dyn_system_params::DynSystemParams, setup::DirtiedTick};
 
 // ============================ Requester ============================
 
@@ -37,7 +37,7 @@ pub struct CancelArgs {
 	/// What is the lastest request dirty state that should be cancelled.
 	pub latest: DirtyState,
 	/// The oldest unclean tick that should be canceled, so [`DirtyState::Dirty`]`{ tick: oldest }` is kept. None if everything up to latest.
-	pub oldest: Option<u64>,
+	pub oldest: Option<DirtiedTick>,
 }
 
 /// API that requests uses to talk to the storage.
@@ -115,8 +115,8 @@ pub struct PassDataArgs<'a, DT: DataType> {
 pub struct DirtyDataArgs<'a, DT: DataType> {
 	/// Id of the Params for the data.
 	pub param_id: ParamId,
-	/// The tick in which the data was dirtied (Set [`DirtyState::Dirty`]`{ tick: dirtied_tick }`). Data that was already dirty keeps the older tick.
-	pub dirtied_tick: u64,
+	/// The tick when this change happned.
+	pub dirtied_tick: DirtiedTick,
 	/// An optinal diff that represents the changes that happened to the data.
 	pub diff: Option<&'a DT::Diff>,
 }
@@ -128,13 +128,13 @@ pub struct FailArgs {
 	pub param_id: ParamId,
 	/// The oldest tick that clean data can not be provided for, so data that is [`DirtyState::Dirty`]`{ tick: oldest }` still
 	/// can. None if no data can be provided.
-	pub oldest: Option<u64>,
+	pub oldest: Option<DirtiedTick>,
 }
 
 impl FailArgs {
 	/// Checks if a request for data with this dirty state fails.
 	pub fn fails(&self, dirty_state: DirtyState) -> bool {
-		self.oldest.is_none_or(|tick| dirty_state > DirtyState::Dirty { tick })
+		self.oldest.is_none_or(|tick| dirty_state > DirtyState::Dirty(tick))
 	}
 
 	/// What fails for one requester, after a fulfiller failed with these args. The requester has the `waiting` requests, and no
@@ -143,7 +143,7 @@ impl FailArgs {
 	pub fn for_requester(self, waiting: &[DirtyState], unfulfilled: &[DirtyState]) -> Option<Self> {
 		let oldest_unfulfilled = waiting.iter().filter(|dirty_state| unfulfilled.contains(dirty_state)).min()?;
 		let oldest = match waiting.iter().filter(|dirty_state| *dirty_state < oldest_unfulfilled).max() {
-			Some(&DirtyState::Dirty { tick }) => self.oldest.max(Some(tick)),
+			Some(&DirtyState::Dirty(tick)) => self.oldest.max(Some(tick)),
 			_ => self.oldest,
 		};
 		Some(Self { oldest, ..self })
@@ -271,8 +271,8 @@ pub struct DataDirtier<'w, 's, DT: DataType> {
 
 impl<DT: DataType> DataDirtier<'_, '_, DT> {
 	// The tick a leaf source dirties with, a node that passes on a dirty uses the tick it got
-	pub fn current_tick(&self) -> u64 {
-		self.bile_state_tick.current_tick()
+	pub fn dirtied_tick(&self) -> DirtiedTick {
+		self.bile_state_tick.dirtied_tick()
 	}
 	pub fn mark_dirty(&mut self, dirtied: &[DirtyDataArgs<'_, DT>]) {
 		let _zone = span!("simple::DataDirtier::dirty_data");

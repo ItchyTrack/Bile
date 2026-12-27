@@ -6,10 +6,7 @@ use small_map::FxSmallMap;
 use smallvec::SmallVec;
 
 use crate::{
-	ArenaId, DirtyState, ParamId,
-	cancel_range::{for_each_unheld_range, in_cancel_range},
-	dyn_system_params::DynSystemParams,
-	id::IdMap,
+	ArenaId, DirtyState, ParamId, cancel_range::{for_each_unheld_range, in_cancel_range}, dyn_system_params::DynSystemParams, id::IdMap, setup::DirtiedTick,
 };
 
 /// Key for [`DynSystemParams`] used by async compute query slots of a specific [`NodeQuery`](super::NodeQuery).
@@ -63,7 +60,7 @@ pub trait QuerySource: Send + Sync + 'static {
 	fn drain_dirtied<K: ?Sized + 'static>(
 		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
-		out: &mut FxHashMap<ParamId, u64>,
+		out: &mut FxHashMap<ParamId, DirtiedTick>,
 	);
 
 	/// Drains completed responses for this slot into `out`.
@@ -294,8 +291,8 @@ impl<P: Eq + Hash + Clone, Out: Eq + Hash + Clone> SingleDepTracker<P, Out> {
 
 	pub fn for_each_held_dirtied(
 		&self,
-		dirtied: &FxHashMap<P, u64>,
-		mut f: impl FnMut(&Out, u64, bool, bool),
+		dirtied: &FxHashMap<P, DirtiedTick>,
+		mut f: impl FnMut(&Out, DirtiedTick, bool, bool),
 	) {
 		if self.edges.is_empty() || dirtied.is_empty() { return; }
 		if dirtied.len() <= self.edges.len() {
@@ -324,9 +321,9 @@ impl<P: Eq + Hash + Clone, Out: Eq + Hash + Clone> SingleDepTracker<P, Out> {
 
 /// Records the first dirtied tick per dirtied parameter in a slot's buffer.
 pub fn record_dirtied<P: Eq + Hash + Clone>(
-	dirtied: &mut FxHashMap<P, u64>,
+	dirtied: &mut FxHashMap<P, DirtiedTick>,
 	params: &P,
-	dirtied_tick: u64,
+	dirtied_tick: DirtiedTick,
 ) {
 	if let Some(prev) = dirtied.get_mut(params) {
 		*prev = (*prev).min(dirtied_tick);
@@ -338,7 +335,7 @@ pub fn record_dirtied<P: Eq + Hash + Clone>(
 fn release_hold_ticks(
 	holds: &mut FxSmallMap<2, DirtyState, usize>,
 	allowed_tick: DirtyState,
-	mut cancel: impl FnMut(DirtyState, Option<u64>),
+	mut cancel: impl FnMut(DirtyState, Option<DirtiedTick>),
 ) -> bool {
 	let Some(count) = holds.get_mut(&allowed_tick) else { return false };
 	*count -= 1;
@@ -362,7 +359,7 @@ pub fn release_hold<P: Eq + Hash>(
 	active: &mut FxHashMap<P, FxSmallMap<2, DirtyState, usize>>,
 	params: &P,
 	allowed_tick: DirtyState,
-	cancel: impl FnMut(DirtyState, Option<u64>),
+	cancel: impl FnMut(DirtyState, Option<DirtiedTick>),
 ) {
 	let Some(holds) = active.get_mut(params) else { return };
 	if release_hold_ticks(holds, allowed_tick, cancel) {
@@ -375,7 +372,7 @@ pub fn release_hold_id<Id: ArenaId>(
 	active: &mut IdMap<Id, FxSmallMap<2, DirtyState, usize>>,
 	id: Id,
 	allowed_tick: DirtyState,
-	cancel: impl FnMut(DirtyState, Option<u64>),
+	cancel: impl FnMut(DirtyState, Option<DirtiedTick>),
 ) {
 	let Some(holds) = active.get_mut(id) else { return };
 	if release_hold_ticks(holds, allowed_tick, cancel) {

@@ -14,11 +14,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::{
-	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId,
-	cancel_range::in_cancel_range,
-	dyn_system_params::DynSystemParams,
-	id::{EntryId, IdAllocator, IdMap},
-	simple::api as simple_api,
+	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId, cancel_range::in_cancel_range, dyn_system_params::DynSystemParams, id::{EntryId, IdAllocator, IdMap}, setup::DirtiedTick, simple::api as simple_api,
 };
 use super::super::{
 	builder::{AsyncComputeBuilder, ComputeTarget, register_node_once},
@@ -217,7 +213,7 @@ impl<Q: NodeQuery, DT: DataType> SimpleParamEntry<Q, DT> {
 		}
 	}
 
-	fn cancel(&mut self, latest: DirtyState, oldest: Option<u64>) {
+	fn cancel(&mut self, latest: DirtyState, oldest: Option<DirtiedTick>) {
 		if oldest.is_none() && latest == DirtyState::UpToDate {
 			self.waiting.clear();
 		} else {
@@ -253,7 +249,7 @@ impl<Q: NodeQuery, DT: DataType> SimpleParamEntry<Q, DT> {
 
 enum SimpleEvent<DT: DataType> {
 	Request(ParamId, DT::Params, DirtyState),
-	Cancel(ParamId, DirtyState, Option<u64>),
+	Cancel(ParamId, DirtyState, Option<DirtiedTick>),
 }
 
 struct SimplePendingSpawn<DT: DataType, Q: NodeQuery> {
@@ -366,8 +362,8 @@ where
 struct SimplePropagateScratch<Q: NodeQuery> {
 	slot_batches: Vec<Vec<Entity>>,
 	dirtied_per_node: Vec<Q::Dirtied>,
-	affected: FxHashMap<EntryId, (Option<u64>, Option<u64>)>,
-	to_mark_dirty: Vec<(ParamId, u64)>,
+	affected: FxHashMap<EntryId, (Option<DirtiedTick>, Option<DirtiedTick>)>,
+	to_mark_dirty: Vec<(ParamId, DirtiedTick)>,
 }
 
 impl<Q: NodeQuery> Default for SimplePropagateScratch<Q> {
@@ -443,7 +439,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 			for (entry_id, (active_tick, delivered_tick)) in affected.drain() {
 				let Some(entry) = node.entries.get_mut(entry_id) else { continue };
 				let dirty = if let Some(tick) = active_tick && let Some(run) = &mut entry.active_run {
-					run.dirty_state = run.dirty_state.min(DirtyState::Dirty { tick });
+					run.dirty_state = run.dirty_state.min(DirtyState::Dirty(tick));
 					Some(run.dirty_state)
 				} else {
 					None

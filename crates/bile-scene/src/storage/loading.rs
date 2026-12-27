@@ -6,7 +6,7 @@ use bile_data::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use crate::{NodeBounds, SceneNodeData, SceneNodeEntry, SceneNodeId, UnloadedNode, loader::{LoaderNodes, LoaderWants}, source::as_of_now};
+use crate::{NodeBounds, SceneNodeData, SceneNodeEntry, SceneNodeId, UnloadedNode, loader::{LoaderNodes, LoaderWants}};
 use super::{Entry, Location, NodeQuery, SceneStorage, read_node};
 
 // ============================ Wanting ============================
@@ -61,7 +61,7 @@ pub(super) fn request_wanted(
 	while !next.is_empty() {
 		next.retain(|&id| wanted.insert(id));
 		let missing: Vec<SceneNodeId> = next.iter().copied().filter(|&id| !storage.is_requested(id)).collect();
-		let requests: Vec<_> = missing.iter().map(|id| StorageRequestArgs { params: id, allowed_tick: as_of_now(&tick) }).collect();
+		let requests: Vec<_> = missing.iter().map(|id| StorageRequestArgs { params: id, allowed_tick: DirtyState::Dirty(tick.currently_clean_dirtied_tick()) }).collect();
 		if !requests.is_empty() {
 			let answers = storage.request(&mut storage_params, storage.entity, &requests);
 			storage.needs_loading |= answers.iter().any(|(_, answer)| answer.is_some());

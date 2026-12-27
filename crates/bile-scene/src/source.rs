@@ -1,5 +1,5 @@
 use bevy::prelude::*;
-use bile_data::{DataType, DirtyState, StateTick};
+use bile_data::DataType;
 use bile_math::{NonZeroRegion, aabb_of_transformed_aabb};
 
 use crate::SceneNodeId;
@@ -126,10 +126,4 @@ impl SceneNodeEntry {
 			SceneNodeDiff::Unloaded(unloaded) => self.unloaded = unloaded,
 		}
 	}
-}
-
-/// The [`DirtyState`] to request data that is clean for the current tick. Unlike for [`DirtyState::UpToDate`], the data still
-/// satisfies the request if it is dirtied in a later tick.
-pub(crate) fn as_of_now(tick: &StateTick) -> DirtyState {
-	DirtyState::Dirty { tick: tick.current_tick() + 1 }
 }

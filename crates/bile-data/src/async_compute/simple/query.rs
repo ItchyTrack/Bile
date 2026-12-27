@@ -7,10 +7,7 @@ use small_map::FxSmallMap;
 use smallvec::SmallVec;
 
 use crate::{
-	DataType, DirtyState, ParamId,
-	dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam},
-	id::IdMap,
-	simple::api as simple_api,
+	DataType, DirtyState, ParamId, dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam}, id::IdMap, setup::DirtiedTick, simple::api as simple_api,
 };
 use super::super::query_source::{CompletedBatch, QuerySource, mark_query_source_registered, record_dirtied, release_hold_id};
 
@@ -21,7 +18,7 @@ pub struct Simple<DT: DataType>(PhantomData<fn() -> DT>);
 pub struct SimpleQuerySlot<DT: DataType> {
 	active: IdMap<ParamId, FxSmallMap<2, DirtyState, usize>>,
 	passed: CompletedBatch<ParamId, DT::Data>,
-	dirtied: FxHashMap<ParamId, u64>,
+	dirtied: FxHashMap<ParamId, DirtiedTick>,
 }
 
 impl<DT: DataType> Default for SimpleQuerySlot<DT> {
@@ -120,7 +117,7 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 	fn drain_dirtied<K: ?Sized + 'static>(
 		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
-		out: &mut FxHashMap<ParamId, u64>,
+		out: &mut FxHashMap<ParamId, DirtiedTick>,
 	) {
 		out.clear();
 		let (mut slots, _) = dyn_params.get::<SimpleSlotDynParam<DT>>();

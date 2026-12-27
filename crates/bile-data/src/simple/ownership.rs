@@ -19,7 +19,7 @@ use bevy_trait_query::{One, RegisterExt};
 use smallvec::SmallVec;
 use tracy_client::span;
 
-use crate::{DataType, ParamId, StateTick, dyn_system_params::DynSystemParams};
+use crate::{DataType, ParamId, StateTick, dyn_system_params::DynSystemParams, setup::DirtiedTick};
 use super::api::{DataFailer, FailArgs, FulfillerAPI, SimpleFulfillerAPI};
 
 // ============================ Owner ============================
@@ -49,17 +49,17 @@ pub trait OwnershipFulfillerAPI<DT: DataType>: FulfillerAPI<DT> {
 		&mut self,
 		ownership_params: &mut DynOwnershipFulfillerParams<DT>,
 		params: &[DT::Params],
-		tick: u64,
+		tick: DirtiedTick,
 	) -> SmallVec<[ParamId; 4]>;
 }
 
 /// [`OwnershipFulfillerAPI`] for nodes that do not need [`DynOwnershipFulfillerParams`].
 pub trait SimpleOwnershipFulfillerAPI<DT: DataType>: SimpleFulfillerAPI<DT> {
-	fn lose_ownership(&mut self, params: &[DT::Params], tick: u64) -> SmallVec<[ParamId; 4]>;
+	fn lose_ownership(&mut self, params: &[DT::Params], tick: DirtiedTick) -> SmallVec<[ParamId; 4]>;
 }
 
 impl<DT: DataType, T: SimpleOwnershipFulfillerAPI<DT>> OwnershipFulfillerAPI<DT> for T {
-	fn lose_ownership(&mut self, _ownership_params: &mut DynOwnershipFulfillerParams<DT>, params: &[DT::Params], tick: u64) -> SmallVec<[ParamId; 4]> {
+	fn lose_ownership(&mut self, _ownership_params: &mut DynOwnershipFulfillerParams<DT>, params: &[DT::Params], tick: DirtiedTick) -> SmallVec<[ParamId; 4]> {
 		SimpleOwnershipFulfillerAPI::lose_ownership(self, params, tick)
 	}
 }
@@ -86,7 +86,7 @@ impl<DT: DataType> OwnershipTaker<'_, '_, DT> {
 	/// The new `owner` must already accept requests for the data.
 	pub fn take(&mut self, owner: Entity, params: &[DT::Params]) {
 		let _zone = span!("simple::OwnershipTaker::take");
-		let tick = self.params.p2().current_tick() + 1;
+		let tick = self.params.p2().currently_clean_dirtied_tick();
 		let mut lost: SmallVec<[(Entity, SmallVec<[ParamId; 4]>); 4]> = SmallVec::new();
 		{
 			let (mut nodes, mut ownership_params) = self.params.p0();

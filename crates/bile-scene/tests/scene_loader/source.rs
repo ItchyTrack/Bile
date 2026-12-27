@@ -2,13 +2,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use bevy::prelude::*;
 use bile_data::{
-	DirtyState, ParamId, StateTick,
-	cancel_range::in_cancel_range,
-	simple::{
+	DirtyState, ParamId, StateTick, cancel_range::in_cancel_range, setup::DirtiedTick, simple::{
 		api::{self as simple_api, SimpleFulfillerAPI},
 		ownership::{OwnershipTaker, SimpleOwnershipFulfillerAPI},
-	},
-	streaming::{
+	}, streaming::{
 		api::{self as streaming_api, StreamId},
 		gather::{self, ProducingNodeAPI},
 	},
@@ -166,8 +163,8 @@ impl SimpleFulfillerAPI<SceneNodeData> for TestSource {
 }
 
 impl SimpleOwnershipFulfillerAPI<SceneNodeData> for TestSource {
-	fn lose_ownership(&mut self, params: &[SceneNodeId], tick: u64) -> SmallVec<[ParamId; 4]> {
-		let dirty_state = DirtyState::Dirty { tick };
+	fn lose_ownership(&mut self, params: &[SceneNodeId], tick: DirtiedTick) -> SmallVec<[ParamId; 4]> {
+		let dirty_state = DirtyState::Dirty(tick);
 		let mut requested = SmallVec::new();
 		for &id in params {
 			if !self.entries.contains_key(&id) || self.lost.contains_key(&id) { continue; }
@@ -217,7 +214,7 @@ pub fn dirty_test_data(
 	mut children: streaming_api::DataDirtier<SceneChildrenData>,
 	mut nodes: simple_api::DataDirtier<SceneNodeData>,
 ) {
-	let dirtied_tick = nodes.current_tick();
+	let dirtied_tick = nodes.dirtied_tick();
 	for (id, diff) in std::mem::take(&mut source.diffs) {
 		let Some(param_id) = source.readers.get(&id).and_then(|reader| reader.param_id) else { continue };
 		nodes.mark_dirty(&[simple_api::DirtyDataArgs { param_id, dirtied_tick, diff: diff.as_ref() }]);
@@ -304,7 +301,7 @@ pub fn take_back(
 	tick: Res<StateTick>,
 ) {
 	let ids = std::mem::take(&mut given_back.0);
-	let now = DirtyState::Dirty { tick: tick.current_tick() + 1 };
+	let now = DirtyState::Dirty(tick.currently_clean_dirtied_tick());
 	for &id in &ids {
 		let entity = params.p0().0.0;
 		let (param_id, _) = params.p1().request(entity, &[simple_api::StorageRequestArgs { params: &id, allowed_tick: now }])[0];
