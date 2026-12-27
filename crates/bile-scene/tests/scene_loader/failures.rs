@@ -9,8 +9,8 @@ use crate::{setup::*, source::TestSource};
 /// The source has nothing of the node anymore, also not what was requested before it was taken.
 fn fail(app: &mut App, id: SceneNodeId) {
 	let param_id = source(app).readers.remove(&id).and_then(|reader| reader.param_id);
-	let given = source(app).passing.extract_if(.., |given| given.id == id).next();
-	let param_id = param_id.or(given.map(|given| given.param_id)).unwrap();
+	let lost = source(app).passing.extract_if(.., |lost| lost.id == id).next();
+	let param_id = param_id.or(lost.map(|lost| lost.param_id)).unwrap();
 	let entity = app.world_mut().query_filtered::<Entity, With<TestSource>>().single(app.world()).unwrap();
 	app.world_mut().run_system_once(move |mut failer: simple_api::DataFailer<SceneNodeData>| {
 		failer.fail(entity, &[simple_api::FailArgs { param_id, oldest: None }]);

@@ -8,7 +8,7 @@ use bile_scene::{LoaderNodes, NodeBounds, SceneNodeId, SceneNodeIndex, UnloadedN
 use crate::{MainRendering, lod_camera::{LodCameraSettings, region_transform}};
 use super::generation::{ISLAND_DEPTH, ISLAND_RADIUS, ROCK_RADII, SceneryIds, SceneryNode, hash, rock_radius};
 
-/// The mesh of a [`SceneryNode`]. It stays the same when the node is edited, whichever source the node belongs to then.
+/// The mesh of a [`SceneryNode`]. Edits do not change it, also if another source owns the node after that.
 pub(super) struct SceneryMesh;
 
 impl DataType for SceneryMesh {
@@ -54,7 +54,7 @@ fn island_mesh() -> Mesh {
 	cone.mesh().resolution(12).build().rotated_by(Quat::from_rotation_x(PI)).translated_by(Vec3::Y * ISLAND_DEPTH as f32 / -2.0)
 }
 
-/// Only the nodes that are loaded for rendering get a mesh, other loaders can have them without it.
+/// Only nodes that are loaded for rendering get a mesh, not nodes that are only loaded for other loaders.
 pub(super) fn want_meshes(
 	mut commands: Commands,
 	index: Res<SceneNodeIndex>,

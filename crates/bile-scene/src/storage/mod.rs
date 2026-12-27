@@ -14,24 +14,25 @@ mod requests;
 
 use crate::{NodeBounds, SceneNodeData, SceneNodeEntry, SceneNodeId, UnloadedNode, loader::update_wants};
 
-/// The storage of [`SceneNodeData`]. Keeps the data of the nodes that are in the world only in the components of their
-/// entities, and other data in a column for the requesters, so it is never stored twice.
+/// The storage of [`SceneNodeData`]. The data of a loaded node is only stored in the components of its entity, so it is not
+/// stored twice. The data of other nodes is stored in the entries of the storage. So is new data of a loaded node until the
+/// entity shows it, the entity still has the old data then.
 ///
-/// What the [`SceneLoader`](crate::SceneLoader)s want is its own requests, it is their requester. At the end of the bile
-/// update it moves the data of that into the world. Anything else can request nodes without loading them into the world.
+/// The storage is itself the requester of the nodes that the [`SceneLoader`](crate::SceneLoader)s want, and loads these nodes
+/// into the world in [`Store`](BileDataSystemSet::Store). Nodes that only other requesters want are not loaded.
 #[derive(Resource)]
 pub struct SceneStorage {
-	entity: Entity, // the resource entity, the storage knows by it what the loaders want
+	entity: Entity, // the resource entity, is the requester of the nodes for the loaders
 	params: ParamIdAllocator<SceneNodeId>,
 	entries: IdMap<ParamId, Entry>,
-	moved: bool,       // the entities are updated at the end of the bile update
-	unsatisfied: bool, // the loaders may want other nodes, or data that is not up to date
+	needs_loading: bool,  // if load_nodes has to run
+	needs_requests: bool, // if cancel_unwanted and request_wanted have to run
 }
 
 #[derive(Default)]
 struct Entry {
-	node: Option<Entity>, // has the data or older data. The storage requests what has one
-	stored_data: Option<(Location, DirtyState, Entity)>, // None until a source passed the data
+	node: Option<Entity>, // if it is loaded. Shows older data if the location is a column
+	stored_data: Option<(Location, DirtyState, Entity)>, // None until a source passed data
 	requesters: FxSmallMap<2, Entity, (SmallVec<[DirtyState; 2]>, Option<DirtyState>)>,
 	fulfillers: FxSmallMap<2, Entity, SmallVec<[DirtyState; 2]>>,
 }
@@ -41,7 +42,7 @@ enum Location {
 	Node,
 }
 
-/// The components that the data of a node is kept in.
+/// The components that store the data of a node.
 pub(crate) type NodeQuery<'w, 's> = Query<'w, 's, (
 	&'static SceneNodeId,
 	&'static Transform,
@@ -70,24 +71,25 @@ impl SceneStorage {
 		self.entries.get(self.params.id(&id)?)
 	}
 
-	/// The newest data of a node that something requested. `Some(None)` if it was deleted, `None` if it is not known.
+	/// The stored data of a node, it can be dirty. `Some(None)` if the node was deleted, `None` if there is no data.
 	pub(crate) fn data(&self, id: SceneNodeId, nodes: &NodeQuery) -> Option<Option<SceneNodeEntry>> {
 		self.entry(id)?.data(nodes)
 	}
 
-	/// If the loaders want the node, so its data stays here. Every node that is in the world is wanted.
+	/// If the storage requests the node for the loaders. That is so for every node that is loaded.
 	pub(crate) fn is_wanted(&self, id: SceneNodeId) -> bool {
 		self.entry(id).is_some_and(|entry| entry.requesters.get(&self.entity).is_some())
 	}
 
-	/// A wanted node and its ancestors. `Some(None)` if one of them was deleted, `None` if one is not known.
+	/// The node and its ancestors, if they can be loaded. `Some(None)` if one of them was deleted. `None` if one is not wanted,
+	/// has no data, or can not be an ancestor.
 	pub(crate) fn with_ancestors(&self, id: SceneNodeId, nodes: &NodeQuery) -> Option<Option<Vec<SceneNodeId>>> {
 		let mut found = Vec::new();
 		let mut next = Some(id);
 		while let Some(id) = next {
-			if !self.is_wanted(id) { return None; } // something else can have it now, and cancel it any time
+			if !self.is_wanted(id) { return None; } // another requester can have it, but its data can be removed any time
 			let Some(entry) = self.data(id, nodes)? else { return Some(None) };
-			// Changes from different sources can make a loop for a moment, or a parent that is still unloaded
+			// Data from different sources can be from different ticks, so there can be a loop or an unloaded parent for a while
 			if found.contains(&id) || (entry.unloaded && !found.is_empty()) { return None; }
 			found.push(id);
 			next = entry.parent;
@@ -96,7 +98,7 @@ impl SceneStorage {
 	}
 }
 
-/// Reads the nodes from the [`SceneStorage`]. Only those that something requests are there.
+/// Reads nodes from the [`SceneStorage`]. It only has nodes that are requested.
 #[derive(SystemParam)]
 pub struct SceneNodes<'w, 's> {
 	storage: Res<'w, SceneStorage>,
@@ -127,8 +129,8 @@ impl AddSceneStorage for App {
 			entity: Entity::PLACEHOLDER,
 			params: ParamIdAllocator::default(),
 			entries: IdMap::default(),
-			moved: false,
-			unsatisfied: false,
+			needs_loading: false,
+			needs_requests: false,
 		});
 		let entity = self.world().resource_entity::<SceneStorage>().expect("It was just inserted");
 		self.world_mut().resource_mut::<SceneStorage>().entity = entity;

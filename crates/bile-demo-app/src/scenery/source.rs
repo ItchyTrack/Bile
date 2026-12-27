@@ -24,18 +24,18 @@ use super::{
 	ground::RockGround,
 };
 
-/// Generates the [`SceneryNode`]s, except for those that were given to another source.
+/// The source of the generated [`SceneryNode`]s, except for those that another source has taken.
 #[derive(Component)]
 pub(super) struct ScenerySource {
 	pub self_entity: Entity,
 	pub ground: RockGround,
-	given: HashMap<SceneNodeId, DirtyState>, // since when they belong to another source
+	lost: HashMap<SceneNodeId, DirtyState>, // the nodes that another source has taken, dirty from its first tick on
 	lists: IdMap<ParamId, NodesList>,
-	lists_changed: bool, // if there are other requests, what one of them splits is split for all of them
+	lists_changed: bool, // if the lists have to be updated, each request can split unloaded nodes for all others
 	children_lists: IdMap<ParamId, ChildrenList>,
 	pub readers: HashMap<SceneNodeId, Reader>,
 	readers_by_param: IdMap<ParamId, SceneNodeId>,
-	pub waiting: HashSet<SceneNodeId>, // the nodes with readers that wait
+	pub waiting: HashSet<SceneNodeId>, // the nodes with a reader that is waiting
 }
 
 /// A request for [`SceneNodesData`].
@@ -44,16 +44,16 @@ struct NodesList {
 	allowed_ticks: SmallVec<[DirtyState; 1]>, // what was not canceled
 	unanswered: SmallVec<[StreamId; 1]>,
 	listed: Option<HashSet<SceneNodeId>>, // None until the lists are updated
-	outdated: bool, // if a node was given away that one of the unloaded nodes was shown for
+	must_dirty: bool, // if the next dirty_lists has to dirty it without a diff
 }
 
-/// A request for [`SceneChildrenData`]. What is in a node never changes here.
+/// A request for [`SceneChildrenData`]. The children of a generated node never change.
 struct ChildrenList {
 	id: SceneNodeId,
 	node: SceneryNode,
 	allowed_ticks: SmallVec<[DirtyState; 1]>, // what was not canceled
 	unanswered: SmallVec<[StreamId; 1]>,
-	dirty_state: DirtyState, // of the answers, dirty since the node was given to another source
+	dirty_state: DirtyState, // to pass the children with. If the node was lost, dirty from the first tick of the new source on
 }
 
 /// The requests for the [`SceneNodeData`] of a node.
@@ -61,7 +61,7 @@ pub(super) struct Reader {
 	param_id: ParamId,
 	pub node: SceneryNode,
 	pub waiting: SmallVec<[DirtyState; 1]>,
-	used: bool, // the data that was passed, until everything is canceled
+	used: bool, // if data was passed and is not canceled, so it has to be dirtied
 }
 
 impl ScenerySource {
@@ -69,7 +69,7 @@ impl ScenerySource {
 		Self {
 			self_entity,
 			ground: RockGround::default(),
-			given: HashMap::new(),
+			lost: HashMap::new(),
 			lists: IdMap::default(),
 			lists_changed: false,
 			children_lists: IdMap::default(),
@@ -79,7 +79,7 @@ impl ScenerySource {
 		}
 	}
 
-	/// The rocks on the terrain that something reads.
+	/// The readers of rocks on the terrain, with the tiles that the rocks stand on.
 	pub(super) fn read_rocks(&self) -> impl Iterator<Item = (&Reader, TileKey)> {
 		self.readers.values().filter_map(|reader| match reader.node {
 			SceneryNode::Rock { cell, index } => Some((reader, rock_tile(cell, index))),
@@ -95,7 +95,7 @@ impl ProducingNodeAPI<SceneNodesData> for ScenerySource {
 		self.lists_changed = true;
 		for &streaming_api::RequestArgs { stream_id, param_id, params: request, allowed_tick } in requests {
 			let list = self.lists.get_or_insert_with(param_id, || {
-				NodesList { request, allowed_ticks: SmallVec::new(), unanswered: SmallVec::new(), listed: None, outdated: false }
+				NodesList { request, allowed_ticks: SmallVec::new(), unanswered: SmallVec::new(), listed: None, must_dirty: false }
 			});
 			if !list.allowed_ticks.contains(&allowed_tick) { list.allowed_ticks.push(allowed_tick); }
 			list.unanswered.push(stream_id);
@@ -127,7 +127,7 @@ impl streaming_api::FulfillerAPI<SceneChildrenData> for ScenerySource {
 	) -> SmallVec<[Option<f32>; 4]> {
 		let ids = fulfiller_params.get::<SceneryChildrenParams>();
 		requests.iter()
-			.map(|request| (ids.node(*request.params).is_some() && !self.given.contains_key(request.params)).then_some(1.0))
+			.map(|request| (ids.node(*request.params).is_some() && !self.lost.contains_key(request.params)).then_some(1.0))
 			.collect()
 	}
 
@@ -166,7 +166,7 @@ impl simple_api::FulfillerAPI<SceneNodeData> for ScenerySource {
 	fn cost(&self, fulfiller_params: &mut simple_api::DynFulfillerParams<SceneNodeData>, requests: &[simple_api::CostArgs<'_, SceneNodeData>]) -> SmallVec<[Option<f32>; 4]> {
 		let (_, ids) = fulfiller_params.get::<SceneryFulfillerParams>();
 		requests.iter()
-			.map(|request| (ids.node(*request.params).is_some() && !self.given.contains_key(request.params)).then_some(1.0))
+			.map(|request| (ids.node(*request.params).is_some() && !self.lost.contains_key(request.params)).then_some(1.0))
 			.collect()
 	}
 
@@ -186,7 +186,7 @@ impl simple_api::FulfillerAPI<SceneNodeData> for ScenerySource {
 		}
 	}
 
-	// What the rocks stood on is canceled in cancel_ground, also for those that were given away
+	// cancel_ground cancels the tiles that no rock needs anymore
 	fn cancel(&mut self, _: &mut simple_api::DynFulfillerParams<SceneNodeData>, cancels: &[simple_api::CancelArgs]) {
 		for &simple_api::CancelArgs { param_id, latest, oldest } in cancels {
 			let Some(&id) = self.readers_by_param.get(param_id) else { continue };
@@ -213,30 +213,31 @@ impl OwnershipFulfillerAPI<SceneNodeData> for ScenerySource {
 		&mut self,
 		ownership_params: &mut DynOwnershipFulfillerParams<SceneNodeData>,
 		params: &[SceneNodeId],
-		earliest: u64,
+		tick: u64,
 	) -> SmallVec<[ParamId; 4]> {
 		let ids = ownership_params.get::<SceneryOwnershipParams>();
-		let dirty_state = DirtyState::Dirty { tick: earliest };
-		let lost: HashMap<SceneNodeId, SceneryNode> = params.iter()
-			.filter(|id| !self.given.contains_key(id))
+		let dirty_state = DirtyState::Dirty { tick };
+		let newly_lost: HashMap<SceneNodeId, SceneryNode> = params.iter()
+			.filter(|id| !self.lost.contains_key(id))
 			.filter_map(|&id| Some((id, ids.node(id)?)))
 			.collect();
 		for (_, list) in self.children_lists.iter_mut() {
-			if lost.contains_key(&list.id) { list.dirty_state = dirty_state; }
+			if newly_lost.contains_key(&list.id) { list.dirty_state = dirty_state; }
 		}
-		// The new source goes on with what is listed
-		let nodes: HashSet<SceneryNode> = lost.values().copied().collect();
-		for (_, NodesList { listed, outdated, .. }) in self.lists.iter_mut() {
+		// The new source lists the lost nodes and their descendants from now on. An unloaded node that is listed in place of a lost
+		// node does not include it anymore.
+		let nodes: HashSet<SceneryNode> = newly_lost.values().copied().collect();
+		for (_, NodesList { listed, must_dirty, .. }) in self.lists.iter_mut() {
 			let Some(listed) = listed else { continue };
 			listed.retain(|&id| !ids.node(id).is_some_and(|node| node.with_ancestors().any(|node| nodes.contains(&node))));
 			let mut around = nodes.iter().flat_map(|node| node.with_ancestors());
-			*outdated |= around.any(|node| ids.by_node.get(&node).is_some_and(|id| listed.contains(id)));
-			self.lists_changed |= *outdated;
+			*must_dirty |= around.any(|node| ids.by_node.get(&node).is_some_and(|id| listed.contains(id)));
+			self.lists_changed |= *must_dirty;
 		}
 
 		let mut requested = SmallVec::new();
-		for id in lost.into_keys() {
-			self.given.insert(id, dirty_state);
+		for id in newly_lost.into_keys() {
+			self.lost.insert(id, dirty_state);
 			let Some(reader) = self.readers.get_mut(&id) else { continue };
 			let param_id = reader.param_id;
 			requested.push(param_id);
@@ -253,9 +254,9 @@ impl OwnershipFulfillerAPI<SceneNodeData> for ScenerySource {
 
 // ============================ Dirtying ============================
 
-/// Splits the unloaded nodes that are too large for any of the requests.
+/// The tree of nodes that all requests see. An unloaded node is split if it is too large for any of the requests.
 struct SceneryView<'a> {
-	given: &'a HashMap<SceneNodeId, DirtyState>,
+	lost: &'a HashMap<SceneNodeId, DirtyState>,
 	requests: Vec<SceneNodeRequest>,
 }
 
@@ -265,7 +266,7 @@ impl SceneryView<'_> {
 		let mut queue = vec![(SceneryNode::ROOT, Transform::IDENTITY)];
 		while let Some((node, parent_transform)) = queue.pop() {
 			let id = ids.id(node, allocator);
-			if self.given.contains_key(&id) { continue; }
+			if self.lost.contains_key(&id) { continue; }
 			let Some(entry) = node.entry(ids, allocator) else {
 				found.push(id);
 				continue;
@@ -295,13 +296,13 @@ pub(super) fn dirty_lists(
 	mut allocator: ResMut<SceneNodeAllocator>,
 	mut dirtier: gather::DataDirtier<SceneNodesData>,
 ) {
-	let ScenerySource { given, lists, lists_changed, .. } = &mut **source;
+	let ScenerySource { lost, lists, lists_changed, .. } = &mut **source;
 	if !std::mem::take(lists_changed) { return; }
-	let view = SceneryView { given, requests: lists.iter().map(|(_, list)| list.request).collect() };
+	let view = SceneryView { lost, requests: lists.iter().map(|(_, list)| list.request).collect() };
 	let mut diffs: Vec<(ParamId, Option<SceneNodesDiff>)> = Vec::new();
-	for (param_id, NodesList { request, listed, outdated, .. }) in lists.iter_mut() {
+	for (param_id, NodesList { request, listed, must_dirty, .. }) in lists.iter_mut() {
 		let found: HashSet<SceneNodeId> = view.find_nodes(*request, &mut ids, &mut allocator).into_iter().collect();
-		if std::mem::take(outdated) {
+		if std::mem::take(must_dirty) {
 			diffs.push((param_id, None));
 		} else if let Some(listed) = listed {
 			diffs.extend(found.difference(listed).map(|&id| (param_id, Some(SceneNodesDiff::Added(id)))));
@@ -375,7 +376,7 @@ pub(super) fn pass_nodes(
 	mut allocator: ResMut<SceneNodeAllocator>,
 	mut passer: simple_api::DataPasser<SceneNodeData>,
 ) {
-	let ScenerySource { self_entity, ground, given, readers, readers_by_param, waiting, .. } = &mut **source;
+	let ScenerySource { self_entity, ground, lost, readers, readers_by_param, waiting, .. } = &mut **source;
 	let mut passes = Vec::new();
 	waiting.retain(|id| {
 		let Some(reader) = readers.get_mut(id) else { return false };
@@ -387,15 +388,15 @@ pub(super) fn pass_nodes(
 			}
 			node => (node.entry(&mut ids, &mut allocator), DirtyState::UpToDate),
 		};
-		let given = given.get(id);
-		let dirty_state = given.map_or(dirty_state, |given| dirty_state.min(*given));
+		let lost = lost.get(id);
+		let dirty_state = lost.map_or(dirty_state, |lost| dirty_state.min(*lost));
 		let previous_len = reader.waiting.len();
 		reader.waiting.retain(|allowed_tick| *allowed_tick > dirty_state);
 		if reader.waiting.len() == previous_len { return previous_len > 0; }
-		reader.used = given.is_none();
+		reader.used = lost.is_none();
 		passes.push(simple_api::StoragePassDataArgs { param_id, dirty_state, data });
 		let is_waiting = !reader.waiting.is_empty();
-		if !is_waiting && given.is_some() {
+		if !is_waiting && lost.is_some() {
 			readers.remove(id);
 			readers_by_param.remove(param_id);
 		}

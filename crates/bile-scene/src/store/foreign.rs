@@ -10,25 +10,26 @@ use crate::{SceneChildrenData, SceneNodeData, SceneNodeId, SceneNodesDiff, sourc
 
 // ============================ Nodes ============================
 
-/// The requests of the store for nodes of other sources. The data is only in the [`SceneStorage`](crate::SceneStorage).
+/// The requests of the store for nodes of other sources. The data is not kept here, [`SceneNodes`](crate::SceneNodes) reads it from
+/// the storage.
 #[derive(Component, Default)]
 pub(super) struct ForeignNodes {
 	pub wanted: FxHashSet<SceneNodeId>,
-	pub changed: bool, // if the data of a node is different, set back by the store
-	pub failed: Vec<SceneNodeId>, // no other source has newer data of them, taken by the store
+	pub changed: bool, // if new data was passed, reset by apply_edits
+	pub failed: Vec<SceneNodeId>, // the requests for these nodes failed, cleared by apply_edits
 	requested: FxHashMap<SceneNodeId, ForeignNode>,
 	by_param: IdMap<ParamId, SceneNodeId>,
 }
 
 struct ForeignNode {
 	param_id: ParamId,
-	known: bool, // if it was passed
+	known: bool, // if data was passed
 	waiting: bool,
-	stale: bool,
+	stale: bool, // if it has to be requested again, once it is not waiting
 }
 
 impl ForeignNodes {
-	/// If the storage has the data, and the store is told when it changes.
+	/// If the data was passed, so the store gets notified when it is dirtied.
 	pub fn is_known(&self, id: SceneNodeId) -> bool {
 		self.requested.get(&id).is_some_and(|node| node.known)
 	}
@@ -61,7 +62,7 @@ impl SimpleRequesterAPI<SceneNodeData> for ForeignNodes {
 		for &FailArgs { param_id, .. } in fails {
 			let Some(&id) = self.by_param.get(param_id) else { continue };
 			let Some(node) = self.requested.get_mut(&id) else { continue };
-			(node.waiting, node.stale) = (false, true); // is requested again
+			(node.waiting, node.stale) = (false, true);
 			self.failed.push(id);
 		}
 	}
@@ -95,11 +96,11 @@ pub(super) fn request_foreign_nodes(store: Single<(Entity, &mut ForeignNodes)>, 
 
 // ============================ Children ============================
 
-/// The requests of the store for what is in the nodes of other sources.
+/// The requests of the store for the children of nodes. After it took a node, it still needs the request to dirty the children.
 #[derive(Component, Default)]
 pub(super) struct ForeignChildren {
 	pub wanted: FxHashSet<SceneNodeId>,
-	pub changed: bool, // if a node has other children, set back by the store
+	pub changed: bool, // if the children of a node changed, reset by apply_edits
 	requested: FxHashMap<SceneNodeId, RequestedChildren>,
 	by_param: IdMap<ParamId, SceneNodeId>,
 }
@@ -108,13 +109,13 @@ struct RequestedChildren {
 	param_id: ParamId,
 	stream_id: StreamId,
 	children: Option<Vec<SceneNodeId>>, // None if it is not known
-	incoming: Vec<SceneNodeId>, // are the children when the stream is finished
+	incoming: Vec<SceneNodeId>, // from the stream, replace `children` when it is finished and not stale
 	streaming: bool,
-	stale: bool,
+	stale: bool, // if it has to be requested again after the stream is finished
 }
 
 impl ForeignChildren {
-	/// `None` if it was not answered yet, or has to be answered again.
+	/// `None` if the children are not known, because there was no clean answer yet or they were dirtied without a diff.
 	pub fn get(&self, id: SceneNodeId) -> Option<&[SceneNodeId]> {
 		self.requested.get(&id)?.children.as_deref()
 	}
@@ -142,7 +143,7 @@ impl streaming_api::SimpleRequesterAPI<SceneChildrenData> for ForeignChildren {
 			let Some(node) = self.streaming(stream_id, param_id) else { continue };
 			node.streaming = false;
 			let incoming = std::mem::take(&mut node.incoming);
-			if node.stale { continue; } // is requested again
+			if node.stale { continue; }
 			node.children = Some(incoming);
 			self.changed = true;
 		}
@@ -151,7 +152,7 @@ impl streaming_api::SimpleRequesterAPI<SceneChildrenData> for ForeignChildren {
 	fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<'_, SceneChildrenData>]) {
 		for &streaming_api::DirtyDataArgs { param_id, diff, .. } in dirtied {
 			let Some(node) = self.by_param.get(param_id).and_then(|id| self.requested.get_mut(id)) else { continue };
-			node.stale |= node.streaming || diff.is_none(); // the stream can be from before or after the diff
+			node.stale |= node.streaming || diff.is_none(); // it is not known if the stream already includes the diff
 			let Some(children) = &mut node.children else { continue };
 			match diff {
 				Some(&SceneNodesDiff::Added(id)) => children.push(id),
@@ -171,7 +172,7 @@ pub(super) fn cancel_foreign_children(store: Single<(Entity, &mut ForeignChildre
 	let mut cancels = Vec::new();
 	requested.retain(|id, node| {
 		let is_wanted = wanted.contains(id);
-		// A stale one is requested again
+		// Stale ones are requested again in request_foreign_children
 		if !is_wanted || (node.stale && !node.streaming) {
 			by_param.remove(node.param_id);
 			cancels.push(streaming_api::CancelArgs { param_id: node.param_id, latest: DirtyState::UpToDate, oldest: None });

@@ -10,12 +10,12 @@ use bile_tiles::TileKey;
 use crate::heightmap::{Heightmap, Heights};
 use super::{generation::{SceneryNode, rock_tile}, source::ScenerySource};
 
-/// The [`Heightmap`] tiles that the live rocks stand on.
+/// The [`Heightmap`] tiles under the requested rocks.
 #[derive(Default)]
 pub(super) struct RockGround {
 	tiles: HashMap<TileKey, GroundTile>,
 	by_param: IdMap<ParamId, TileKey>,
-	pub dirtied: HashMap<TileKey, u64>, // since when, until the rocks are dirtied too
+	pub dirtied: HashMap<TileKey, u64>, // the dirtied tiles with their first dirtied tick, until dirty_rocks dirties the rocks on them
 }
 
 struct GroundTile {
@@ -38,7 +38,7 @@ impl SimpleRequesterAPI<Heightmap> for ScenerySource {
 			let RockGround { tiles, by_param, dirtied } = &mut self.ground;
 			let Some(&tile_key) = by_param.get(param_id) else { continue };
 			let Some(tile) = tiles.get_mut(&tile_key) else { continue };
-			tile.requested = None; // heights that are on their way can be from before this
+			tile.requested = None; // the requested heights can be older than this, so they do not count anymore
 			if let Some((_, dirty_state)) = &mut tile.heights { *dirty_state = (*dirty_state).min(DirtyState::Dirty { tick: dirtied_tick }); }
 			dirtied.entry(tile_key).and_modify(|tick| *tick = dirtied_tick.min(*tick)).or_insert(dirtied_tick);
 		}
@@ -48,7 +48,7 @@ impl SimpleRequesterAPI<Heightmap> for ScenerySource {
 		for &simple_api::FailArgs { param_id, .. } in fails {
 			let RockGround { tiles, by_param, .. } = &mut self.ground;
 			let Some(tile) = by_param.get(param_id).and_then(|tile_key| tiles.get_mut(tile_key)) else { continue };
-			tile.requested = None; // is requested again
+			tile.requested = None; // restart_stale_ground requests it again if a rock still waits for it
 		}
 	}
 }
@@ -90,7 +90,7 @@ pub(super) fn cancel_ground(mut source: Single<&mut ScenerySource>, mut requeste
 	if !cancels.is_empty() { requester.cancel(*self_entity, &cancels); }
 }
 
-/// Heights that got dirty before a waiting rock was passed are requested again.
+/// Requests heights again that were dirtied or failed, if a waiting rock needs them.
 pub(super) fn restart_stale_ground(mut source: Single<&mut ScenerySource>, mut requester: Requester<Heightmap>) {
 	let ScenerySource { self_entity, ground, readers, waiting, .. } = &mut **source;
 	for reader in waiting.iter().filter_map(|id| readers.get(id)) {

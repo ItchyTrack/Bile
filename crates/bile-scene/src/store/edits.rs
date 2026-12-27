@@ -2,18 +2,18 @@ use bevy::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{SceneNodeAllocator, SceneNodeEntry, SceneNodeId, SceneNodeRequest, SceneNodes};
-use super::{Edit, SceneStore, foreign::{ForeignChildren, ForeignNodes}, nodes::are_in, search::{ListedNodes, Needed, Search}};
+use super::{Edit, SceneStore, foreign::{ForeignChildren, ForeignNodes}, nodes::all_have_parent, search::{ListedNodes, Needed, Search}};
 
-/// If the nodes that an edit changes are stored.
+/// How far the preparation of an edit is.
 enum Preparation {
-	Unknown, // which nodes it changes
-	Waiting,
-	Missing(Vec<SceneNodeId>),
-	Done,
+	Unknown, // it is not known yet which nodes the edit changes
+	Waiting, // for data from other sources
+	Missing(Vec<SceneNodeId>), // these nodes can be taken now
+	Done, // the store owns all nodes that the edit changes
 	Impossible(&'static str),
 }
 
-/// The parents that the nodes have after the edits that were not applied yet.
+/// The new parents from edits that are not applied yet.
 type ChangedParents = FxHashMap<SceneNodeId, Option<SceneNodeId>>;
 
 impl SceneStore {
@@ -62,7 +62,8 @@ impl SceneStore {
 		}
 		if missing.is_empty() { return if waiting { Preparation::Waiting } else { Preparation::Done }; }
 
-		// Everything that the store lists from then on has to be known, or it would be missing for a moment
+		// The store has to list the taken nodes and their descendants right away. So before it takes the nodes, it has to know their
+		// children, and all descendants that the current requests list
 		for &(id, _) in &missing {
 			needed.children.insert(id);
 			let Some(children) = children.get(id) else {
@@ -70,11 +71,11 @@ impl SceneStore {
 				continue;
 			};
 			needed.nodes.extend(children);
-			waiting |= !are_in(scene, children, id);
+			waiting |= !all_have_parent(scene, children, id);
 		}
 		let requests: Vec<SceneNodeRequest> = self.lists.iter().map(|(_, list)| list.request).collect();
 		for &(id, entry) in &missing {
-			let Some(parent_transform) = self.world_transform(entry.parent) else { continue }; // found from the parent, which is missing too
+			let Some(parent_transform) = self.world_transform(entry.parent) else { continue }; // an ancestor is missing too, the search from there includes it
 			for &request in &requests {
 				let mut search = Search {
 					store: self, scene, foreign, children, all_requests: &requests, request, listed_groups: &FxHashSet::default(), needed: &mut *needed,
@@ -105,7 +106,7 @@ pub(super) fn apply_edits(
 
 	let mut needed = Needed::default();
 	let mut changed_parents = ChangedParents::default();
-	let mut waiting: Option<FxHashSet<SceneNodeId>> = Some(FxHashSet::default()); // what the edits that wait change, None if not known
+	let mut waiting: Option<FxHashSet<SceneNodeId>> = Some(FxHashSet::default()); // the nodes that the waiting edits change, None if not known
 	for (id, edit) in std::mem::take(&mut store.edits) {
 		let mut changes = FxHashSet::default();
 		let preparation = store.prepare(&mut needed, &scene, &foreign, &children, &changed_parents, &mut changes, (id, edit));

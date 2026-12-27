@@ -5,13 +5,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{SceneNodeAllocator, SceneNodeDiff, SceneNodeEntry, SceneNodeId};
 use super::Diffs;
 
-/// Groups the nodes that have the same parent by where they are, in a loose octree for each parent. Every group has an id,
-/// so that it can be shown as one unloaded node instead of the nodes in it.
+/// Groups nodes with the same parent by their position, in a loose octree for each parent. Every group has a node id, so that
+/// it can be listed as one unloaded node in place of the nodes in it.
 #[derive(Default)]
 pub(crate) struct NodeGroups {
 	groups: FxHashMap<GroupKey, Group>,
 	keys: FxHashMap<SceneNodeId, GroupKey>,
-	places: FxHashMap<SceneNodeId, Place>, // of the nodes
+	places: FxHashMap<SceneNodeId, Place>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -25,14 +25,14 @@ struct Place {
 pub(crate) struct GroupKey {
 	pub parent: Option<SceneNodeId>,
 	level: u8,
-	cell: IVec3, // the nodes have their center in it, and are not larger than it
+	cell: IVec3, // contains the centers of the nodes, which are not larger than the cell
 }
 
 pub(crate) struct Group {
 	pub id: SceneNodeId,
-	/// Of everything in it, relative to the parent.
+	/// The bounds of all nodes in the group and in smaller groups, relative to the parent.
 	pub bounds: NonZeroRegion,
-	/// Without those in smaller groups.
+	/// Does not include the nodes in smaller groups.
 	pub nodes: FxHashSet<SceneNodeId>,
 }
 
@@ -60,7 +60,7 @@ fn corners(min: IVec3) -> impl Iterator<Item = IVec3> {
 }
 
 impl NodeGroups {
-	/// The largest groups of what is in the parent.
+	/// The largest groups of the children of the parent.
 	pub fn largest(&self, parent: Option<SceneNodeId>) -> impl Iterator<Item = GroupKey> {
 		corners(IVec3::NEG_ONE).map(move |cell| GroupKey { parent, level: GroupKey::TOP_LEVEL, cell }).filter(|key| self.groups.contains_key(key))
 	}
@@ -82,7 +82,7 @@ impl NodeGroups {
 		self.places.get(&id).map(|place| place.key.parent)
 	}
 
-	/// The groups that the node is in, from the smallest.
+	/// The groups that the node is in, from the smallest to the largest.
 	pub fn around(&self, id: SceneNodeId) -> impl Iterator<Item = GroupKey> {
 		std::iter::successors(self.places.get(&id).map(|place| place.key), |key| key.larger())
 	}
@@ -97,12 +97,12 @@ impl NodeGroups {
 		children
 	}
 
-	/// Of everything in the parent.
+	/// The bounds of all children of the parent.
 	pub fn bounds(&self, parent: SceneNodeId) -> Option<NonZeroRegion> {
 		self.largest(Some(parent)).map(|key| self.group(key).bounds).reduce(NonZeroRegion::union)
 	}
 
-	/// The node, if there is only an unloaded one in the group. It does not need another unloaded node instead of it.
+	/// The only node in the group, if it is unloaded. It can be listed itself, the group is not needed as another unloaded node.
 	pub fn only_unloaded(&self, mut key: GroupKey) -> Option<SceneNodeId> {
 		loop {
 			let mut smaller = self.smaller(key);
@@ -115,7 +115,7 @@ impl NodeGroups {
 		}
 	}
 
-	/// Adds the node to its parent, or moves it.
+	/// Adds the node to the groups of its parent, or moves it there.
 	pub fn place(&mut self, id: SceneNodeId, entry: &SceneNodeEntry, diffs: &mut Diffs, allocator: &mut SceneNodeAllocator) {
 		let bounds = entry.bounds_in_parent();
 		let place = Place { key: GroupKey::new(entry.parent, bounds), bounds, unloaded: entry.unloaded };
@@ -125,20 +125,20 @@ impl NodeGroups {
 			.or_insert_with(|| Group { id: allocator.alloc(), bounds, nodes: FxHashSet::default() })
 			.nodes.insert(id);
 		self.update(place.key, diffs, allocator);
-		// Only now, so that the groups it stays in keep their ids
-		if let Some(previous) = previous && previous.key != place.key { self.take(id, previous.key, diffs, allocator); }
+		// After it was added to the new group, so that the larger groups that contain both are not removed in between
+		if let Some(previous) = previous && previous.key != place.key { self.remove_from_group(id, previous.key, diffs, allocator); }
 	}
 
 	pub fn remove(&mut self, id: SceneNodeId, diffs: &mut Diffs, allocator: &mut SceneNodeAllocator) {
-		if let Some(place) = self.places.remove(&id) { self.take(id, place.key, diffs, allocator); }
+		if let Some(place) = self.places.remove(&id) { self.remove_from_group(id, place.key, diffs, allocator); }
 	}
 
-	fn take(&mut self, id: SceneNodeId, key: GroupKey, diffs: &mut Diffs, allocator: &mut SceneNodeAllocator) {
+	fn remove_from_group(&mut self, id: SceneNodeId, key: GroupKey, diffs: &mut Diffs, allocator: &mut SceneNodeAllocator) {
 		if let Some(group) = self.groups.get_mut(&key) { group.nodes.remove(&id); }
 		self.update(key, diffs, allocator);
 	}
 
-	/// Fits the group and the larger ones around it to what is in them.
+	/// Updates the bounds of the group and of the larger groups around it. Removes those that are empty.
 	fn update(&mut self, key: GroupKey, diffs: &mut Diffs, allocator: &mut SceneNodeAllocator) {
 		for key in std::iter::successors(Some(key), |key| key.larger()) {
 			let nodes = self.groups.get(&key).into_iter().flat_map(|group| &group.nodes).map(|id| self.places[id].bounds);

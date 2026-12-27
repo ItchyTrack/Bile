@@ -1,7 +1,7 @@
 //! Rocks on the terrain and floating islands, as an example of a source of scene nodes.
 //!
 //! - `generation` has the nodes of the generated world, and where they are.
-//! - `source` passes them to the scene, except for those that were edited. They belong to the [`SceneStore`] then.
+//! - `source` is the source of these nodes, until they are edited and the [`SceneStore`] takes them.
 //! - `ground` requests the heights that the rocks stand on.
 //! - `rendering` gives the loaded nodes their meshes.
 //! - `camera` loads what is around the camera, and edits what it looks at.

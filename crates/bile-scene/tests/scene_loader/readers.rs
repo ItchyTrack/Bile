@@ -39,7 +39,7 @@ pub struct ListReader {
 	listed: HashSet<SceneNodeId>,
 	pub ever_listed: HashSet<SceneNodeId>,
 	dirtied: usize,
-	outdated: bool, // if it has to be requested again
+	stale: bool, // if it has to be requested again
 }
 
 impl streaming_api::SimpleRequesterAPI<SceneNodesData> for ListReader {
@@ -47,7 +47,7 @@ impl streaming_api::SimpleRequesterAPI<SceneNodesData> for ListReader {
 		for push in pushes.drain(..) {
 			self.listed.insert(push.data);
 			self.ever_listed.insert(push.data);
-			self.outdated |= push.dirty_state != DirtyState::UpToDate;
+			self.stale |= push.dirty_state != DirtyState::UpToDate;
 		}
 	}
 	fn finish(&mut self, _: &[streaming_api::FinishArgs]) {}
@@ -60,7 +60,7 @@ impl streaming_api::SimpleRequesterAPI<SceneNodesData> for ListReader {
 					self.ever_listed.insert(id);
 				}
 				Some(SceneNodesDiff::Removed(id)) => { self.listed.remove(id); }
-				None => self.outdated = true,
+				None => self.stale = true,
 			}
 		}
 	}
@@ -77,10 +77,10 @@ pub fn read_list(app: &mut App, request: Request) -> Entity {
 
 /// What is listed, how often it was dirtied, and if it has to be requested again.
 pub fn list_result(app: &App, reader: Entity) -> (Vec<SceneNodeId>, usize, bool) {
-	let ListReader { listed, dirtied, outdated, .. } = app.world().get(reader).unwrap();
+	let ListReader { listed, dirtied, stale, .. } = app.world().get(reader).unwrap();
 	let mut listed: Vec<_> = listed.iter().copied().collect();
 	listed.sort();
-	(listed, *dirtied, *outdated)
+	(listed, *dirtied, *stale)
 }
 
 // ============================ Children ============================

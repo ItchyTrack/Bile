@@ -58,12 +58,13 @@ impl Entry {
 		}
 	}
 
-	/// Those that wait for this data, or for newer data from one of them.
+	/// The requesters that wait for this data, directly or because they wait for newer data from a requester that does. When a
+	/// fulfiller of this data failed, they must not be asked for it instead, because they would wait for themselves.
 	fn waiting_for(&self, allowed_tick: DirtyState) -> SmallVec<[Entity; 2]> {
 		let mut found: SmallVec<[Entity; 2]> = SmallVec::new();
 		loop {
-			let is_owed = |w: &DirtyState| *w > allowed_tick && found.iter().any(|owing| self.fulfillers.get(owing).is_some_and(|passed_on| passed_on.contains(w)));
-			let is_next = |waiting: &[DirtyState]| waiting.iter().any(|w| *w == allowed_tick || is_owed(w));
+			let comes_from_found = |w: &DirtyState| *w > allowed_tick && found.iter().any(|fulfiller| self.fulfillers.get(fulfiller).is_some_and(|passed_on| passed_on.contains(w)));
+			let is_next = |waiting: &[DirtyState]| waiting.iter().any(|w| *w == allowed_tick || comes_from_found(w));
 			let next = self.requesters.iter().find(|(requester, (waiting, _))| !found.contains(requester) && is_next(waiting));
 			let Some((&next, _)) = next else { return found };
 			found.push(next);
@@ -76,8 +77,8 @@ impl Entry {
 }
 
 impl SceneStorage {
-	/// Requests from the best sources. If one `failed` then not from that, and not from what waits for that data itself. Returns
-	/// the indices of what none of them has.
+	/// Requests from the best fulfillers, and returns the indices of the requests that none can fulfill. If a fulfiller
+	/// `failed` then that one is not asked, and neither are the requesters that are [waiting for](Entry::waiting_for) the data.
 	pub(super) fn pass_on(
 		&mut self,
 		storage_params: &mut DynStorageRequesterParams<SceneNodeData>,
@@ -156,7 +157,7 @@ impl StorageRequesterAPI<SceneNodeData> for SceneStorage {
 }
 
 impl SceneStorage {
-	/// With `keep_used` only what the requester waits for is canceled, not the data that it already uses.
+	/// With `keep_used` only the waiting requests are canceled, and the requester goes on using the data that it has.
 	pub(super) fn cancel_requests(
 		&mut self,
 		storage_params: &mut DynStorageRequesterParams<SceneNodeData>,
@@ -197,7 +198,8 @@ impl SceneStorage {
 }
 
 impl Entry {
-	/// Cancels what no other requester waits for anymore.
+	/// Cancels the requests to the fulfillers in this range that no requester waits for anymore. The source of the stored data
+	/// keeps the request for that data, because it has to dirty it.
 	fn cancel_unwaited(&mut self, param_id: ParamId, latest: DirtyState, oldest: Option<u64>, cancels: &mut SmallVec<[(Entity, CancelArgs); 8]>) {
 		let Self { requesters, fulfillers, stored_data, .. } = self;
 		let source = stored_data.as_ref().map(|&(_, dirty_state, source)| (dirty_state, source));

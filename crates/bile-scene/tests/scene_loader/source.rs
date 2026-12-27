@@ -23,7 +23,7 @@ use crate::setup::{PLANET, WORLD};
 pub struct TestSource {
 	pub entries: HashMap<SceneNodeId, SceneNodeEntry>,
 	pub children: HashMap<SceneNodeId, Vec<SceneNodeId>>,
-	pub given: HashMap<SceneNodeId, DirtyState>, // since when they belong to another source
+	pub lost: HashMap<SceneNodeId, DirtyState>, // since when they belong to another source
 	pub passing: Vec<TestGiven>,
 	pub awaited: HashMap<SceneNodeId, DirtyState>, // taken, but the previous source did not pass them yet
 	pub own_requests: HashMap<ParamId, SceneNodeId>, // for what it takes
@@ -36,7 +36,7 @@ pub struct TestSource {
 	pub diffs: Vec<(SceneNodeId, Option<SceneNodeDiff>)>,
 }
 
-/// A given node that is still passed for the requests from before that.
+/// A lost node that is still passed for the requests from before that.
 pub struct TestGiven {
 	pub id: SceneNodeId,
 	pub param_id: ParamId,
@@ -50,8 +50,8 @@ pub struct TestList<T> {
 	pub params: T,
 	pub unanswered: Vec<StreamId>,
 	pub listed: Option<HashSet<SceneNodeId>>,
-	pub outdated: bool,
-	pub given: Option<(SceneNodeId, DirtyState)>, // while a stream was not answered
+	pub must_dirty: bool,
+	pub lost: Option<(SceneNodeId, DirtyState)>, // while a stream was not answered
 }
 
 #[derive(Default)]
@@ -72,7 +72,7 @@ impl TestSource {
 
 	/// Goes on with what the other source has listed. It knows the scene, other sources have to request what is in the node.
 	fn take(&mut self, id: SceneNodeId, entry: SceneNodeEntry, awaited: DirtyState) {
-		self.given.remove(&id);
+		self.lost.remove(&id);
 		self.awaited.insert(id, awaited);
 		self.entries.insert(id, entry);
 		for list in self.children_lists.values_mut().filter(|list| list.params == id) { list.listed = None; }
@@ -86,12 +86,12 @@ impl TestSource {
 
 	/// Also a node that was deleted, while something reads it.
 	fn has(&self, id: SceneNodeId) -> bool {
-		(self.entries.contains_key(&id) || self.readers.contains_key(&id)) && !self.given.contains_key(&id)
+		(self.entries.contains_key(&id) || self.readers.contains_key(&id)) && !self.lost.contains_key(&id)
 	}
 
 	fn find_nodes(&self, request: SceneNodeRequest, all_requests: &[SceneNodeRequest]) -> Vec<SceneNodeId> {
 		let mut found = Vec::new();
-		let mut queue: Vec<_> = [*WORLD, *PLANET].into_iter().filter(|id| !self.given.contains_key(id)).map(|id| (id, Transform::IDENTITY)).collect();
+		let mut queue: Vec<_> = [*WORLD, *PLANET].into_iter().filter(|id| !self.lost.contains_key(id)).map(|id| (id, Transform::IDENTITY)).collect();
 		while let Some((id, parent_transform)) = queue.pop() {
 			let entry = self.entries[&id];
 			let world_transform = parent_transform * entry.transform;
@@ -100,7 +100,7 @@ impl TestSource {
 				&& all_requests.iter().any(|request| request.max_size < entry.bounds.size().max_element() && request.overlaps(&world_transform, entry.bounds));
 			if !is_split { found.push(id); }
 			if entry.unloaded && !is_split { continue; }
-			queue.extend(self.children(id).filter(|child| !self.given.contains_key(child)).map(|child| (child, if entry.unloaded { parent_transform } else { world_transform })));
+			queue.extend(self.children(id).filter(|child| !self.lost.contains_key(child)).map(|child| (child, if entry.unloaded { parent_transform } else { world_transform })));
 		}
 		found
 	}
@@ -114,7 +114,7 @@ impl TestSource {
 impl ProducingNodeAPI<SceneNodesData> for TestSource {
 	fn request(&mut self, requests: &[streaming_api::RequestArgs<SceneNodesData>]) {
 		for request in requests {
-			let list = self.lists.entry(request.param_id).or_insert_with(|| TestList { params: request.params, unanswered: Vec::new(), listed: None, outdated: false, given: None });
+			let list = self.lists.entry(request.param_id).or_insert_with(|| TestList { params: request.params, unanswered: Vec::new(), listed: None, must_dirty: false, lost: None });
 			list.unanswered.push(request.stream_id);
 		}
 	}
@@ -133,7 +133,7 @@ impl streaming_api::FulfillerAPI<SceneChildrenData> for TestSource {
 	}
 	fn request(&mut self, _: &mut streaming_api::DynFulfillerParams<SceneChildrenData>, requests: &mut Vec<streaming_api::RequestArgs<SceneChildrenData>>) {
 		for request in requests.drain(..) {
-			let list = self.children_lists.entry(request.param_id).or_insert_with(|| TestList { params: request.params, unanswered: Vec::new(), listed: None, outdated: false, given: None });
+			let list = self.children_lists.entry(request.param_id).or_insert_with(|| TestList { params: request.params, unanswered: Vec::new(), listed: None, must_dirty: false, lost: None });
 			list.unanswered.push(request.stream_id);
 		}
 	}
@@ -166,18 +166,18 @@ impl SimpleFulfillerAPI<SceneNodeData> for TestSource {
 }
 
 impl SimpleOwnershipFulfillerAPI<SceneNodeData> for TestSource {
-	fn lose_ownership(&mut self, params: &[SceneNodeId], earliest: u64) -> SmallVec<[ParamId; 4]> {
-		let dirty_state = DirtyState::Dirty { tick: earliest };
+	fn lose_ownership(&mut self, params: &[SceneNodeId], tick: u64) -> SmallVec<[ParamId; 4]> {
+		let dirty_state = DirtyState::Dirty { tick };
 		let mut requested = SmallVec::new();
 		for &id in params {
-			if !self.entries.contains_key(&id) || self.given.contains_key(&id) { continue; }
-			self.given.insert(id, dirty_state);
+			if !self.entries.contains_key(&id) || self.lost.contains_key(&id) { continue; }
+			self.lost.insert(id, dirty_state);
 			for (param_id, mut list) in std::mem::take(&mut self.lists) {
 				if let Some(listed) = &mut list.listed {
 					listed.retain(|&listed| !self.is_in(listed, id));
-					list.outdated |= listed.iter().any(|&listed| self.entries[&listed].unloaded && self.is_in(id, listed));
+					list.must_dirty |= listed.iter().any(|&listed| self.entries[&listed].unloaded && self.is_in(id, listed));
 				}
-				if !list.unanswered.is_empty() { list.given = Some((id, dirty_state)); }
+				if !list.unanswered.is_empty() { list.lost = Some((id, dirty_state)); }
 				self.lists.insert(param_id, list);
 			}
 			let awaited = self.awaited.remove(&id);
@@ -200,8 +200,8 @@ pub fn receive_taken(mut source: Single<&mut TestSource>, scene: SceneNodes) {
 			awaited.remove(&id);
 			entries.insert(id, entry);
 		}
-		for given in passing.iter_mut().filter(|given| given.id == id) {
-			if given.awaited.take_if(|awaited| is_passed(awaited)).is_some() { given.entry = Some(entry); }
+		for lost in passing.iter_mut().filter(|lost| lost.id == id) {
+			if lost.awaited.take_if(|awaited| is_passed(awaited)).is_some() { lost.entry = Some(entry); }
 		}
 	}
 }
@@ -227,7 +227,7 @@ pub fn dirty_test_data(
 	let requests: Vec<_> = source.lists.values().map(|list| list.params).collect();
 	for (param_id, mut list) in std::mem::take(&mut source.lists) {
 		let found: HashSet<_> = source.find_nodes(list.params, &requests).into_iter().collect();
-		if std::mem::take(&mut list.outdated) {
+		if std::mem::take(&mut list.must_dirty) {
 			diffs.push((param_id, None));
 		} else if let Some(listed) = &list.listed {
 			diffs.extend(list_diffs(param_id, listed, &found));
@@ -239,7 +239,7 @@ pub fn dirty_test_data(
 
 	let mut diffs = Vec::new();
 	for (param_id, mut list) in std::mem::take(&mut source.children_lists) {
-		if !source.given.contains_key(&list.params) || list.listed.is_none() {
+		if !source.lost.contains_key(&list.params) || list.listed.is_none() {
 			let found: HashSet<_> = source.children(list.params).collect();
 			if let Some(listed) = &list.listed { diffs.extend(list_diffs(param_id, listed, &found)); }
 			list.listed = Some(found);
@@ -259,9 +259,9 @@ pub fn pass_test_data(
 	let source = &mut *source;
 	for list in source.lists.values_mut().filter(|_| !source.slow_lists) {
 		let Some(listed) = &list.listed else { continue };
-		let given = list.given.take();
+		let lost = list.lost.take();
 		for stream_id in list.unanswered.drain(..) {
-			lists.push(entity, &mut given.map(|(data, dirty_state)| streaming_api::StoragePushArgs { stream_id, dirty_state, data }).into_iter().collect());
+			lists.push(entity, &mut lost.map(|(data, dirty_state)| streaming_api::StoragePushArgs { stream_id, dirty_state, data }).into_iter().collect());
 			let pushes = listed.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: DirtyState::UpToDate, data });
 			lists.push(entity, &mut pushes.collect());
 			lists.finish(entity, &[stream_id]);
@@ -269,14 +269,14 @@ pub fn pass_test_data(
 	}
 	for list in source.children_lists.values_mut().filter(|_| !source.slow_children) {
 		let Some(listed) = &list.listed else { continue };
-		let dirty_state = source.given.get(&list.params).copied().unwrap_or(DirtyState::UpToDate);
+		let dirty_state = source.lost.get(&list.params).copied().unwrap_or(DirtyState::UpToDate);
 		for stream_id in list.unanswered.drain(..) {
 			let pushes = listed.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state, data });
 			children.push(&mut pushes.collect());
 			children.finish(&[stream_id]);
 		}
 	}
-	let mut passes: Vec<_> = source.passing.extract_if(.., |given| given.awaited.is_none() && !source.slow.contains(&given.id))
+	let mut passes: Vec<_> = source.passing.extract_if(.., |lost| lost.awaited.is_none() && !source.slow.contains(&lost.id))
 		.map(|TestGiven { param_id, entry, dirty_state, .. }| simple_api::StoragePassDataArgs { param_id, dirty_state, data: entry })
 		.collect();
 	for (id, reader) in &mut source.readers {
@@ -321,7 +321,7 @@ pub fn cancel_received(mut params: ParamSet<(Single<(Entity, &mut TestSource)>, 
 	let (entity, mut source) = params.p0().into_inner();
 	let TestSource { own_requests, awaited, passing, .. } = &mut *source;
 	let cancels: Vec<_> = own_requests
-		.extract_if(|_, id| !awaited.contains_key(id) && !passing.iter().any(|given| given.id == *id && given.awaited.is_some()))
+		.extract_if(|_, id| !awaited.contains_key(id) && !passing.iter().any(|lost| lost.id == *id && lost.awaited.is_some()))
 		.map(|(param_id, _)| simple_api::CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None })
 		.collect();
 	params.p1().cancel(entity, &cancels);

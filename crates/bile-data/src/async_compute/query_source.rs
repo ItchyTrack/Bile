@@ -322,7 +322,7 @@ impl<P: Eq + Hash + Clone, Out: Eq + Hash + Clone> SingleDepTracker<P, Out> {
 	}
 }
 
-/// Records the first tick that each parameter was dirtied at in a slot's buffer.
+/// Records the first dirtied tick per dirtied parameter in a slot's buffer.
 pub fn record_dirtied<P: Eq + Hash + Clone>(
 	dirtied: &mut FxHashMap<P, u64>,
 	params: &P,

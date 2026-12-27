@@ -34,12 +34,13 @@ impl<DT: DataType> Default for Entry<DT> {
 }
 
 impl<DT: DataType> Entry<DT> {
-	/// Those that wait for this data, or for newer data from one of them.
+	/// The requesters that wait for this data, directly or because they wait for newer data from a requester that does. When a
+	/// fulfiller of this data failed, they must not be asked for it instead, because they would wait for themselves.
 	fn waiting_for(&self, allowed_tick: DirtyState) -> SmallVec<[Entity; 2]> {
 		let mut found: SmallVec<[Entity; 2]> = SmallVec::new();
 		loop {
-			let is_owed = |w: &DirtyState| *w > allowed_tick && found.iter().any(|owing| self.fulfillers.get(owing).is_some_and(|passed_on| passed_on.contains(w)));
-			let is_next = |waiting: &[DirtyState]| waiting.iter().any(|w| *w == allowed_tick || is_owed(w));
+			let comes_from_found = |w: &DirtyState| *w > allowed_tick && found.iter().any(|fulfiller| self.fulfillers.get(fulfiller).is_some_and(|passed_on| passed_on.contains(w)));
+			let is_next = |waiting: &[DirtyState]| waiting.iter().any(|w| *w == allowed_tick || comes_from_found(w));
 			let next = self.requesters.iter().find(|(requester, (waiting, _))| !found.contains(requester) && is_next(waiting));
 			let Some((&next, _)) = next else { return found };
 			found.push(next);
@@ -90,8 +91,8 @@ impl<DT: DataType> Storage<DT> {
 		Some((*dirty_state, data.clone()))
 	}
 
-	/// Requests from the best fulfillers. If one `failed` then not from that, and not from what waits for that data itself.
-	/// Returns the indices of what none can fulfill.
+	/// Requests from the best fulfillers, and returns the indices of the requests that none can fulfill. If a fulfiller
+	/// `failed` then that one is not asked, and neither are the requesters that are [waiting for](Entry::waiting_for) the data.
 	fn pass_on(
 		&mut self,
 		storage_params: &mut DynStorageRequesterParams<DT>,
@@ -247,7 +248,7 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 }
 
 impl<DT: DataType> Storage<DT> {
-	/// With `keep_used` only what the requester waits for is canceled, not the data that it already uses.
+	/// With `keep_used` only the waiting requests are canceled, and the requester goes on using the data that it has.
 	fn cancel_requests(
 		&mut self,
 		storage_params: &mut DynStorageRequesterParams<DT>,
@@ -300,7 +301,7 @@ impl<DT: DataType> Storage<DT> {
 					!passed_on.is_empty() || source.is_some_and(|(_, s)| s == fulfiller)
 				});
 			}
-			// Applied diffs are also for those that wait for older data
+			// The result of the diffs is also passed to requesters that wait for older data
 			self.diffs.cancel(param_id, |wanted| in_cancel_range(*wanted, latest, oldest) && !requesters.iter().any(|(_, (waiting, _))| waiting.iter().any(|w| w <= wanted)));
 		}
 		if !cancel_grouped.is_empty() {
@@ -441,7 +442,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 			let params = self.params.get(param_id).expect("param_id must be allocated");
 			let mut seen: FxSmallSet<2, DirtyState> = FxSmallSet::default();
 			for &allowed_tick in entry.requesters.iter().flat_map(|(_, (waiting, _))| waiting) {
-				// The data is still dirty after the diffs are applied to it
+				// The data stays dirty from `dirtied_tick` on, so diffs that are being applied only help if that is fresh enough
 				let in_flight = entry.fulfillers.iter().any(|(_, passed_on)| passed_on.contains(&allowed_tick))
 					|| self.diffs.is_in_flight(param_id, allowed_tick) && dirtied_tick.is_none_or(|tick| DirtyState::Dirty { tick } >= allowed_tick);
 				if args.fails(allowed_tick) && !in_flight && seen.insert(allowed_tick) {
@@ -452,7 +453,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 		if !dirtied.is_empty() { self.dirty_data(&mut storage_params.p1(), &dirtied); }
 		if waited.is_empty() { return; }
 
-		// Newest first, so that what waits for the newer data now is not asked for the older data that this can depend on
+		// Newest first, because `waiting_for` has to know who was asked for the newer data when the older data is requested
 		waited.sort_by_key(|(.., allowed_tick)| std::cmp::Reverse(*allowed_tick));
 		let mut unfulfilled: SmallVec<[(FailArgs, DirtyState); 8]> = SmallVec::new();
 		for chunk in waited.chunk_by(|a, b| a.2 == b.2) {

@@ -198,7 +198,7 @@ pub fn give_back(app: &mut App, id: SceneNodeId) {
 
 /// If only the nodes were ever taken from the source.
 pub fn assert_given(app: &mut App, ids: &[SceneNodeId]) {
-	assert_eq!(source(app).given.keys().copied().collect::<HashSet<_>>(), ids.iter().copied().collect());
+	assert_eq!(source(app).lost.keys().copied().collect::<HashSet<_>>(), ids.iter().copied().collect());
 }
 
 /// The door was in the house, now the house is in the door. Neither of them is passed. The house is listed in an unloaded node

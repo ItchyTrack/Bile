@@ -14,17 +14,17 @@ use crate::{
 	storage::{AddSceneStorage, NodeQuery},
 };
 
-/// Keeps nodes loaded in the world, and their ancestors. All the loaders together load each node once.
+/// Keeps nodes and their ancestors loaded in the world. A node that several loaders want is only loaded once.
 #[derive(Component, Clone, Debug, Default)]
 #[require(LoaderRequests, LoaderWants, LoaderNodes)]
 pub struct SceneLoader {
-	/// Loads what is there.
+	/// Loads the nodes that the sources list for these requests.
 	pub requests: Vec<SceneNodeRequest>,
-	/// Loads these wherever they are. They have to be in a source.
+	/// Loads these nodes wherever they are. A source has to own them.
 	pub nodes: Vec<SceneNodeId>,
 }
 
-/// The nodes that are loaded for a [`SceneLoader`]. What else the nodes need, like meshes, is wanted for these.
+/// The nodes that are loaded for a [`SceneLoader`]. Use this to load other data that the nodes need, like meshes.
 #[derive(Component, Clone, Debug, Default, PartialEq)]
 pub struct LoaderNodes(pub(crate) FxHashSet<SceneNodeId>);
 
@@ -38,12 +38,12 @@ impl LoaderNodes {
 	}
 }
 
-/// The nodes that the [`SceneStorage`] loads for a [`SceneLoader`] now, without their ancestors.
+/// The nodes that a [`SceneLoader`] currently wants from the [`SceneStorage`]. The storage also loads their ancestors.
 #[derive(Component, Default)]
 pub(crate) struct LoaderWants {
-	pub listed: FxHashSet<SceneNodeId>, // for the requests
-	pub nodes: Vec<SceneNodeId>, // wherever they are
-	pub incomplete: bool, // if a list is not known now, so other nodes can be listed too
+	pub listed: FxHashSet<SceneNodeId>, // for SceneLoader::requests
+	pub nodes: Vec<SceneNodeId>, // from SceneLoader::nodes
+	pub incomplete: bool, // if a list is not known, so nodes can be missing in `listed`
 }
 
 impl LoaderWants {
@@ -52,25 +52,26 @@ impl LoaderWants {
 	}
 }
 
-/// The requests of a [`SceneLoader`] to all the sources.
+/// The [`SceneNodesData`] requests of a [`SceneLoader`].
 ///
-/// A loader that moves has other requests all the time, so it only gets new ones when the ones before are answered.
+/// The requests of a moving loader change all the time. So that some of them get answered, the `next` requests only change after
+/// they were answered and became the `used` ones, or if the loader moved away from them.
 #[derive(Component, Default)]
 pub(crate) struct LoaderRequests {
 	used: Vec<SceneNodeRequest>,
-	next: Vec<SceneNodeRequest>, // replace the used ones when they are answered
-	requested: FxHashMap<SceneNodeRequest, RequestedNodes>, // the used and next ones
+	next: Vec<SceneNodeRequest>, // replace `used` when they are answered, and the nodes for `used` can be loaded or the loader moved away from them
+	requested: FxHashMap<SceneNodeRequest, RequestedNodes>, // for `used` and `next`
 	by_param: IdMap<ParamId, SceneNodeRequest>,
-	changed: bool, // if other nodes are listed
+	changed: bool, // if the listed nodes changed since the last update_wants
 }
 
 struct RequestedNodes {
 	param_id: ParamId,
 	stream_id: StreamId,
 	listed: Option<FxHashSet<SceneNodeId>>, // None if it is not known
-	incoming: FxHashSet<SceneNodeId>, // are listed when the stream is finished
+	incoming: FxHashSet<SceneNodeId>, // from the stream, replace `listed` when it is finished and not stale
 	streaming: bool,
-	stale: bool,
+	stale: bool, // if it has to be requested again after the stream is finished
 }
 
 impl LoaderRequests {
@@ -78,7 +79,7 @@ impl LoaderRequests {
 		self.requested.get_mut(self.by_param.get(param_id)?).filter(|nodes| nodes.streaming && nodes.stream_id == stream_id)
 	}
 
-	/// `None` if it was not answered yet, or has to be answered again.
+	/// `None` if the nodes are not known, because there was no clean answer yet or they were dirtied without a diff.
 	fn listed(&self, request: &SceneNodeRequest) -> Option<&FxHashSet<SceneNodeId>> {
 		self.requested.get(request)?.listed.as_ref()
 	}
@@ -106,7 +107,7 @@ impl SimpleRequesterAPI<SceneNodesData> for LoaderRequests {
 			let Some(nodes) = self.streaming(stream_id, param_id) else { continue };
 			nodes.streaming = false;
 			let incoming = std::mem::take(&mut nodes.incoming);
-			if nodes.stale { continue; } // is requested again, until then it has the old ones with the diffs
+			if nodes.stale { continue; } // It is requested again, until then `listed` stays as it is
 			nodes.listed = Some(incoming);
 			self.changed = true;
 		}
@@ -115,19 +116,19 @@ impl SimpleRequesterAPI<SceneNodesData> for LoaderRequests {
 	fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<'_, SceneNodesData>]) {
 		for &DirtyDataArgs { param_id, diff, .. } in dirtied {
 			let Some(nodes) = self.by_param.get(param_id).and_then(|request| self.requested.get_mut(request)) else { continue };
-			nodes.stale |= nodes.streaming || diff.is_none(); // the stream can be from before or after the diff
+			nodes.stale |= nodes.streaming || diff.is_none(); // it is not known if the stream already includes the diff
 			let Some(listed) = &mut nodes.listed else { continue };
 			match diff {
 				Some(&SceneNodesDiff::Added(id)) => { listed.insert(id); }
 				Some(SceneNodesDiff::Removed(id)) => { listed.remove(id); }
-				None => nodes.listed = None, // some of them might not be in any source anymore
+				None => nodes.listed = None, // some of the listed nodes might not have a source anymore
 			}
 			self.changed = true;
 		}
 	}
 }
 
-/// If the loader is somewhere else now, so nothing has to wait for the requests anymore.
+/// If the loader moved so far that none of the regions overlap anymore, so it does not have to wait for these requests.
 fn is_abandoned(requests: &[SceneNodeRequest], loader: &SceneLoader) -> bool {
 	!requests.iter().any(|request| loader.requests.iter().any(|wanted| wanted.region.intersects(request.region)))
 }
@@ -152,7 +153,8 @@ pub(crate) fn update_wants(
 		if !changed { continue; }
 		let LoaderWants { listed, nodes, incomplete } = &mut *wants;
 		*incomplete = !requests.is_known(&requests.used);
-		// What was listed before is still wanted then, but only what a source is known to have
+		// While a list is not known, the nodes from before are still wanted. Only those that are already requested, others might
+		// not have a source anymore.
 		listed.retain(|&id| *incomplete && storage.is_wanted(id));
 		listed.extend(requests.listed_for_used());
 		nodes.clone_from(&loader.nodes);
@@ -166,7 +168,7 @@ fn cancel_lists(mut loaders: Query<(Entity, &mut LoaderRequests)>, mut requester
 		let mut cancels = Vec::new();
 		requested.retain(|request, nodes| {
 			let is_wanted = used.contains(request) || next.contains(request);
-			// A stale one is requested again
+			// Stale ones are requested again in request_lists
 			if !is_wanted || (nodes.stale && !nodes.streaming) {
 				by_param.remove(nodes.param_id);
 				cancels.push(CancelArgs { param_id: nodes.param_id, latest: DirtyState::UpToDate, oldest: None });
@@ -205,7 +207,7 @@ fn unload_removed(remove: On<Remove<SceneLoader>>, mut commands: Commands, mut s
 	commands.entity(remove.entity).try_remove::<(LoaderRequests, LoaderWants, LoaderNodes)>();
 }
 
-// An observer can not have a requester itself, all the sources have to be registered before it is used
+// Not in the observer, because a requester can only be created after all the sources are registered
 fn cancel_removed(In((loader, cancels)): In<(Entity, Vec<CancelArgs>)>, mut requester: Requester<SceneNodesData>) {
 	requester.cancel(loader, &cancels);
 }

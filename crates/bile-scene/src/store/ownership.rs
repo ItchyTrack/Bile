@@ -11,11 +11,12 @@ use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
 use crate::{SceneNodeAllocator, SceneNodeData, SceneNodeEntry, SceneNodeId, SceneNodeRequest, SceneNodes, source::as_of_now};
-use super::{ChildrenList, GivenNode, SceneStore, foreign::{ForeignChildren, ForeignNodes}, nodes::are_in, search::{ListedNodes, Needed, Search}};
+use super::{ChildrenList, LostNode, SceneStore, foreign::{ForeignChildren, ForeignNodes}, nodes::all_have_parent, search::{ListedNodes, Needed, Search}};
 
 // ============================ Taking ============================
 
-/// Not in [`PropagateDirty`](bile_data::BileDataSystemSet::PropagateDirty), so that both sources dirtied the lists for the same requests.
+/// Runs after [`PropagateDirty`](bile_data::BileDataSystemSet::PropagateDirty), so that the previous owner and the store have both
+/// updated their lists for the same requests, see [`SceneNodesData`](crate::SceneNodesData).
 pub(super) fn take_nodes(
 	mut params: ParamSet<(
 		(Single<(Entity, &mut SceneStore, &ForeignNodes, &ForeignChildren)>, SceneNodes, ResMut<SceneNodeAllocator>),
@@ -28,7 +29,7 @@ pub(super) fn take_nodes(
 	let (store_entity, store, ..) = store.into_inner();
 	let missing: FxHashSet<SceneNodeId> = store.missing.iter().flatten().copied().collect();
 	if missing.is_empty() { return; }
-	// From the previous owners, ForeignNodes gets the answers
+	// Requested before the previous owners lose the nodes. finish_taking reads the answers from the storage
 	let now = as_of_now(&tick);
 	let requests: Vec<_> = missing.iter().map(|id| simple_api::StorageRequestArgs { params: id, allowed_tick: now }).collect();
 	params.p1().request(store_entity, &requests);
@@ -43,9 +44,9 @@ pub(super) fn take_nodes(
 			let entry = scene.data(id)??;
 			let is_parent_stored = entry.parent.is_none_or(|parent| missing.contains(&parent) || store.nodes.contains_key(&parent));
 			let node_children = children.get(id)?;
-			(is_parent_stored && are_in(&scene, node_children, id)).then_some((id, entry, node_children))
+			(is_parent_stored && all_have_parent(&scene, node_children, id)).then_some((id, entry, node_children))
 		}).collect();
-		let Some(entries) = entries else { continue }; // was dirtied just now, the edit is still there to try it again
+		let Some(entries) = entries else { continue }; // it changed after the edit was prepared, apply_edits prepares it again
 		store.continue_lists(&entries, &scene, foreign, children);
 		for (id, entry, node_children) in entries {
 			if let Some(param_id) = children.param_id(id) { store.continue_children_list(param_id, id, node_children); }
@@ -58,7 +59,7 @@ pub(super) fn take_nodes(
 }
 
 impl SceneStore {
-	/// The other source has listed the nodes that are taken, and what is in them. The store lists the same from now on.
+	/// The previous owner listed the taken nodes without a parent and their descendants. The store lists the same from now on.
 	fn continue_lists(&mut self, taken: &[(SceneNodeId, SceneNodeEntry, &[SceneNodeId])], scene: &SceneNodes, foreign: &ForeignNodes, children: &ForeignChildren) {
 		let mut lists = std::mem::take(&mut self.lists);
 		let requests: Vec<SceneNodeRequest> = lists.iter().map(|(_, list)| list.request).collect();
@@ -72,13 +73,13 @@ impl SceneStore {
 			let (found, complete) = (search.found, search.complete);
 			match &mut list.listed {
 				Some(listed) if complete && !visited.nodes.iter().any(|&id| self.is_dirty(scene, id)) => listed.extend(found),
-				_ => list.outdated = true, // the other source can have listed something else, or passed the node already
+				_ => list.must_dirty = true, // it is not known what the previous owner has listed
 			}
 		}
 		self.lists = lists;
 	}
 
-	/// Everything that reads the `children` keeps them, and gets the diffs from the store from now on.
+	/// The requesters keep the `children` that they have, and get the diffs from the store from now on.
 	fn continue_children_list(&mut self, param_id: ParamId, id: SceneNodeId, children: &[SceneNodeId]) {
 		let list = self.children_lists.get_or_insert_with(param_id, || ChildrenList {
 			id, allowed_ticks: SmallVec::new(), unanswered: SmallVec::new(), listed: FxHashSet::default(), dirty_state: DirtyState::UpToDate,
@@ -88,11 +89,11 @@ impl SceneStore {
 		list.dirty_state = DirtyState::UpToDate;
 	}
 
-	/// The nodes that the previous owners have passed can be edited from now on. If one `failed`, then what the store knew of
-	/// the node when it took it is the newest that there is.
+	/// Stores the data that the previous owners have passed, so the nodes can be edited from now on. If a request `failed`, then
+	/// the store keeps the data that it took the node with.
 	pub(super) fn finish_taking(&mut self, scene: &SceneNodes, failed: &[SceneNodeId], allocator: &mut SceneNodeAllocator) {
 		let passed = |id, awaited| scene.get(id).filter(|&(dirty_state, _)| dirty_state >= awaited).map(|(_, entry)| entry);
-		for node in &mut self.given {
+		for node in &mut self.lost {
 			let entry = node.awaited.and_then(|awaited| passed(node.id, awaited));
 			if entry.is_some() || failed.contains(&node.id) { node.awaited = None; }
 			if let Some(entry) = entry { node.entry = entry; }
@@ -106,13 +107,13 @@ impl SceneStore {
 			match entry {
 				Some(Some(entry)) => self.insert(id, entry, allocator),
 				Some(None) => self.delete_node(id, allocator),
-				None => self.nodes.get_mut(&id).expect("It was awaited").outdated = true,
+				None => self.nodes.get_mut(&id).expect("It was awaited").passing_failed = true,
 			}
 		}
 	}
 }
 
-// ============================ Giving ============================
+// ============================ Losing ============================
 
 pub(super) struct StoreOwnershipParams;
 
@@ -125,10 +126,10 @@ impl OwnershipFulfillerAPI<SceneNodeData> for SceneStore {
 		&mut self,
 		ownership_params: &mut DynOwnershipFulfillerParams<SceneNodeData>,
 		params: &[SceneNodeId],
-		earliest: u64,
+		tick: u64,
 	) -> SmallVec<[ParamId; 4]> {
 		let mut allocator = ownership_params.get::<StoreOwnershipParams>();
-		let dirty_state = DirtyState::Dirty { tick: earliest };
+		let dirty_state = DirtyState::Dirty { tick };
 		let mut requested = SmallVec::new();
 		for &id in params {
 			let Some(node) = self.nodes.remove(&id) else { continue };
@@ -139,18 +140,19 @@ impl OwnershipFulfillerAPI<SceneNodeData> for SceneStore {
 				self.waiting.remove(&id);
 				requested.push(param_id);
 				if reader.waiting.iter().any(|allowed_tick| *allowed_tick <= dirty_state) {
-					self.given.push(GivenNode { id, param_id, entry: node.entry, dirty_state, awaited });
+					self.lost.push(LostNode { id, param_id, entry: node.entry, dirty_state, awaited });
 				}
 			}
 			for (_, list) in self.children_lists.iter_mut().filter(|(_, list)| list.id == id) { list.dirty_state = dirty_state; }
 			for (_, list) in self.lists.iter_mut() {
 				if let Some(listed) = &mut list.listed {
 					listed.retain(|_, root| *root != id);
-					list.outdated |= self.groups.around(id).any(|key| listed.contains_key(&self.groups.group(key).id));
+					list.must_dirty |= self.groups.around(id).any(|key| listed.contains_key(&self.groups.group(key).id));
 				}
-				if !list.unanswered.is_empty() { list.given = Some((id, dirty_state)); }
+				if !list.unanswered.is_empty() { list.lost = Some((id, dirty_state)); }
 			}
-			// The new source lists what is in it, and it too if it is not in a stored node
+			// Without the node the store does not need the places of its children. A stored parent still needs the place of the node
+			// itself, and then the store still lists the node and its descendants. Without a parent the new source lists them.
 			for child in self.groups.children(id) { self.groups.remove(child, &mut self.diffs, &mut allocator); }
 			if self.groups.parent(id) == Some(None) { self.groups.remove(id, &mut self.diffs, &mut allocator); }
 			self.changed = true;
