@@ -11,7 +11,7 @@ use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
 use crate::{SceneNodeAllocator, SceneNodeData, SceneNodeId, SceneNodeRequest, SceneNodes, source::as_of_now};
-use super::{ChildrenList, Edit, GivenNode, SceneStore, StoredNode, foreign::{ForeignChildren, ForeignNodes}, search::{ListedNodes, Needed, Search}};
+use super::{ChildrenList, GivenNode, SceneStore, foreign::{ForeignChildren, ForeignNodes}, search::{ListedNodes, Needed, Search}};
 
 // ============================ Taking ============================
 
@@ -104,24 +104,11 @@ impl SceneStore {
 		for (id, entry) in taken {
 			self.awaited.remove(&id);
 			match entry {
-				Some(Some(entry)) => { self.nodes.insert(id, StoredNode { entry: Some(entry), own_bounds: entry.bounds, outdated: false }); }
+				Some(Some(entry)) => self.insert(id, entry, allocator),
 				Some(None) => self.delete_node(id, allocator),
 				None => self.nodes.get_mut(&id).expect("It was awaited").outdated = true,
 			}
-			if self.passed_ancestors(id).skip(1).any(|ancestor| ancestor == id) {
-				// The parent of an outdated node was moved into it
-				let outdated = self.passed_ancestors(id).skip(1).take_while(|&ancestor| ancestor != id).find(|id| self.nodes[id].outdated).unwrap_or(id);
-				let transform = self.nodes[&outdated].entry.expect("It is a parent").transform;
-				self.apply(outdated, Edit::Parent(None, transform), allocator);
-			} else {
-				self.update_bounds(Some(id), allocator);
-			}
 		}
-	}
-
-	/// From the node on, until one that the previous owner still has to pass.
-	fn passed_ancestors(&self, id: SceneNodeId) -> impl Iterator<Item = SceneNodeId> {
-		std::iter::successors(Some(id), |id| self.nodes.get(id)?.entry?.parent.filter(|parent| !self.awaited.contains_key(parent)))
 	}
 }
 

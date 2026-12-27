@@ -21,8 +21,6 @@ impl SceneStore {
 	pub(super) fn update_bounds(&mut self, id: Option<SceneNodeId>, allocator: &mut SceneNodeAllocator) {
 		let mut next = id;
 		while let Some(id) = next {
-			// Until all are passed they can be inside of each other, and it is done again after that
-			if self.awaited.contains_key(&id) { return; }
 			let Some(StoredNode { entry: Some(entry), own_bounds, .. }) = self.nodes.get_mut(&id) else { return };
 			let bounds = self.groups.bounds(id).map_or(*own_bounds, |children| own_bounds.union(children));
 			if entry.bounds != bounds {
@@ -41,8 +39,25 @@ impl SceneStore {
 			let Some(child_entry) = child_entry.filter(|entry| entry.parent == Some(id)) else { continue };
 			self.groups.place(child, &child_entry, &mut self.diffs, allocator);
 		}
+		self.insert(id, entry, allocator);
+	}
+
+	/// The nodes are passed one after the other, so an ancestor can have older data that has it inside of the node. That one
+	/// has no parent then, until it is passed too.
+	pub(super) fn insert(&mut self, id: SceneNodeId, entry: SceneNodeEntry, allocator: &mut SceneNodeAllocator) {
 		self.nodes.insert(id, StoredNode { entry: Some(entry), own_bounds: entry.bounds, outdated: false });
+		if self.ancestors(id).any(|ancestor| ancestor == id) {
+			let is_older = |id: &SceneNodeId| self.awaited.contains_key(id) || self.nodes[id].outdated;
+			let older = self.ancestors(id).take_while(|&ancestor| ancestor != id).find(is_older).unwrap_or(id);
+			let transform = self.nodes[&older].entry.expect("It is a parent").transform;
+			self.apply(older, Edit::Parent(None, transform), allocator);
+		}
 		self.update_bounds(Some(id), allocator);
+	}
+
+	fn ancestors(&self, id: SceneNodeId) -> impl Iterator<Item = SceneNodeId> {
+		let parent = |id: SceneNodeId| self.nodes.get(&id)?.entry?.parent;
+		std::iter::successors(parent(id), move |&id| parent(id))
 	}
 
 	pub(super) fn delete_node(&mut self, id: SceneNodeId, allocator: &mut SceneNodeAllocator) {

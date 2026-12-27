@@ -1,4 +1,5 @@
 use bevy::prelude::*;
+use bile_data::DirtyState;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{SceneNodeAllocator, SceneNodeEntry, SceneNodeId, SceneNodeRequest, SceneNodes};
@@ -38,6 +39,9 @@ impl SceneStore {
 			let mut visited = FxHashSet::default();
 			while let Some(ancestor) = next {
 				if !visited.insert(ancestor) || (is_new_parent && ancestor == id) {
+					// What is dirty can have another parent by now
+					let is_dirty = |&id: &SceneNodeId| !self.nodes.contains_key(&id) && scene.get(id).is_some_and(|(dirty_state, _)| dirty_state != DirtyState::UpToDate);
+					waiting |= changes.iter().any(is_dirty);
 					return if waiting { Preparation::Waiting } else { Preparation::Impossible("it would be inside of itself") };
 				}
 				changes.insert(ancestor);
