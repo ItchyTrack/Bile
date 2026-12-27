@@ -24,13 +24,13 @@ fn update_state_tick(mut state_tick: ResMut<StateTick>) {
 
 /// Represents the dirty state of loaded or requested data.
 ///
-/// If [`Dirty`] then the data is old and was last edited stored `tick`.
+/// If [`Dirty`](DirtyState::Dirty) then the data is old, `tick` is the first one with a change that it does not have.
 ///
-/// If [`UpToData`] then the data is not dirty.
+/// If [`UpToDate`](DirtyState::UpToDate) then the data is not dirty.
 ///
 /// For when in requests it means the requester wants the data at that dirty state or better.
 ///
-/// UpToDate always is newer. Otherwise, the dity ticks must be compaired. Larger is newer.
+/// UpToDate always is newer. Otherwise, the dirty ticks must be compared. Larger is newer.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum DirtyState {
 	UpToDate,

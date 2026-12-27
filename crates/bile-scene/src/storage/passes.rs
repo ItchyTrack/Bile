@@ -4,14 +4,14 @@ use bile_data::{
 	DirtyState, ParamId,
 	dyn_system_params::DynParam,
 	simple::api::{
-		DirtyDataArgs, DynRequesterParams, DynStorageFulfillerParams, PassDataArgs, RequesterAPI, StorageFulfillerAPI, StorageFulfillerParams,
-		StoragePassDataArgs,
+		CancelArgs, CostArgs, DirtyDataArgs, DynRequesterParams, DynStorageFulfillerParams, FailArgs, PassDataArgs, RequesterAPI,
+		StorageFailParams, StorageFulfillerAPI, StorageFulfillerParams, StoragePassDataArgs,
 	},
 };
 use smallvec::SmallVec;
 
-use crate::SceneNodeData;
-use super::{Entry, Location, NodeQuery, SceneStorage, ownership::CompletedTransfer};
+use crate::{SceneNodeData, SceneNodeId};
+use super::{Entry, Location, NodeQuery, SceneStorage};
 
 pub(super) struct FulfillerSystemParams;
 
@@ -72,11 +72,6 @@ impl StorageFulfillerAPI<SceneNodeData> for SceneStorage {
 	) {
 		let mut deliveries = Deliveries::new();
 		for StoragePassDataArgs { param_id, dirty_state, data } in passes.drain(..) {
-			if self.transfers.get(param_id).is_some_and(|transfer| transfer.from == fulfiller) {
-				let transfer = self.transfers.remove(param_id).expect("It was just found");
-				self.completed_transfers.insert(param_id, CompletedTransfer { to: transfer.to, dirty_state, data, waiting: transfer.waiting });
-				continue;
-			}
 			let Some(entry) = self.entries.get_mut(param_id) else { continue };
 			let Some(passed_on) = entry.fulfillers.get_mut(&fulfiller) else { continue };
 			let count = passed_on.partition_point(|&w| w <= dirty_state);
@@ -100,7 +95,7 @@ impl StorageFulfillerAPI<SceneNodeData> for SceneStorage {
 	fn dirty_data(&mut self, storage_params: &mut DynStorageFulfillerParams<SceneNodeData>, dirtied: &[DirtyDataArgs<'_, SceneNodeData>]) {
 		let (mut requesters, mut requester_params, nodes) = storage_params.get::<FulfillerSystemParams>();
 		let mut deliveries: SmallVec<[(Entity, usize); 8]> = SmallVec::new();
-		for (idx, &DirtyDataArgs { param_id, last_clean_tick, diff }) in dirtied.iter().enumerate() {
+		for (idx, &DirtyDataArgs { param_id, dirtied_tick, diff }) in dirtied.iter().enumerate() {
 			let Some(entry) = self.entries.get_mut(param_id) else { continue };
 			let data = entry.data(&nodes).flatten();
 			if let Some((location, dirty_state, _)) = &mut entry.stored_data {
@@ -111,7 +106,7 @@ impl StorageFulfillerAPI<SceneNodeData> for SceneStorage {
 						self.moved = true;
 					}
 					// Has to be requested again, a later diff would be for newer data
-					_ => *dirty_state = (*dirty_state).min(DirtyState::Dirty { tick: last_clean_tick }),
+					_ => *dirty_state = (*dirty_state).min(DirtyState::Dirty { tick: dirtied_tick }),
 				}
 				self.unsatisfied = true;
 			}
@@ -122,9 +117,59 @@ impl StorageFulfillerAPI<SceneNodeData> for SceneStorage {
 		for chunk in deliveries.chunk_by(|a, b| a.0 == b.0) {
 			let Ok(mut requester) = requesters.get_mut(chunk[0].0) else { continue };
 			let args: SmallVec<[DirtyDataArgs<'_, SceneNodeData>; 8]> = chunk.iter()
-				.map(|&(_, idx)| DirtyDataArgs { param_id: dirtied[idx].param_id, last_clean_tick: dirtied[idx].last_clean_tick, diff: dirtied[idx].diff })
+				.map(|&(_, idx)| DirtyDataArgs { param_id: dirtied[idx].param_id, dirtied_tick: dirtied[idx].dirtied_tick, diff: dirtied[idx].diff })
 				.collect();
 			requester.dirty_data(&mut requester_params, &args);
+		}
+	}
+
+	fn fail(&mut self, storage_params: &mut StorageFailParams<SceneNodeData>, fulfiller: Entity, fails: &[FailArgs]) {
+		let current_tick = storage_params.p2().current_tick();
+		let mut dirtied: SmallVec<[DirtyDataArgs<'_, SceneNodeData>; 8]> = SmallVec::new();
+		let mut waited: SmallVec<[(FailArgs, SceneNodeId, DirtyState); 8]> = SmallVec::new();
+		for &args in fails {
+			let FailArgs { param_id, earliest } = args;
+			let Some(entry) = self.entries.get_mut(param_id) else { continue };
+			let Some(passed_on) = entry.fulfillers.get_mut(&fulfiller) else { continue };
+			passed_on.retain(|dirty_state| !args.fails(*dirty_state));
+			if passed_on.is_empty() { entry.fulfillers.remove(&fulfiller); }
+			if entry.stored_data.as_ref().is_some_and(|&(_, _, source)| source == fulfiller) {
+				dirtied.push(DirtyDataArgs { param_id, dirtied_tick: earliest.unwrap_or(current_tick), diff: None });
+			}
+
+			let id = *self.params.get(param_id).expect("param_id must be allocated");
+			let mut ticks: SmallVec<[DirtyState; 2]> = SmallVec::new();
+			for &allowed_tick in entry.requesters.iter().flat_map(|(_, (waiting, _))| waiting) {
+				if args.fails(allowed_tick) && !entry.is_in_flight(allowed_tick) && !ticks.contains(&allowed_tick) { ticks.push(allowed_tick); }
+			}
+			waited.extend(ticks.into_iter().map(|allowed_tick| (args, id, allowed_tick)));
+		}
+		if !dirtied.is_empty() { self.dirty_data(&mut storage_params.p1(), &dirtied); }
+		if waited.is_empty() { return; }
+
+		let cost_args: SmallVec<[CostArgs<'_, SceneNodeData>; 8]> = waited.iter()
+			.map(|(args, id, allowed_tick)| CostArgs { param_id: args.param_id, params: id, allowed_tick: *allowed_tick })
+			.collect();
+		let unfulfilled = self.pass_on(&mut storage_params.p0(), &cost_args, Some(fulfiller));
+		let mut failed: SmallVec<[(Entity, FailArgs); 8]> = SmallVec::new();
+		for chunk in unfulfilled.chunk_by(|&a, &b| waited[a].0 == waited[b].0) {
+			let args = waited[chunk[0]].0;
+			let ticks: SmallVec<[DirtyState; 2]> = chunk.iter().map(|&idx| waited[idx].2).collect();
+			let entry = self.entries.get(args.param_id).expect("It is still waited for");
+			failed.extend(entry.requesters.iter().filter_map(|(&requester, (waiting, _))| Some((requester, args.for_requester(waiting, &ticks)?))));
+		}
+		for &(requester, args) in &failed {
+			let oldest = args.earliest.map(|tick| tick + 1);
+			self.cancel_requests(&mut storage_params.p0(), requester, &[CancelArgs { param_id: args.param_id, latest: DirtyState::UpToDate, oldest }], true);
+			self.unsatisfied |= requester == self.entity;
+		}
+		failed.sort_by_key(|(requester, _)| *requester);
+		let mut fulfiller_params = storage_params.p1();
+		let (mut requesters, mut requester_params, _) = fulfiller_params.get::<FulfillerSystemParams>();
+		for chunk in failed.chunk_by(|a, b| a.0 == b.0) {
+			let Ok(mut requester) = requesters.get_mut(chunk[0].0) else { continue };
+			let args: SmallVec<[FailArgs; 8]> = chunk.iter().map(|&(_, args)| args).collect();
+			requester.fail(&mut requester_params, &args);
 		}
 	}
 }

@@ -298,7 +298,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 			send_batch.clear();
 			send_batch.extend(group.iter().map(|&(_, idx)| {
 				let d = &dirtied[idx];
-				DirtyDataArgs { param_id: d.param_id, last_clean_tick: d.last_clean_tick, diff: d.diff }
+				DirtyDataArgs { param_id: d.param_id, dirtied_tick: d.dirtied_tick, diff: d.diff }
 			}));
 			requester_api.dirty_data(&mut requester_params, &send_batch);
 		}

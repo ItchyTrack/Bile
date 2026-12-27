@@ -1154,7 +1154,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 		|node| &mut node.core,
 		|dirtier, entries| {
 			let dirtied: SmallVec<[streaming_api::DirtyDataArgs<'_, DT>; 8]> = entries.iter()
-				.map(|&(param_id, tick)| streaming_api::DirtyDataArgs { param_id, last_clean_tick: tick, diff: None })
+				.map(|&(param_id, tick)| streaming_api::DirtyDataArgs { param_id, dirtied_tick: tick, diff: None })
 				.collect();
 			dirtier.mark_dirty(&dirtied);
 		},

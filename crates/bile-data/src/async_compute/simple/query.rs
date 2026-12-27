@@ -43,8 +43,13 @@ impl<DT: DataType> simple_api::SimpleRequesterAPI<DT> for SimpleQuerySlot<DT> {
 
 	fn dirty_data(&mut self, dirtied: &[simple_api::DirtyDataArgs<'_, DT>]) {
 		for dirty in dirtied {
-			record_dirtied(&mut self.dirtied, &dirty.param_id, dirty.last_clean_tick);
+			record_dirtied(&mut self.dirtied, &dirty.param_id, dirty.dirtied_tick);
 		}
+	}
+
+	// TODO: fail what the node computes from it, for now a dependency that nothing can fulfill is a bug
+	fn fail(&mut self, _: &[simple_api::FailArgs]) {
+		panic!("No fulfiller of {} can fulfill the request", std::any::type_name::<DT>());
 	}
 }
 

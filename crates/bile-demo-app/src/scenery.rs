@@ -8,16 +8,13 @@ use bevy::{ecs::system::lifetimeless::SResMut, mesh::VertexAttributeValues, prel
 use bevy_trait_query::RegisterExt;
 use bile_components::{AddComponentData, ComponentData, Want, WantCommands};
 use bile_data::{
-	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, IdMap, ParamId, StateTick,
+	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, IdMap, ParamId,
 	async_compute::{BileAddAsyncComputeSimple, MainThread, Params, SimpleSender},
 	cancel_range::in_cancel_range,
 	dyn_system_params::{DynParam, RegisterDynParam},
 	simple::{
 		api::{self as simple_api, Requester, RequesterAPI, SimpleRequesterAPI},
-		ownership::{
-			api::{DynOwnershipFulfillerParams, GainOwnershipArgs, OwnershipFulfillerAPI, OwnershipFulfillerParams},
-			storage::BileRegisterOwnershipFulfiller,
-		},
+		ownership::{BileRegisterOwnershipFulfiller, DynOwnershipFulfillerParams, OwnershipFulfillerAPI, OwnershipFulfillerParams},
 	},
 	streaming::{
 		api::{self as streaming_api, StreamId},
@@ -212,7 +209,7 @@ fn hash(cell: UVec2, salt: u32) -> f32 {
 struct ScenerySource {
 	self_entity: Entity,
 	ground: RockGround,
-	given: HashSet<SceneNodeId>,
+	given: HashMap<SceneNodeId, DirtyState>, // since when they belong to another source
 	lists: IdMap<ParamId, NodesList>,
 	lists_changed: bool, // if there are other requests, what one of them splits is split for all of them
 	children_lists: IdMap<ParamId, ChildrenList>,
@@ -284,7 +281,7 @@ impl streaming_api::FulfillerAPI<SceneChildrenData> for ScenerySource {
 	) -> SmallVec<[Option<f32>; 4]> {
 		let ids = fulfiller_params.get::<SceneryChildrenParams>();
 		requests.iter()
-			.map(|request| (ids.node(*request.params).is_some() && !self.given.contains(request.params)).then_some(1.0))
+			.map(|request| (ids.node(*request.params).is_some() && !self.given.contains_key(request.params)).then_some(1.0))
 			.collect()
 	}
 
@@ -323,7 +320,7 @@ impl simple_api::FulfillerAPI<SceneNodeData> for ScenerySource {
 	fn cost(&self, fulfiller_params: &mut simple_api::DynFulfillerParams<SceneNodeData>, requests: &[simple_api::CostArgs<'_, SceneNodeData>]) -> SmallVec<[Option<f32>; 4]> {
 		let (_, ids) = fulfiller_params.get::<SceneryFulfillerParams>();
 		requests.iter()
-			.map(|request| (ids.node(*request.params).is_some() && !self.given.contains(request.params)).then_some(1.0))
+			.map(|request| (ids.node(*request.params).is_some() && !self.given.contains_key(request.params)).then_some(1.0))
 			.collect()
 	}
 
@@ -362,17 +359,27 @@ impl simple_api::FulfillerAPI<SceneNodeData> for ScenerySource {
 struct SceneryOwnershipParams;
 
 impl DynParam<OwnershipFulfillerParams<SceneNodeData>> for SceneryOwnershipParams {
-	type Param = (Res<'static, StateTick>, Res<'static, SceneryIds>);
+	type Param = Res<'static, SceneryIds>;
 }
 
 impl OwnershipFulfillerAPI<SceneNodeData> for ScenerySource {
-	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<SceneNodeData>, params: &[&SceneNodeId]) {
-		let (tick, ids) = ownership_params.get::<SceneryOwnershipParams>();
+	fn lose_ownership(
+		&mut self,
+		ownership_params: &mut DynOwnershipFulfillerParams<SceneNodeData>,
+		params: &[SceneNodeId],
+		earliest: u64,
+	) -> SmallVec<[ParamId; 4]> {
+		let ids = ownership_params.get::<SceneryOwnershipParams>();
+		let dirty_state = DirtyState::Dirty { tick: earliest };
+		let lost: HashMap<SceneNodeId, SceneryNode> = params.iter()
+			.filter(|id| !self.given.contains_key(id))
+			.filter_map(|&id| Some((id, ids.node(id)?)))
+			.collect();
 		for (_, list) in self.children_lists.iter_mut() {
-			if params.contains(&&list.id) { list.dirty_state = DirtyState::Dirty { tick: tick.current_tick() }; }
+			if lost.contains_key(&list.id) { list.dirty_state = dirty_state; }
 		}
 		// The new source goes on with what is listed
-		let nodes: HashSet<SceneryNode> = params.iter().filter_map(|&&id| ids.node(id)).collect();
+		let nodes: HashSet<SceneryNode> = lost.values().copied().collect();
 		for (_, NodesList { listed, outdated, .. }) in self.lists.iter_mut() {
 			let Some(listed) = listed else { continue };
 			listed.retain(|&id| !ids.node(id).is_some_and(|node| node.with_ancestors().any(|node| nodes.contains(&node))));
@@ -380,22 +387,29 @@ impl OwnershipFulfillerAPI<SceneNodeData> for ScenerySource {
 			*outdated |= around.any(|node| ids.by_node.get(&node).is_some_and(|id| listed.contains(id)));
 			self.lists_changed |= *outdated;
 		}
-		for &&id in params {
-			self.given.insert(id);
-			// Only the new source still waits for the data
-			if let Some(reader) = self.readers.get_mut(&id) { reader.waiting.retain(|allowed_tick| *allowed_tick == DirtyState::UpToDate); }
-		}
-	}
 
-	// The edits could not be kept here, so nothing gives nodes back
-	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<SceneNodeData>, _: &mut Vec<GainOwnershipArgs<SceneNodeData>>) {}
+		let mut requested = SmallVec::new();
+		for id in lost.into_keys() {
+			self.given.insert(id, dirty_state);
+			let Some(reader) = self.readers.get_mut(&id) else { continue };
+			let param_id = reader.param_id;
+			requested.push(param_id);
+			reader.used = false;
+			reader.waiting.retain(|allowed_tick| *allowed_tick <= dirty_state);
+			if !reader.waiting.is_empty() { continue; }
+			self.waiting.remove(&id);
+			self.readers.remove(&id);
+			self.readers_by_param.remove(param_id);
+		}
+		requested
+	}
 }
 
 impl ScenerySource {
 	/// The rocks on the terrain that something reads.
-	fn read_rocks(&self) -> impl Iterator<Item = (ParamId, TileKey)> {
+	fn read_rocks(&self) -> impl Iterator<Item = (&Reader, TileKey)> {
 		self.readers.values().filter_map(|reader| match reader.node {
-			SceneryNode::Rock { cell, index } => Some((reader.param_id, rock_tile(cell, index))),
+			SceneryNode::Rock { cell, index } => Some((reader, rock_tile(cell, index))),
 			_ => None,
 		})
 	}
@@ -403,7 +417,7 @@ impl ScenerySource {
 
 /// Splits the unloaded nodes that are too large for any of the requests.
 struct SceneryView<'a> {
-	given: &'a HashSet<SceneNodeId>,
+	given: &'a HashMap<SceneNodeId, DirtyState>,
 	requests: Vec<SceneNodeRequest>,
 }
 
@@ -413,7 +427,7 @@ impl SceneryView<'_> {
 		let mut queue = vec![(SceneryNode::ROOT, Transform::IDENTITY)];
 		while let Some((node, parent_transform)) = queue.pop() {
 			let id = ids.id(node, allocator);
-			if self.given.contains(&id) { continue; }
+			if self.given.contains_key(&id) { continue; }
 			let Some(entry) = node.entry(ids, allocator) else {
 				found.push(id);
 				continue;
@@ -458,9 +472,9 @@ fn dirty_lists(
 		*listed = Some(found);
 	}
 	if diffs.is_empty() { return; }
-	let last_clean_tick = dirtier.current_tick();
+	let dirtied_tick = dirtier.current_tick();
 	let dirtied: Vec<_> = diffs.iter()
-		.map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id: *param_id, last_clean_tick, diff: diff.as_ref() })
+		.map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id: *param_id, dirtied_tick, diff: diff.as_ref() })
 		.collect();
 	dirtier.mark_dirty(&dirtied);
 }
@@ -469,9 +483,10 @@ fn dirty_rocks(mut source: Single<&mut ScenerySource>, mut dirtier: simple_api::
 	if source.ground.dirtied.is_empty() { return; }
 	let ground_dirtied = std::mem::take(&mut source.ground.dirtied);
 	let dirtied: Vec<_> = source.read_rocks()
-		.filter_map(|(param_id, tile_key)| {
-			let &last_clean_tick = ground_dirtied.get(&tile_key)?;
-			Some(simple_api::DirtyDataArgs { param_id, last_clean_tick, diff: None })
+		.filter(|(reader, _)| reader.used)
+		.filter_map(|(reader, tile_key)| {
+			let &dirtied_tick = ground_dirtied.get(&tile_key)?;
+			Some(simple_api::DirtyDataArgs { param_id: reader.param_id, dirtied_tick, diff: None })
 		})
 		.collect();
 	if !dirtied.is_empty() { dirtier.mark_dirty(&dirtied); }
@@ -532,13 +547,15 @@ fn pass_nodes(
 			}
 			node => (node.entry(&mut ids, &mut allocator), DirtyState::UpToDate),
 		};
+		let given = given.get(id);
+		let dirty_state = given.map_or(dirty_state, |given| dirty_state.min(*given));
 		let previous_len = reader.waiting.len();
 		reader.waiting.retain(|allowed_tick| *allowed_tick > dirty_state);
 		if reader.waiting.len() == previous_len { return previous_len > 0; }
-		reader.used = true;
+		reader.used = given.is_none();
 		passes.push(simple_api::StoragePassDataArgs { param_id, dirty_state, data });
 		let is_waiting = !reader.waiting.is_empty();
-		if !is_waiting && given.contains(id) {
+		if !is_waiting && given.is_some() {
 			readers.remove(id);
 			readers_by_param.remove(param_id);
 		}
@@ -554,7 +571,7 @@ fn pass_nodes(
 struct RockGround {
 	tiles: HashMap<TileKey, GroundTile>,
 	by_param: IdMap<ParamId, TileKey>,
-	dirtied: HashMap<TileKey, u64>, // the last tick they were clean, until the rocks are dirtied too
+	dirtied: HashMap<TileKey, u64>, // since when, until the rocks are dirtied too
 }
 
 struct GroundTile {
@@ -573,13 +590,21 @@ impl SimpleRequesterAPI<Heightmap> for ScenerySource {
 	}
 
 	fn dirty_data(&mut self, dirtied: &[simple_api::DirtyDataArgs<'_, Heightmap>]) {
-		for &simple_api::DirtyDataArgs { param_id, last_clean_tick, .. } in dirtied {
+		for &simple_api::DirtyDataArgs { param_id, dirtied_tick, .. } in dirtied {
 			let RockGround { tiles, by_param, dirtied } = &mut self.ground;
 			let Some(&tile_key) = by_param.get(param_id) else { continue };
 			let Some(tile) = tiles.get_mut(&tile_key) else { continue };
 			tile.requested = None; // heights that are on their way can be from before this
-			if let Some((_, dirty_state)) = &mut tile.heights { *dirty_state = (*dirty_state).min(DirtyState::Dirty { tick: last_clean_tick }); }
-			dirtied.entry(tile_key).and_modify(|tick| *tick = last_clean_tick.min(*tick)).or_insert(last_clean_tick);
+			if let Some((_, dirty_state)) = &mut tile.heights { *dirty_state = (*dirty_state).min(DirtyState::Dirty { tick: dirtied_tick }); }
+			dirtied.entry(tile_key).and_modify(|tick| *tick = dirtied_tick.min(*tick)).or_insert(dirtied_tick);
+		}
+	}
+
+	fn fail(&mut self, fails: &[simple_api::FailArgs]) {
+		for &simple_api::FailArgs { param_id, .. } in fails {
+			let RockGround { tiles, by_param, .. } = &mut self.ground;
+			let Some(tile) = by_param.get(param_id).and_then(|tile_key| tiles.get_mut(tile_key)) else { continue };
+			tile.requested = None; // is requested again
 		}
 	}
 }
@@ -598,7 +623,7 @@ impl RockGround {
 		for (param_id, data) in requester.request(source, &[simple_api::StorageRequestArgs { params: &tile_key, allowed_tick }]) {
 			self.by_param.insert(param_id, tile_key);
 			let tile = self.tiles.entry(tile_key).or_insert(GroundTile { param_id, requested: None, heights: None });
-			tile.requested = Some(allowed_tick);
+			(tile.param_id, tile.requested) = (param_id, Some(allowed_tick));
 			if let Some((heights, dirty_state)) = data { tile.pass(heights, dirty_state); }
 		}
 	}
@@ -801,7 +826,7 @@ impl Plugin for SceneryPlugin {
 		app.world_mut().entity_mut(source).insert(ScenerySource {
 			self_entity: source,
 			ground: RockGround::default(),
-			given: HashSet::new(),
+			given: HashMap::new(),
 			lists: IdMap::default(),
 			lists_changed: false,
 			children_lists: IdMap::default(),

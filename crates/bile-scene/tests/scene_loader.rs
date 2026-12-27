@@ -7,13 +7,9 @@ use bile_data::{
 	ArenaId, BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId, StateTick,
 	async_compute::{BileAddAsyncComputeSimple, Params, SimpleSender},
 	cancel_range::in_cancel_range,
-	dyn_system_params::{DynParam, RegisterDynParam},
 	simple::{
 		api::{self as simple_api, SimpleFulfillerAPI},
-		ownership::{
-			api::{DataTransferer, DynOwnershipFulfillerParams, GainOwnershipArgs, OwnershipFulfillerAPI, OwnershipFulfillerParams, TransferArgs},
-			storage::BileRegisterOwnershipFulfiller,
-		},
+		ownership::{BileRegisterOwnershipFulfiller, OwnershipTaker, SimpleOwnershipFulfillerAPI},
 	},
 	streaming::{
 		api::{self as streaming_api, StreamId},
@@ -45,15 +41,26 @@ static LAKE: LazyLock<SceneNodeId> = LazyLock::new(|| SceneNodeId::from_parts(10
 struct TestSource {
 	entries: HashMap<SceneNodeId, SceneNodeEntry>,
 	children: HashMap<SceneNodeId, Vec<SceneNodeId>>,
-	given: HashMap<SceneNodeId, DirtyState>, // what it knows about them since then
+	given: HashMap<SceneNodeId, DirtyState>, // since when they belong to another source
+	passing: Vec<TestGiven>,
+	awaited: HashMap<SceneNodeId, DirtyState>, // taken, but the previous source did not pass them yet
+	own_requests: HashMap<ParamId, SceneNodeId>, // for what it takes
 	slow: HashSet<SceneNodeId>, // not passed yet
 	slow_lists: bool,
 	slow_children: bool,
-	taken: HashSet<SceneNodeId>, // listed again, but the other source did not pass the data yet
 	lists: HashMap<ParamId, TestList<SceneNodeRequest>>,
 	children_lists: HashMap<ParamId, TestList<SceneNodeId>>,
 	readers: HashMap<SceneNodeId, TestReader>,
 	diffs: Vec<(SceneNodeId, Option<SceneNodeDiff>)>,
+}
+
+/// A given node that is still passed for the requests from before that.
+struct TestGiven {
+	id: SceneNodeId,
+	param_id: ParamId,
+	entry: Option<SceneNodeEntry>,
+	dirty_state: DirtyState,
+	awaited: Option<DirtyState>,
 }
 
 /// All the lists are only requested as [`DirtyState::UpToDate`].
@@ -82,9 +89,11 @@ impl TestSource {
 	}
 
 	/// Goes on with what the other source has listed.
-	fn take(&mut self, id: SceneNodeId, entry: SceneNodeEntry) {
-		self.taken.insert(id);
+	fn take(&mut self, id: SceneNodeId, entry: SceneNodeEntry, awaited: DirtyState) {
+		self.given.remove(&id);
+		self.awaited.insert(id, awaited);
 		self.entries.insert(id, entry);
+		for list in self.children_lists.values_mut().filter(|list| list.params == id) { list.listed = None; }
 		let requests: Vec<_> = self.lists.values().map(|list| list.params).collect();
 		for (param_id, mut list) in std::mem::take(&mut self.lists) {
 			let found = self.find_nodes(list.params, &requests).into_iter().filter(|&found| self.is_in(found, id));
@@ -98,13 +107,9 @@ impl TestSource {
 		(self.entries.contains_key(&id) || self.readers.contains_key(&id)) && !self.given.contains_key(&id)
 	}
 
-	fn is_listed(&self, id: SceneNodeId) -> bool {
-		!self.given.contains_key(&id) || self.taken.contains(&id)
-	}
-
 	fn find_nodes(&self, request: SceneNodeRequest, all_requests: &[SceneNodeRequest]) -> Vec<SceneNodeId> {
 		let mut found = Vec::new();
-		let mut queue: Vec<_> = [*WORLD, *PLANET].into_iter().filter(|&id| self.is_listed(id)).map(|id| (id, Transform::IDENTITY)).collect();
+		let mut queue: Vec<_> = [*WORLD, *PLANET].into_iter().filter(|id| !self.given.contains_key(id)).map(|id| (id, Transform::IDENTITY)).collect();
 		while let Some((id, parent_transform)) = queue.pop() {
 			let entry = self.entries[&id];
 			let world_transform = parent_transform * entry.transform;
@@ -113,7 +118,7 @@ impl TestSource {
 				&& all_requests.iter().any(|request| request.max_size < entry.bounds.size().max_element() && request.overlaps(&world_transform, entry.bounds));
 			if !is_split { found.push(id); }
 			if entry.unloaded && !is_split { continue; }
-			queue.extend(self.children(id).filter(|&child| self.is_listed(child)).map(|child| (child, if entry.unloaded { parent_transform } else { world_transform })));
+			queue.extend(self.children(id).filter(|child| !self.given.contains_key(child)).map(|child| (child, if entry.unloaded { parent_transform } else { world_transform })));
 		}
 		found
 	}
@@ -178,17 +183,12 @@ impl SimpleFulfillerAPI<SceneNodeData> for TestSource {
 	}
 }
 
-struct TestOwnershipParams;
-
-impl DynParam<OwnershipFulfillerParams<SceneNodeData>> for TestOwnershipParams {
-	type Param = Res<'static, StateTick>;
-}
-
-impl OwnershipFulfillerAPI<SceneNodeData> for TestSource {
-	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<SceneNodeData>, params: &[&SceneNodeId]) {
-		let tick = ownership_params.get::<TestOwnershipParams>().current_tick();
-		for &&id in params {
-			let dirty_state = DirtyState::Dirty { tick };
+impl SimpleOwnershipFulfillerAPI<SceneNodeData> for TestSource {
+	fn lose_ownership(&mut self, params: &[SceneNodeId], earliest: u64) -> SmallVec<[ParamId; 4]> {
+		let dirty_state = DirtyState::Dirty { tick: earliest };
+		let mut requested = SmallVec::new();
+		for &id in params {
+			if !self.entries.contains_key(&id) || self.given.contains_key(&id) { continue; }
 			self.given.insert(id, dirty_state);
 			for (param_id, mut list) in std::mem::take(&mut self.lists) {
 				if let Some(listed) = &mut list.listed {
@@ -198,18 +198,26 @@ impl OwnershipFulfillerAPI<SceneNodeData> for TestSource {
 				if !list.unanswered.is_empty() { list.given = Some((id, dirty_state)); }
 				self.lists.insert(param_id, list);
 			}
-			if let Some(reader) = self.readers.get_mut(&id) { reader.waiting.retain(|&allowed_tick| allowed_tick == DirtyState::UpToDate); }
+			let awaited = self.awaited.remove(&id);
+			let Some(TestReader { param_id: Some(param_id), waiting, .. }) = self.readers.remove(&id) else { continue };
+			requested.push(param_id);
+			if waiting.iter().any(|&allowed_tick| allowed_tick <= dirty_state) { self.passing.push(TestGiven { id, param_id, entry: self.entries.get(&id).copied(), dirty_state, awaited }); }
 		}
+		requested
 	}
-	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<SceneNodeData>, gains: &mut Vec<GainOwnershipArgs<SceneNodeData>>) {
-		for gain in gains.drain(..) {
-			self.given.remove(&gain.params);
-			self.taken.remove(&gain.params);
-			for list in self.children_lists.values_mut().filter(|list| list.params == gain.params) { list.listed = None; }
-			self.entries.insert(gain.params, gain.data.flatten().unwrap());
-			let Some(param_id) = gain.param_id else { continue };
-			let reader = self.readers.entry(gain.params).or_default();
-			(reader.param_id, reader.used) = (Some(param_id), true);
+}
+
+fn receive_taken(mut source: Single<&mut TestSource>, scene: SceneNodes) {
+	let TestSource { own_requests, awaited, passing, entries, .. } = &mut **source;
+	for &id in own_requests.values() {
+		let Some((dirty_state, Some(entry))) = scene.get(id) else { continue };
+		let is_passed = |awaited: &DirtyState| dirty_state >= *awaited;
+		if awaited.get(&id).is_some_and(is_passed) {
+			awaited.remove(&id);
+			entries.insert(id, entry);
+		}
+		for given in passing.iter_mut().filter(|given| given.id == id) {
+			if given.awaited.take_if(|awaited| is_passed(awaited)).is_some() { given.entry = Some(entry); }
 		}
 	}
 }
@@ -225,10 +233,10 @@ fn dirty_test_data(
 	mut children: streaming_api::DataDirtier<SceneChildrenData>,
 	mut nodes: simple_api::DataDirtier<SceneNodeData>,
 ) {
-	let last_clean_tick = nodes.current_tick();
+	let dirtied_tick = nodes.current_tick();
 	for (id, diff) in std::mem::take(&mut source.diffs) {
 		let Some(param_id) = source.readers.get(&id).and_then(|reader| reader.param_id) else { continue };
-		nodes.mark_dirty(&[simple_api::DirtyDataArgs { param_id, last_clean_tick, diff: diff.as_ref() }]);
+		nodes.mark_dirty(&[simple_api::DirtyDataArgs { param_id, dirtied_tick, diff: diff.as_ref() }]);
 	}
 
 	let mut diffs = Vec::new();
@@ -243,7 +251,7 @@ fn dirty_test_data(
 		list.listed = Some(found);
 		source.lists.insert(param_id, list);
 	}
-	lists.mark_dirty(&diffs.iter().map(|&(param_id, ref diff)| streaming_api::DirtyDataArgs { param_id, last_clean_tick, diff: diff.as_ref() }).collect::<Vec<_>>());
+	lists.mark_dirty(&diffs.iter().map(|&(param_id, ref diff)| streaming_api::DirtyDataArgs { param_id, dirtied_tick, diff: diff.as_ref() }).collect::<Vec<_>>());
 
 	let mut diffs = Vec::new();
 	for (param_id, mut list) in std::mem::take(&mut source.children_lists) {
@@ -254,7 +262,7 @@ fn dirty_test_data(
 		}
 		source.children_lists.insert(param_id, list);
 	}
-	children.mark_dirty(&diffs.iter().map(|&(param_id, ref diff)| streaming_api::DirtyDataArgs { param_id, last_clean_tick, diff: diff.as_ref() }).collect::<Vec<_>>());
+	children.mark_dirty(&diffs.iter().map(|&(param_id, ref diff)| streaming_api::DirtyDataArgs { param_id, dirtied_tick, diff: diff.as_ref() }).collect::<Vec<_>>());
 }
 
 fn pass_test_data(
@@ -284,40 +292,61 @@ fn pass_test_data(
 			children.finish(&[stream_id]);
 		}
 	}
-	let mut passes = Vec::new();
-	source.readers.retain(|id, reader| {
-		let Some(param_id) = reader.param_id.filter(|_| !reader.waiting.is_empty() && !source.slow.contains(id)) else { return true };
+	let mut passes: Vec<_> = source.passing.extract_if(.., |given| given.awaited.is_none() && !source.slow.contains(&given.id))
+		.map(|TestGiven { param_id, entry, dirty_state, .. }| simple_api::StoragePassDataArgs { param_id, dirty_state, data: entry })
+		.collect();
+	for (id, reader) in &mut source.readers {
+		if reader.waiting.is_empty() || source.slow.contains(id) || source.awaited.contains_key(id) { continue; }
 		reader.waiting.clear();
 		reader.used = true;
-		passes.push(simple_api::StoragePassDataArgs { param_id, dirty_state: DirtyState::UpToDate, data: source.entries.get(id).copied() });
-		!source.given.contains_key(id)
-	});
-	nodes.pass_data(entity, &mut passes);
+		passes.push(simple_api::StoragePassDataArgs { param_id: reader.param_id.unwrap(), dirty_state: DirtyState::UpToDate, data: source.entries.get(id).copied() });
+	}
+	if !passes.is_empty() { nodes.pass_data(entity, &mut passes); }
 }
 
 fn entry(parent: Option<SceneNodeId>, x: f32, size: u32, unloaded: bool) -> SceneNodeEntry {
 	SceneNodeEntry { parent, transform: Transform::from_xyz(x, 0.0, 0.0), bounds: NonZeroRegion::new(IVec3::ZERO, UVec3::splat(size)).unwrap(), unloaded }
 }
 
-/// Are transferred when all the sources have the same requests.
+/// What the [`TestSource`] takes back, when all the sources have the same requests.
 #[derive(Resource, Default)]
-struct Transfers(Vec<(Entity, SceneNodeId)>);
+struct GivenBack(Vec<SceneNodeId>);
 
-fn transfer_nodes(mut transfers: ResMut<Transfers>, mut params: ParamSet<((Query<&mut TestSource>, SceneNodes), DataTransferer<SceneNodeData>)>) {
-	if transfers.0.is_empty() { return; }
-	let transfers = std::mem::take(&mut transfers.0);
-	let (mut sources, scene) = params.p0();
-	for &(to, id) in &transfers {
-		let Ok(mut source) = sources.get_mut(to) else { continue };
+fn take_back(
+	mut given_back: ResMut<GivenBack>,
+	mut params: ParamSet<(
+		(Single<(Entity, &mut TestSource)>, SceneNodes),
+		simple_api::Requester<SceneNodeData>,
+		OwnershipTaker<SceneNodeData>,
+	)>,
+	tick: Res<StateTick>,
+) {
+	let ids = std::mem::take(&mut given_back.0);
+	let now = DirtyState::Dirty { tick: tick.current_tick() + 1 };
+	for &id in &ids {
+		let entity = params.p0().0.0;
+		let (param_id, _) = params.p1().request(entity, &[simple_api::StorageRequestArgs { params: &id, allowed_tick: now }])[0];
+		let (source, scene) = params.p0();
+		let (_, mut source) = source.into_inner();
 		let (_, entry) = scene.get(id).expect("What takes a node has to know it");
-		source.take(id, entry.unwrap());
+		source.take(id, entry.unwrap(), now);
+		source.own_requests.insert(param_id, id);
+		params.p2().take(entity, &[id]);
 	}
-	params.p1().transfer(&mut transfers.into_iter().map(|(to, params)| TransferArgs { to, params }).collect());
+}
+
+fn cancel_received(mut params: ParamSet<(Single<(Entity, &mut TestSource)>, simple_api::Requester<SceneNodeData>)>) {
+	let (entity, mut source) = params.p0().into_inner();
+	let TestSource { own_requests, awaited, passing, .. } = &mut *source;
+	let cancels: Vec<_> = own_requests
+		.extract_if(|_, id| !awaited.contains_key(id) && !passing.iter().any(|given| given.id == *id && given.awaited.is_some()))
+		.map(|(param_id, _)| simple_api::CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None })
+		.collect();
+	params.p1().cancel(entity, &cancels);
 }
 
 fn give_back(app: &mut App, id: SceneNodeId) {
-	let to = app.world_mut().query_filtered::<Entity, With<TestSource>>().single(app.world()).unwrap();
-	app.world_mut().resource_mut::<Transfers>().0.push((to, id));
+	app.world_mut().resource_mut::<GivenBack>().0.push(id);
 }
 
 fn app() -> App {
@@ -326,11 +355,11 @@ fn app() -> App {
 		.register_producer_gather::<SceneNodesData, TestSource>()
 		.register_component_as::<dyn streaming_api::FulfillerAPI<SceneChildrenData>, TestSource>()
 		.register_ownership_fulfiller::<SceneNodeData, TestSource>()
-		.register_dyn_param::<OwnershipFulfillerParams<SceneNodeData>, TestOwnershipParams>()
-		.init_resource::<Transfers>()
+		.init_resource::<GivenBack>()
 		.add_systems(BileDataSchedule, (
-			dirty_test_data.in_set(BileDataSystemSet::PropagateDirty),
-			transfer_nodes.after(BileDataSystemSet::PropagateDirty).before(BileDataSystemSet::Cancel),
+			(receive_taken, dirty_test_data).chain().in_set(BileDataSystemSet::PropagateDirty),
+			take_back.after(BileDataSystemSet::PropagateDirty).before(BileDataSystemSet::Cancel),
+			cancel_received.in_set(BileDataSystemSet::Cancel),
 			pass_test_data.in_set(BileDataSystemSet::PassData),
 		));
 	{
@@ -424,6 +453,13 @@ fn x(app: &App, id: SceneNodeId) -> f32 {
 
 fn source(app: &mut App) -> Mut<'_, TestSource> {
 	app.world_mut().query::<&mut TestSource>().single_mut(app.world_mut()).unwrap()
+}
+
+/// What was passed of the node gets dirty, and the source does not pass it again.
+fn hold_back(app: &mut App, id: SceneNodeId) {
+	let mut source = source(app);
+	source.slow.insert(id);
+	source.diffs.push((id, None));
 }
 
 fn store(app: &mut App) -> Mut<'_, SceneStore> {
@@ -853,7 +889,7 @@ fn edited_all_the_time() {
 fn slow_nodes_only_hold_up_their_own_edits() {
 	let mut app = app();
 	load(&mut app, &[(0, 200, 0)]);
-	source(&mut app).slow = [*HOUSE].into();
+	hold_back(&mut app, *HOUSE);
 	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(60.0, 0.0, 0.0));
 	store(&mut app).change_parent(*DOOR, None, Transform::from_xyz(100.0, 0.0, 0.0));
 	store(&mut app).delete(*HOUSE);
@@ -869,7 +905,7 @@ fn slow_nodes_only_hold_up_their_own_edits() {
 fn edits_finish_after_the_node_is_unloaded() {
 	let mut app = app();
 	load(&mut app, &[(0, 100, 0)]);
-	source(&mut app).slow = [*HOUSE].into();
+	hold_back(&mut app, *HOUSE);
 	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(60.0, 0.0, 0.0));
 	settle(&mut app);
 	assert_eq!(load(&mut app, &[]), []);
@@ -919,6 +955,7 @@ struct Reader {
 impl simple_api::SimpleRequesterAPI<SceneNodeData> for Reader {
 	fn pass_data(&mut self, _: &[simple_api::PassDataArgs<'_, SceneNodeData>]) {}
 	fn dirty_data(&mut self, dirtied: &[simple_api::DirtyDataArgs<'_, SceneNodeData>]) { self.dirtied += dirtied.len(); }
+	fn fail(&mut self, _: &[simple_api::FailArgs]) { unreachable!("Every node has a source"); }
 }
 
 fn read(app: &mut App, reader: Entity, id: SceneNodeId, allowed_tick: DirtyState) -> ParamId {
@@ -1240,11 +1277,11 @@ fn children_are_not_dirtied_by_another_owner() {
 }
 
 #[test]
-fn children_can_be_requested_during_a_transfer() {
+fn children_can_be_requested_before_the_taken_node_is_passed() {
 	let mut app = app();
 	app.register_component_as::<dyn streaming_api::RequesterAPI<SceneChildrenData>, ChildrenReader>();
 	load(&mut app, &[(0, 200, 0)]);
-	source(&mut app).slow = [*HOUSE].into();
+	hold_back(&mut app, *HOUSE);
 	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(50.0, 0.0, 0.0));
 	settle(&mut app);
 	assert_given(&mut app, &[*HOUSE]);
@@ -1255,21 +1292,176 @@ fn children_can_be_requested_during_a_transfer() {
 }
 
 #[test]
-fn edits_wait_for_a_transfer_between_other_sources() {
+fn nodes_can_be_taken_again_before_they_are_passed() {
 	let mut app = app();
 	request_nodes(&mut app, &[*HOUSE]);
 	settle(&mut app);
-	source(&mut app).slow = [*HOUSE].into();
-	let other = app.world_mut().spawn_empty().id();
-	app.world_mut().resource_mut::<Transfers>().0.push((other, *HOUSE));
+	source(&mut app).entries.get_mut(&*HOUSE).unwrap().bounds = NonZeroRegion::new(IVec3::ZERO, UVec3::splat(45)).unwrap();
+	hold_back(&mut app, *HOUSE);
 	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(50.0, 0.0, 0.0));
 	settle(&mut app);
-	assert_eq!(x(&app, *HOUSE), 10.0);
+	assert_given(&mut app, &[*HOUSE]);
 	give_back(&mut app, *HOUSE);
+	settle(&mut app); // the store takes it again for the edit
+	assert_given(&mut app, &[*HOUSE]);
+	assert_eq!((x(&app, *HOUSE), bounds(&app, *HOUSE)), (10.0, (0, 30)));
 	source(&mut app).slow.clear();
 	settle(&mut app);
 	assert_given(&mut app, &[*HOUSE]);
+	assert_eq!((x(&app, *HOUSE), bounds(&app, *HOUSE)), (50.0, (0, 45)));
+}
+
+fn fail(app: &mut App, id: SceneNodeId) {
+	let param_id = source(app).readers.remove(&id).and_then(|reader| reader.param_id);
+	let given = source(app).passing.extract_if(.., |given| given.id == id).next();
+	let param_id = param_id.or(given.map(|given| given.param_id)).unwrap();
+	let entity = app.world_mut().query_filtered::<Entity, With<TestSource>>().single(app.world()).unwrap();
+	app.world_mut().run_system_once(move |mut failer: simple_api::DataFailer<SceneNodeData>| {
+		failer.fail(entity, &[simple_api::FailArgs { param_id, earliest: None }]);
+	}).unwrap();
+}
+
+#[test]
+fn nodes_are_edited_when_the_previous_owner_fails() {
+	let mut app = app();
+	load(&mut app, &[(0, 100, 0)]);
+	hold_back(&mut app, *HOUSE);
+	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(50.0, 0.0, 0.0));
+	settle(&mut app);
+	assert_given(&mut app, &[*HOUSE]);
+	assert_eq!(x(&app, *HOUSE), 10.0);
+	fail(&mut app, *HOUSE);
+	settle(&mut app);
+	assert_eq!((x(&app, *HOUSE), loaded(&mut app)), (50.0, vec![*HOUSE, *DOOR]));
+	assert_eq!(stored(&mut app, *HOUSE).unwrap().0, DirtyState::UpToDate);
+}
+
+#[test]
+fn nodes_are_edited_when_the_previous_owner_fails_after_they_were_unloaded() {
+	let mut app = app();
+	load(&mut app, &[(0, 100, 0)]);
+	hold_back(&mut app, *HOUSE);
+	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(50.0, 0.0, 0.0));
+	settle(&mut app);
+	assert_given(&mut app, &[*HOUSE]);
+	assert_eq!(load(&mut app, &[]), []);
+	fail(&mut app, *HOUSE);
+	assert_eq!(load(&mut app, &[(0, 100, 0)]), [*HOUSE, *DOOR]);
 	assert_eq!(x(&app, *HOUSE), 50.0);
+}
+
+#[test]
+fn nodes_can_be_taken_again_when_the_previous_owner_fails() {
+	let mut app = app();
+	load(&mut app, &[(0, 100, 0)]);
+	hold_back(&mut app, *HOUSE);
+	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(50.0, 0.0, 0.0));
+	settle(&mut app);
+	assert_given(&mut app, &[*HOUSE]);
+	give_back(&mut app, *HOUSE);
+	app.update();
+	fail(&mut app, *HOUSE);
+	source(&mut app).slow.clear(); // it gets the node from the store, and can pass that
+	settle(&mut app);
+	assert_given(&mut app, &[*HOUSE]);
+	assert_eq!((x(&app, *HOUSE), stored(&mut app, *HOUSE).unwrap().0), (50.0, DirtyState::UpToDate));
+}
+
+/// The door was in the house, now the house is in the door.
+fn swap_house_and_door(app: &mut App) {
+	load(app, &[(0, 100, 0)]);
+	hold_back(app, *HOUSE);
+	hold_back(app, *DOOR);
+	let mut changed = source(app);
+	changed.entries.insert(*HOUSE, entry(Some(*DOOR), 5.0, 30, false));
+	changed.entries.insert(*DOOR, entry(None, 15.0, 40, false));
+	changed.children.extend([(*WEST, vec![*DOOR]), (*DOOR, vec![*HOUSE]), (*HOUSE, vec![])]);
+	store(app).set_transform(*DOOR, Transform::from_xyz(50.0, 0.0, 0.0));
+	settle(app);
+	assert_given(app, &[*HOUSE, *DOOR]);
+}
+
+/// For a moment each of them is in the other one.
+#[test]
+fn taken_nodes_can_be_passed_one_after_the_other() {
+	let mut app = app();
+	swap_house_and_door(&mut app);
+	source(&mut app).slow.remove(&*HOUSE);
+	settle(&mut app);
+	source(&mut app).slow.clear();
+	settle(&mut app);
+	assert_eq!((world_x(&app, *DOOR), world_x(&app, *HOUSE), bounds(&app, *DOOR)), (50.0, 55.0, (0, 40)));
+	assert_eq!(parent(&app, *HOUSE), node(&app, *DOOR));
+}
+
+#[test]
+fn nodes_are_not_inside_of_themselves_when_the_previous_owner_fails() {
+	let pass = |app: &mut App, id| { source(app).slow.remove(&id); };
+	for (passed, failed, house_x) in [(*HOUSE, *DOOR, 55.0), (*DOOR, *HOUSE, 10.0)] {
+		for fails_first in [false, true] {
+			let mut app = app();
+			swap_house_and_door(&mut app);
+			if fails_first { fail(&mut app, failed) } else { pass(&mut app, passed) }
+			settle(&mut app);
+			if fails_first { pass(&mut app, passed) } else { fail(&mut app, failed) }
+			settle(&mut app);
+			assert_eq!(loaded(&mut app), [*HOUSE, *DOOR]);
+			assert_eq!([*HOUSE, *DOOR].map(|id| world_x(&app, id)), [house_x, 50.0]);
+			let house_parent = if failed == *DOOR { node(&app, *DOOR) } else { None };
+			assert_eq!([*HOUSE, *DOOR].map(|id| parent(&app, id)), [house_parent, None]);
+		}
+	}
+}
+
+#[test]
+fn nodes_stay_loaded_when_their_source_fails() {
+	let mut app = app();
+	load(&mut app, &[(150, 5, 0)]);
+	let tree = node(&app, *TREE);
+	hold_back(&mut app, *TREE);
+	settle(&mut app);
+	fail(&mut app, *TREE);
+	settle(&mut app);
+	assert_eq!((node(&app, *TREE), loaded(&mut app)), (tree, vec![*TREE]));
+	// It is requested again, and the source has it now
+	source(&mut app).slow.clear();
+	source(&mut app).change(*TREE, SceneNodeDiff::Transform(Transform::from_xyz(152.0, 0.0, 0.0)));
+	settle(&mut app);
+	assert_eq!((node(&app, *TREE), x(&app, *TREE)), (tree, 152.0));
+}
+
+#[test]
+fn nodes_are_requested_again_after_their_source_failed() {
+	let mut app = app();
+	source(&mut app).slow = [*TREE].into();
+	assert_eq!(load(&mut app, &[(0, 200, 0)]), [*HOUSE, *DOOR]);
+	fail(&mut app, *TREE);
+	source(&mut app).slow.clear();
+	settle(&mut app);
+	assert_eq!(loaded(&mut app), [*HOUSE, *DOOR, *TREE]);
+
+	// Also by the store, for the bounds of the house
+	store(&mut app).set_transform(*HOUSE, Transform::from_xyz(20.0, 0.0, 0.0));
+	settle(&mut app);
+	hold_back(&mut app, *DOOR);
+	settle(&mut app);
+	fail(&mut app, *DOOR);
+	source(&mut app).slow.clear();
+	source(&mut app).entries.get_mut(&*DOOR).unwrap().bounds = NonZeroRegion::new(IVec3::ZERO, UVec3::splat(70)).unwrap();
+	settle(&mut app);
+	assert_eq!(bounds(&app, *HOUSE), (0, 75));
+}
+
+#[test]
+fn particular_nodes_are_edited() {
+	let mut app = app();
+	request_nodes(&mut app, &[*TREE]);
+	settle(&mut app);
+	for x in [160.0, 170.0] {
+		store(&mut app).set_transform(*TREE, Transform::from_xyz(x, 0.0, 0.0));
+		settle(&mut app);
+		assert_eq!((world_x(&app, *TREE), stored(&mut app, *TREE).unwrap().0), (x, DirtyState::UpToDate));
+	}
 }
 
 #[test]
@@ -1391,7 +1583,8 @@ fn edit_randomly(seed: u64) {
 				if is_alive(&scene, id) { scene.remove(&id); }
 			}
 		}
-		source(&mut app).slow = (0..next(3)).map(|_| loaded_ids[next(7)]).collect();
+		source(&mut app).slow.clear();
+		for _ in 0..next(3) { hold_back(&mut app, loaded_ids[next(7)]); }
 		if next(3) == 0 {
 			let id = loaded_ids[next(7)];
 			let param_id = read(&mut app, reader, id, DirtyState::UpToDate);
