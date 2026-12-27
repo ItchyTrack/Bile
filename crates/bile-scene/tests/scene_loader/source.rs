@@ -70,7 +70,7 @@ impl TestSource {
 		id == ancestor || self.children.get(&ancestor).into_iter().flatten().any(|&child| self.is_in(id, child))
 	}
 
-	/// Goes on with what the other source has listed.
+	/// Goes on with what the other source has listed. It knows the scene, other sources have to request what is in the node.
 	fn take(&mut self, id: SceneNodeId, entry: SceneNodeEntry, awaited: DirtyState) {
 		self.given.remove(&id);
 		self.awaited.insert(id, awaited);

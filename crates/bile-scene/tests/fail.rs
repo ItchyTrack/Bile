@@ -295,6 +295,20 @@ fn fulfillers_do_not_wait_for_each_other<DT: DataType<Data: Default>>(mut test: 
 	assert_eq!(test.reader(third).failed, []);
 }
 
+fn fulfillers_can_wait_for_newer_data_of_another_one<DT: DataType<Data: Default>>(mut test: Test<DT>) {
+	let (first, second) = (test.first, test.second);
+	test.app.world_mut().entity_mut(second).insert(Reader::default());
+	test.set_cost(second, None);
+	let third = test.app.world_mut().spawn(Source { cost: Some(0.0), newest: UP_TO_DATE, requested: Vec::new(), param_id: None, canceled: 0 }).id();
+	test.request(Some(second), UP_TO_DATE);
+	test.set_cost(third, None);
+	test.set_cost(second, Some(2.0));
+	let reader = test.request(None, BEFORE);
+	test.fail(first, None);
+	assert_eq!((test.source(third).requested.len(), &test.source(second).requested[..]), (1, &[BEFORE][..]));
+	assert_eq!(test.reader(reader).failed, []);
+}
+
 fn data_stays_when_there_is_no_newer<DT: DataType<Data: Default>>(mut test: Test<DT>) {
 	let (first, second) = (test.first, test.second);
 	test.set_cost(second, None);
@@ -643,6 +657,7 @@ test_storages!(
 	the_earliest_failure_counts,
 	fulfillers_do_not_wait_for_themselves,
 	fulfillers_do_not_wait_for_each_other,
+	fulfillers_can_wait_for_newer_data_of_another_one,
 	data_stays_when_there_is_no_newer,
 	requesters_fail_when_nothing_else_has_the_data,
 );

@@ -58,9 +58,16 @@ impl Entry {
 		}
 	}
 
-	/// Also for newer data.
-	fn is_waiting(&self, requester: Entity, allowed_tick: DirtyState) -> bool {
-		self.requesters.get(&requester).is_some_and(|(waiting, _)| waiting.iter().any(|w| *w >= allowed_tick))
+	/// Those that wait for this data, or for newer data from one of them.
+	fn waiting_for(&self, allowed_tick: DirtyState) -> SmallVec<[Entity; 2]> {
+		let mut found: SmallVec<[Entity; 2]> = SmallVec::new();
+		loop {
+			let is_owed = |w: &DirtyState| *w > allowed_tick && found.iter().any(|owing| self.fulfillers.get(owing).is_some_and(|passed_on| passed_on.contains(w)));
+			let is_next = |waiting: &[DirtyState]| waiting.iter().any(|w| *w == allowed_tick || is_owed(w));
+			let next = self.requesters.iter().find(|(requester, (waiting, _))| !found.contains(requester) && is_next(waiting));
+			let Some((&next, _)) = next else { return found };
+			found.push(next);
+		}
 	}
 
 	pub(super) fn is_in_flight(&self, allowed_tick: DirtyState) -> bool {
@@ -82,7 +89,7 @@ impl SceneStorage {
 		for (entity, fulfiller) in fulfillers.iter().filter(|&(entity, _)| failed != Some(entity)) {
 			let costs = fulfiller.cost(&mut fulfiller_params, cost_args);
 			for ((best, cost), args) in best.iter_mut().zip(costs).zip(cost_args) {
-				if failed.is_some() && self.entries[args.param_id].is_waiting(entity, args.allowed_tick) { continue; }
+				if failed.is_some() && self.entries[args.param_id].waiting_for(args.allowed_tick).contains(&entity) { continue; }
 				if let Some(cost) = cost && best.is_none_or(|(best_cost, _)| cost < best_cost) { *best = Some((cost, entity)); }
 			}
 		}
