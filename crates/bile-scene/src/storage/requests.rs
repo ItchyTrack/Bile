@@ -86,10 +86,13 @@ impl SceneStorage {
 	) -> SmallVec<[usize; 1]> {
 		let (mut fulfillers, mut fulfiller_params, _) = storage_params.get::<RequesterSystemParams>();
 		let mut best: SmallVec<[Option<(f32, Entity)>; 8]> = smallvec::smallvec![None; cost_args.len()];
+		let waiting: SmallVec<[SmallVec<[Entity; 2]>; 8]> = cost_args.iter()
+			.map(|args| if failed.is_some() { self.entries[args.param_id].waiting_for(args.allowed_tick) } else { SmallVec::new() })
+			.collect();
 		for (entity, fulfiller) in fulfillers.iter().filter(|&(entity, _)| failed != Some(entity)) {
 			let costs = fulfiller.cost(&mut fulfiller_params, cost_args);
-			for ((best, cost), args) in best.iter_mut().zip(costs).zip(cost_args) {
-				if failed.is_some() && self.entries[args.param_id].waiting_for(args.allowed_tick).contains(&entity) { continue; }
+			for ((best, cost), waiting) in best.iter_mut().zip(costs).zip(&waiting) {
+				if waiting.contains(&entity) { continue; }
 				if let Some(cost) = cost && best.is_none_or(|(best_cost, _)| cost < best_cost) { *best = Some((cost, entity)); }
 			}
 		}

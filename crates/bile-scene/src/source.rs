@@ -35,7 +35,8 @@ impl SceneNodeRequest {
 /// does not include it anymore, so the lists with that are dirtied. For this the nodes have to be taken after
 /// `PropagateDirty` and before [`Cancel`](bile_data::BileDataSystemSet::Cancel), when both have the same requests.
 ///
-/// The parents of a node do not have to be listed, and loaded nodes outside of the region can be.
+/// The parents of a node do not have to be listed. Loaded nodes outside of the region can be, and those that were deleted, the
+/// data of these is `None`.
 pub struct SceneNodesData;
 
 impl DataType for SceneNodesData {
