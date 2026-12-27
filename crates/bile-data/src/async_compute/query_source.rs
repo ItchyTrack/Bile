@@ -6,7 +6,7 @@ use small_map::FxSmallMap;
 use smallvec::SmallVec;
 
 use crate::{
-	ArenaId, DirtyState, ParamId, cancel_range::{for_each_unheld_range, in_cancel_range}, dyn_system_params::DynSystemParams, id::IdMap, setup::DirtiedTick,
+	ArenaId, DirtyState, ParamId, cancel_range::{CancelRange, unheld_range_around}, dyn_system_params::DynSystemParams, id::IdMap, setup::DirtiedTick,
 };
 
 /// Key for [`DynSystemParams`] used by async compute query slots of a specific [`NodeQuery`](super::NodeQuery).
@@ -335,22 +335,19 @@ pub fn record_dirtied<P: Eq + Hash + Clone>(
 fn release_hold_ticks(
 	holds: &mut FxSmallMap<2, DirtyState, usize>,
 	allowed_tick: DirtyState,
-	mut cancel: impl FnMut(DirtyState, Option<DirtiedTick>),
+	mut cancel: impl FnMut(CancelRange),
 ) -> bool {
 	let Some(count) = holds.get_mut(&allowed_tick) else { return false };
 	*count -= 1;
 	if *count > 0 { return false; }
 	holds.remove(&allowed_tick);
 	if holds.is_empty() {
-		cancel(DirtyState::UpToDate, None);
+		cancel(CancelRange::ALL);
 		return true;
 	}
-	let held = holds.iter().map(|(&tick, _)| tick);
-	for_each_unheld_range(held, DirtyState::UpToDate, None, |latest, oldest| {
-		if in_cancel_range(allowed_tick, latest, oldest) {
-			cancel(latest, oldest);
-		}
-	});
+	if let Some(range) = unheld_range_around(holds.iter().map(|(&tick, _)| tick), allowed_tick) {
+		cancel(range);
+	}
 	false
 }
 
@@ -359,7 +356,7 @@ pub fn release_hold<P: Eq + Hash>(
 	active: &mut FxHashMap<P, FxSmallMap<2, DirtyState, usize>>,
 	params: &P,
 	allowed_tick: DirtyState,
-	cancel: impl FnMut(DirtyState, Option<DirtiedTick>),
+	cancel: impl FnMut(CancelRange),
 ) {
 	let Some(holds) = active.get_mut(params) else { return };
 	if release_hold_ticks(holds, allowed_tick, cancel) {
@@ -372,7 +369,7 @@ pub fn release_hold_id<Id: ArenaId>(
 	active: &mut IdMap<Id, FxSmallMap<2, DirtyState, usize>>,
 	id: Id,
 	allowed_tick: DirtyState,
-	cancel: impl FnMut(DirtyState, Option<DirtiedTick>),
+	cancel: impl FnMut(CancelRange),
 ) {
 	let Some(holds) = active.get_mut(id) else { return };
 	if release_hold_ticks(holds, allowed_tick, cancel) {

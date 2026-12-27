@@ -34,10 +34,8 @@ pub struct StorageRequestArgs<'a, DT: DataType> {
 pub struct CancelArgs {
 	/// Id of the Requested Params that should be canceled
 	pub param_id: ParamId,
-	/// What is the lastest request dirty state that should be cancelled.
-	pub latest: DirtyState,
-	/// The oldest unclean tick that should be canceled, so [`DirtyState::Dirty`]`{ tick: oldest }` is kept. None if everything up to latest.
-	pub oldest: Option<DirtiedTick>,
+	/// Range of dirty states that should be canceled.
+	pub range: crate::cancel_range::CancelRange,
 }
 
 /// API that requests uses to talk to the storage.

@@ -10,8 +10,8 @@ use bevy_trait_query::{One, RegisterExt};
 use crate::dyn_system_params::{DynParam, RegisterDynParam};
 use crate::id::IdMap;
 use crate::params::ParamIdAllocator;
-use crate::setup::DirtiedTick;
-use crate::{cancel_range::{for_each_unheld_range, in_cancel_range}, DataType, DirtyState, ParamId};
+use crate::cancel_range::{CancelRange, cancel_sorted};
+use crate::{DataType, DirtyState, ParamId};
 use super::api::{
 	StorageRequestArgs, CancelArgs, DirtyDataArgs, DynFulfillerParams, DynRequesterParams, DynStorageFulfillerParams, DynStorageRequesterParams, FailArgs, FulfillerAPI,
 	PassDataArgs, CostArgs, RequestArgs, RequesterAPI, StorageFailParams, StorageFulfillerAPI, StorageFulfillerParams, StoragePassDataArgs, StorageRequesterAPI, StorageRequesterParams
@@ -258,16 +258,14 @@ impl<DT: DataType> Storage<DT> {
 		keep_used: bool,
 	) {
 		let _zone = span!("simple::StorageRequesterAPI::cancel");
-		let mut cancel_grouped: SmallVec<[(Entity, ParamId, DirtyState, Option<DirtiedTick>); 8]> = SmallVec::new();
-		let mut cancelled: SmallVec<[DirtyState; 8]> = SmallVec::new();
-		let mut cancel_ranges: SmallVec<[(DirtyState, Option<DirtiedTick>); 8]> = SmallVec::new();
-		for &CancelArgs { param_id, latest, oldest } in cancels {
+		let mut cancel_grouped: SmallVec<[(Entity, ParamId, CancelRange); 8]> = SmallVec::new();
+		for &CancelArgs { param_id, range } in cancels {
 			let Some(entry) = self.entries.get_mut(param_id) else { continue; };
 			let Some((waiting, usage)) = entry.requesters.get_mut(&requester) else { continue; };
 			let prev_len = waiting.len();
-			waiting.retain(|w| !in_cancel_range(*w, latest, oldest));
+			waiting.retain(|&mut w| !range.contains(w));
 			let waited = waiting.len() != prev_len;
-			let used = !keep_used && usage.is_some_and(|usage| in_cancel_range(usage, latest, oldest));
+			let used = !keep_used && usage.is_some_and(|usage| range.contains(usage));
 			if used { *usage = None; }
 			if !waited && !used { continue; }
 			if waiting.is_empty() && usage.is_none() { entry.requesters.remove(&requester); }
@@ -275,7 +273,7 @@ impl<DT: DataType> Storage<DT> {
 				let fulfillers = std::mem::take(&mut entry.fulfillers);
 				cancel_grouped.extend(
 					fulfillers.into_iter()
-						.map(|(fulfiller, _)| (fulfiller, param_id, DirtyState::UpToDate, None)),
+						.map(|(fulfiller, _)| (fulfiller, param_id, CancelRange::ALL)),
 				);
 				self.diffs.clear_param(param_id);
 				self.params.remove(param_id);
@@ -284,26 +282,19 @@ impl<DT: DataType> Storage<DT> {
 			}
 			let Entry { requesters, fulfillers, stored_data, .. } = entry;
 			let source = stored_data.as_ref().map(|&(_, dirty_state, source)| (dirty_state, source));
-			let unwaited = |dirty_state: &DirtyState| in_cancel_range(*dirty_state, latest, oldest) && !requesters.iter().any(|(_, (waiting, _))| waiting.contains(dirty_state));
-			if fulfillers.iter().any(|(_, passed_on)| passed_on.iter().any(unwaited)) {
-				fulfillers.retain(|&fulfiller, passed_on| {
-					cancelled.clear();
-					cancelled.extend(passed_on.iter().copied().filter(unwaited));
-					let held = passed_on.iter().copied().filter(|dirty_state| !cancelled.contains(dirty_state))
-						.chain(source.filter(|&(_, s)| s == fulfiller).map(|(d, _)| d));
-					cancel_ranges.clear();
-					for_each_unheld_range(held, latest, oldest, |l, o| {
-						if cancelled.iter().any(|&dirty_state| in_cancel_range(dirty_state, l, o)) {
-							cancel_ranges.push((l, o));
-						}
-					});
-					passed_on.retain(|dirty_state| !cancel_ranges.iter().any(|&(l, o)| in_cancel_range(*dirty_state, l, o)));
-					cancel_grouped.extend(cancel_ranges.drain(..).map(|(l, o)| (fulfiller, param_id, l, o)));
-					!passed_on.is_empty() || source.is_some_and(|(_, s)| s == fulfiller)
-				});
-			}
+			fulfillers.retain(|&fulfiller, passed_on| {
+				let keep = source.filter(|&(_, s)| s == fulfiller).map(|(d, _)| d);
+				cancel_sorted(
+					passed_on,
+					range,
+					keep,
+					|dirty_state| !requesters.iter().any(|(_, (waiting, _))| waiting.contains(&dirty_state)),
+					|sub| cancel_grouped.push((fulfiller, param_id, sub)),
+				);
+				!passed_on.is_empty() || keep.is_some()
+			});
 			// The result of the diffs is also passed to requesters that wait for older data
-			self.diffs.cancel(param_id, |wanted| in_cancel_range(*wanted, latest, oldest) && !requesters.iter().any(|(_, (waiting, _))| waiting.iter().any(|w| w <= wanted)));
+			self.diffs.cancel(param_id, |wanted| range.contains(*wanted) && !requesters.iter().any(|(_, (waiting, _))| waiting.iter().any(|w| w <= wanted)));
 		}
 		if !cancel_grouped.is_empty() {
 			cancel_grouped.sort_by_key(|(entity, ..)| *entity);
@@ -314,10 +305,9 @@ impl<DT: DataType> Storage<DT> {
 				let entity = chunk[0].0;
 				if let Ok((_, mut found)) = fulfillers.get_mut(entity) {
 					args.clear();
-					args.extend(chunk.iter().map(|&(_, param_id, latest, oldest)| CancelArgs {
+					args.extend(chunk.iter().map(|&(_, param_id, range)| CancelArgs {
 						param_id,
-						latest,
-						oldest,
+						range,
 					}));
 					found.cancel(&mut fulfiller_params, &args);
 				}
@@ -473,7 +463,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 			failed.extend(entry.requesters.iter().filter_map(|(&requester, (waiting, _))| Some((requester, args.for_requester(waiting, &ticks)?))));
 		}
 		for &(requester, args) in &failed {
-			self.cancel_requests(&mut storage_params.p0(), requester, &[CancelArgs { param_id: args.param_id, latest: DirtyState::UpToDate, oldest: args.oldest }], true);
+			self.cancel_requests(&mut storage_params.p0(), requester, &[CancelArgs { param_id: args.param_id, range: CancelRange::after(args.oldest) }], true);
 		}
 		failed.sort_by_key(|(requester, _)| *requester);
 		let mut fulfiller_params = storage_params.p1();

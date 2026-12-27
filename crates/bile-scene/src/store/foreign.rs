@@ -1,6 +1,6 @@
 use bevy::prelude::*;
 use bile_data::{
-	DirtyState, IdMap, ParamId, StateTick,
+	DirtyState, IdMap, ParamId, StateTick, cancel_range::CancelRange,
 	simple::api::{CancelArgs, DirtyDataArgs, FailArgs, PassDataArgs, Requester, SimpleRequesterAPI, StorageRequestArgs},
 	streaming::api::{self as streaming_api, StreamId},
 };
@@ -72,7 +72,7 @@ pub(super) fn cancel_foreign_nodes(store: Single<(Entity, &mut ForeignNodes)>, m
 	let (store, mut foreign) = store.into_inner();
 	let ForeignNodes { wanted, requested, by_param, .. } = &mut *foreign;
 	let cancels: Vec<CancelArgs> = requested.extract_if(|id, _| !wanted.contains(id))
-		.map(|(_, node)| CancelArgs { param_id: node.param_id, latest: DirtyState::UpToDate, oldest: None })
+		.map(|(_, node)| CancelArgs { param_id: node.param_id, range: CancelRange::ALL })
 		.collect();
 	for cancel in &cancels { by_param.remove(cancel.param_id); }
 	if !cancels.is_empty() { requester.cancel(store, &cancels); }
@@ -175,7 +175,7 @@ pub(super) fn cancel_foreign_children(store: Single<(Entity, &mut ForeignChildre
 		// Stale ones are requested again in request_foreign_children
 		if !is_wanted || (node.stale && !node.streaming) {
 			by_param.remove(node.param_id);
-			cancels.push(streaming_api::CancelArgs { param_id: node.param_id, latest: DirtyState::UpToDate, oldest: None });
+			cancels.push(streaming_api::CancelArgs { param_id: node.param_id, range: CancelRange::ALL });
 		}
 		is_wanted
 	});

@@ -1,7 +1,7 @@
 use bevy::prelude::*;
 use bevy_trait_query::RegisterExt;
 use bile_data::{
-	BileDataSchedule, BileDataSystemSet, DirtyState, IdMap, ParamId,
+	BileDataSchedule, BileDataSystemSet, DirtyState, IdMap, ParamId, cancel_range::CancelRange,
 	streaming::{
 		api::{CancelArgs, DirtyDataArgs, FinishArgs, PushArgs, Requester, RequesterAPI, SimpleRequesterAPI, StorageRequestArgs, StreamId},
 		storage::BileAddStreamingStorage,
@@ -171,7 +171,7 @@ fn cancel_lists(mut loaders: Query<(Entity, &mut LoaderRequests)>, mut requester
 			// Stale ones are requested again in request_lists
 			if !is_wanted || (nodes.stale && !nodes.streaming) {
 				by_param.remove(nodes.param_id);
-				cancels.push(CancelArgs { param_id: nodes.param_id, latest: DirtyState::UpToDate, oldest: None });
+				cancels.push(CancelArgs { param_id: nodes.param_id, range: CancelRange::ALL });
 			}
 			is_wanted
 		});
@@ -200,7 +200,7 @@ fn unload_removed(remove: On<Remove<SceneLoader>>, mut commands: Commands, mut s
 	storage.wants_changed();
 	if let Ok(requests) = loaders.get(remove.entity) {
 		let cancels: Vec<_> = requests.requested.values()
-			.map(|nodes| CancelArgs { param_id: nodes.param_id, latest: DirtyState::UpToDate, oldest: None })
+			.map(|nodes| CancelArgs { param_id: nodes.param_id, range: CancelRange::ALL })
 			.collect();
 		if !cancels.is_empty() { commands.run_system_cached_with(cancel_removed, (remove.entity, cancels)); }
 	}

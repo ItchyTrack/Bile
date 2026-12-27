@@ -6,7 +6,7 @@ use bevy::{
 };
 use bevy_trait_query::{One, RegisterExt};
 use bile_data::{
-	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, IdMap, ParamId, ParamIdAllocator, cancel_range::{for_each_unheld_range, in_cancel_range}, dyn_system_params::{DynParam, RegisterDynParam}, setup::DirtiedTick, simple::{api::{
+	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, IdMap, ParamId, ParamIdAllocator, cancel_range::{CancelRange, cancel_sorted}, dyn_system_params::{DynParam, RegisterDynParam}, simple::{api::{
 		CancelArgs, CostArgs, DirtyDataArgs, DynFulfillerParams, DynRequesterParams,
 		DynStorageFulfillerParams, DynStorageRequesterParams, FailArgs, FulfillerAPI, PassDataArgs,
 		RequestArgs, RequesterAPI, StorageFailParams, StorageFulfillerAPI, StorageFulfillerParams,
@@ -383,17 +383,15 @@ impl<DT: ComponentData> ComponentStorage<DT> {
 		cancels: &[CancelArgs],
 		keep_used: bool,
 	) {
-		let mut cancel_grouped: SmallVec<[(Entity, ParamId, DirtyState, Option<DirtiedTick>); 8]> = SmallVec::new();
-		let mut cancelled: SmallVec<[DirtyState; 8]> = SmallVec::new();
-		let mut cancel_ranges: SmallVec<[(DirtyState, Option<DirtiedTick>); 8]> = SmallVec::new();
-		for &CancelArgs { param_id, latest, oldest } in cancels {
+		let mut cancel_grouped: SmallVec<[(Entity, ParamId, CancelRange); 8]> = SmallVec::new();
+		for &CancelArgs { param_id, range } in cancels {
 			if let Some(entry) = self.entries.get_mut(param_id)
 				&& let Some((waiting, usage)) = entry.requesters.get_mut(&requester)
 			{
 				let prev_len = waiting.len();
-				waiting.retain(|w| !in_cancel_range(*w, latest, oldest));
+				waiting.retain(|&mut w| !range.contains(w));
 				let waited = waiting.len() != prev_len;
-				let used = !keep_used && usage.is_some_and(|usage| in_cancel_range(usage, latest, oldest));
+				let used = !keep_used && usage.is_some_and(|usage| range.contains(usage));
 				if used { *usage = None; }
 				if waited || used {
 					if waiting.is_empty() && usage.is_none() { entry.requesters.remove(&requester); }
@@ -403,7 +401,7 @@ impl<DT: ComponentData> ComponentStorage<DT> {
 						if let Some((_, _, source)) = &mut entry.stored_data { *source = None; }
 						cancel_grouped.extend(
 							fulfillers.into_iter()
-								.map(|(fulfiller, _)| (fulfiller, param_id, DirtyState::UpToDate, None)),
+								.map(|(fulfiller, _)| (fulfiller, param_id, CancelRange::ALL)),
 						);
 						if entry.wanting.is_empty() {
 							self.params.remove(param_id);
@@ -412,26 +410,19 @@ impl<DT: ComponentData> ComponentStorage<DT> {
 					} else {
 						let Entry { requesters, fulfillers, stored_data, .. } = entry;
 						let source = stored_data.as_ref().and_then(|&(_, dirty_state, source)| source.map(|s| (dirty_state, s)));
-						let unwaited = |dirty_state: &DirtyState| in_cancel_range(*dirty_state, latest, oldest) && !requesters.iter().any(|(_, (waiting, _))| waiting.contains(dirty_state));
-						if fulfillers.iter().any(|(_, passed_on)| passed_on.iter().any(unwaited)) {
-							fulfillers.retain(|&fulfiller, passed_on| {
-								cancelled.clear();
-								cancelled.extend(passed_on.iter().copied().filter(unwaited));
-								let held = passed_on.iter().copied().filter(|dirty_state| !cancelled.contains(dirty_state))
-									.chain(source.filter(|&(_, s)| s == fulfiller).map(|(d, _)| d));
-								cancel_ranges.clear();
-								for_each_unheld_range(held, latest, oldest, |l, o| {
-									if cancelled.iter().any(|&dirty_state| in_cancel_range(dirty_state, l, o)) {
-										cancel_ranges.push((l, o));
-									}
-								});
-								passed_on.retain(|dirty_state| !cancel_ranges.iter().any(|&(l, o)| in_cancel_range(*dirty_state, l, o)));
-								cancel_grouped.extend(cancel_ranges.drain(..).map(|(l, o)| (fulfiller, param_id, l, o)));
-								!passed_on.is_empty() || source.is_some_and(|(_, s)| s == fulfiller)
-							});
-						}
+						fulfillers.retain(|&fulfiller, passed_on| {
+							let keep = source.filter(|&(_, s)| s == fulfiller).map(|(d, _)| d);
+							cancel_sorted(
+								passed_on,
+								range,
+								keep,
+								|dirty_state| !requesters.iter().any(|(_, (waiting, _))| waiting.contains(&dirty_state)),
+								|sub| cancel_grouped.push((fulfiller, param_id, sub)),
+							);
+							!passed_on.is_empty() || keep.is_some()
+						});
 						// The result of the diffs is also passed to requesters that wait for older data
-						self.diffs.cancel(param_id, |wanted| in_cancel_range(*wanted, latest, oldest) && !requesters.iter().any(|(_, (waiting, _))| waiting.iter().any(|w| w <= wanted)));
+						self.diffs.cancel(param_id, |wanted| range.contains(*wanted) && !requesters.iter().any(|(_, (waiting, _))| waiting.iter().any(|w| w <= wanted)));
 					}
 				}
 			}
@@ -445,10 +436,9 @@ impl<DT: ComponentData> ComponentStorage<DT> {
 				let entity = chunk[0].0;
 				if let Ok((_, mut found)) = fulfillers.get_mut(entity) {
 					args.clear();
-					args.extend(chunk.iter().map(|&(_, param_id, latest, oldest)| CancelArgs {
+					args.extend(chunk.iter().map(|&(_, param_id, range)| CancelArgs {
 						param_id,
-						latest,
-						oldest,
+						range,
 					}));
 					found.cancel(&mut fulfiller_params, &args);
 				}
@@ -606,7 +596,7 @@ impl<DT: ComponentData> StorageFulfillerAPI<DT> for ComponentStorage<DT> {
 			failed.extend(entry.requesters.iter().filter_map(|(&requester, (waiting, _))| Some((requester, args.for_requester(waiting, &ticks)?))));
 		}
 		for &(requester, args) in &failed {
-			self.cancel_requests(&mut storage_params.p0(), requester, &[CancelArgs { param_id: args.param_id, latest: DirtyState::UpToDate, oldest: args.oldest }], true);
+			self.cancel_requests(&mut storage_params.p0(), requester, &[CancelArgs { param_id: args.param_id, range: CancelRange::after(args.oldest) }], true);
 			if requester == self.entity { self.unsatisfied.insert(args.param_id); }
 		}
 		failed.sort_by_key(|(requester, _)| *requester);
@@ -672,7 +662,7 @@ fn cancel_unwanted<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>,
 		.into_iter()
 		// wanted again
 		.filter(|&param_id| !storage.entries.get(param_id).is_some_and(|entry| !entry.wanting.is_empty()))
-		.map(|param_id| CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None })
+		.map(|param_id| CancelArgs { param_id, range: CancelRange::ALL })
 		.collect();
 	if !cancels.is_empty() {
 		storage.cancel(&mut storage_params, storage.entity, &cancels);

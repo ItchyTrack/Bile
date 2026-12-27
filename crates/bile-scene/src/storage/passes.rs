@@ -2,6 +2,7 @@ use bevy::prelude::*;
 use bevy_trait_query::One;
 use bile_data::{
 	DirtyState, ParamId,
+	cancel_range::CancelRange,
 	dyn_system_params::DynParam,
 	simple::api::{
 		CancelArgs, CostArgs, DirtyDataArgs, DynRequesterParams, DynStorageFulfillerParams, FailArgs, PassDataArgs, RequesterAPI,
@@ -166,7 +167,7 @@ impl StorageFulfillerAPI<SceneNodeData> for SceneStorage {
 			failed.extend(entry.requesters.iter().filter_map(|(&requester, (waiting, _))| Some((requester, args.for_requester(waiting, &ticks)?))));
 		}
 		for &(requester, args) in &failed {
-			self.cancel_requests(&mut storage_params.p0(), requester, &[CancelArgs { param_id: args.param_id, latest: DirtyState::UpToDate, oldest: args.oldest }], true);
+			self.cancel_requests(&mut storage_params.p0(), requester, &[CancelArgs { param_id: args.param_id, range: CancelRange::after(args.oldest) }], true);
 			self.needs_requests |= requester == self.entity;
 		}
 		failed.sort_by_key(|(requester, _)| *requester);

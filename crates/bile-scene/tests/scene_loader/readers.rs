@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use bevy::{ecs::system::RunSystemOnce, prelude::*};
-use bile_data::{DirtyState, ParamId, simple::api as simple_api, streaming::api as streaming_api};
+use bile_data::{DirtyState, ParamId, cancel_range::CancelRange, simple::api as simple_api, streaming::api as streaming_api};
 use bile_scene::{SceneChildrenData, SceneNodeData, SceneNodeId, SceneNodesData, SceneNodesDiff};
 
 use crate::setup::{Request, scene_request};
@@ -28,7 +28,7 @@ pub fn read(app: &mut App, reader: Entity, id: SceneNodeId, allowed_tick: DirtyS
 
 pub fn cancel_read(app: &mut App, reader: Entity, param_id: ParamId) {
 	app.world_mut().run_system_once(move |mut requester: simple_api::Requester<SceneNodeData>| {
-		requester.cancel(reader, &[simple_api::CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None }]);
+		requester.cancel(reader, &[simple_api::CancelArgs { param_id, range: CancelRange::ALL }]);
 	}).unwrap();
 }
 
