@@ -177,13 +177,18 @@ pub(super) fn update_lists(
 	dirtier.mark_dirty(&dirtied);
 }
 
-pub(super) fn update_children_lists(mut store: Single<&mut SceneStore>, mut dirtier: streaming_api::DataDirtier<SceneChildrenData>) {
+pub(super) fn update_children_lists(mut store: Single<&mut SceneStore>, scene: SceneNodes, mut dirtier: streaming_api::DataDirtier<SceneChildrenData>) {
 	if !store.changed || store.children_lists.is_empty() { return; }
 	let mut lists = std::mem::take(&mut store.children_lists);
 	let mut diffs: Vec<(ParamId, SceneNodesDiff)> = Vec::new();
 	for (param_id, list) in lists.iter_mut() {
 		if list.dirty_state != DirtyState::UpToDate { continue; } // the new source dirties it
-		let children = store.children(list.id);
+		let mut children = store.children(list.id);
+		if store.nodes.get(&list.id).is_some_and(|node| node.entry.is_some()) {
+			// The previous owner has listed what is in it, also those whose new parent was not passed yet
+			children.retain(|&id| list.listed.contains(&id) || !store.is_dirty(&scene, id));
+			children.extend(list.listed.iter().filter(|&&id| store.is_dirty(&scene, id)));
+		}
 		diffs.extend(children.difference(&list.listed).map(|&id| (param_id, SceneNodesDiff::Added(id))));
 		diffs.extend(list.listed.difference(&children).map(|&id| (param_id, SceneNodesDiff::Removed(id))));
 		list.listed = children;

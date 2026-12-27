@@ -5,7 +5,7 @@ use bevy::{app::MainScheduleOrder, ecs::schedule::ScheduleLabel, prelude::*};
 
 /// The [`Resource`] responsible for storing which tick Bile is currently at.
 ///
-/// The value of the tick used to tell how when a piece of data was last valid.
+/// The value of the tick is used to tell when a piece of data was dirtied.
 #[derive(Resource, Default)]
 pub struct StateTick {
 	current_tick: u64, // Update once per bile schedule run

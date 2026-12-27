@@ -1,4 +1,5 @@
 use bevy::prelude::*;
+use bile_data::DirtyState;
 
 use crate::{SceneNodeAllocator, SceneNodeDiff, SceneNodeEntry, SceneNodeId, SceneNodes};
 use super::{Edit, SceneStore, StoredNode, foreign::ForeignNodes};
@@ -8,6 +9,12 @@ impl SceneStore {
 		if let Some(node) = self.nodes.get(&id) { return node.entry; }
 		let key = self.groups.key(id)?;
 		Some(SceneNodeEntry { parent: key.parent, transform: Transform::IDENTITY, bounds: self.groups.group(key).bounds, unloaded: true })
+	}
+
+	/// If its source still has to pass it, it can have another parent by now.
+	pub(super) fn is_dirty(&self, scene: &SceneNodes, id: SceneNodeId) -> bool {
+		if self.nodes.contains_key(&id) { return self.awaited.contains_key(&id); }
+		scene.get(id).is_some_and(|(dirty_state, _)| dirty_state != DirtyState::UpToDate)
 	}
 
 	/// Where a stored node is in the world, or what has no parent. `None` if it was deleted.
@@ -100,4 +107,3 @@ impl SceneStore {
 		}
 	}
 }
-

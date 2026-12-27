@@ -34,8 +34,9 @@ impl<DT: DataType> Default for Entry<DT> {
 }
 
 impl<DT: DataType> Entry<DT> {
+	/// Also for newer data.
 	fn is_waiting(&self, requester: Entity, allowed_tick: DirtyState) -> bool {
-		self.requesters.get(&requester).is_some_and(|(waiting, _)| waiting.contains(&allowed_tick))
+		self.requesters.get(&requester).is_some_and(|(waiting, _)| waiting.iter().any(|w| *w >= allowed_tick))
 	}
 }
 
@@ -82,7 +83,7 @@ impl<DT: DataType> Storage<DT> {
 		Some((*dirty_state, data.clone()))
 	}
 
-	/// Requests from the best fulfillers. If one `failed` then not from that, and not from what waits for the same data.
+	/// Requests from the best fulfillers. If one `failed` then not from that, and not from what waits for that data itself.
 	/// Returns the indices of what none can fulfill.
 	fn pass_on(
 		&mut self,
@@ -144,7 +145,6 @@ impl<DT: DataType> Storage<DT> {
 					}
 				}));
 				fulfillers.get_mut(entity).expect("It was just found").1.request(&mut fulfiller_params, &mut reg_requests);
-				reg_requests.clear();
 				for &(_, miss_idx) in chunk {
 					let param_id = cost_args[miss_idx].param_id;
 					let allowed_tick = cost_args[miss_idx].allowed_tick;
