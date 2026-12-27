@@ -8,7 +8,7 @@ use tracy_client::span;
 
 use crate::{
 	DataType, DirtyState, ParamId,
-	cancel_range::{for_each_unheld_range, in_cancel_range},
+	cancel_range::for_each_unheld_range,
 	dyn_system_params::{DynParam, RegisterDynParam},
 	id::{IdAllocator, IdMap},
 	params::ParamIdAllocator,
@@ -155,12 +155,12 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 		let Self { stream_ids, streams, params, streams_by_param } = self;
 		let mut cancelled: SmallVec<[DirtyState; 8]> = SmallVec::new();
 		let mut cancel_ranges: SmallVec<[CancelArgs; 8]> = SmallVec::new();
-		for &CancelArgs { param_id, latest, oldest } in cancels {
+		for &CancelArgs { param_id, range } in cancels {
 			let Some(param_streams) = streams_by_param.get_mut(param_id) else { continue; };
 			cancelled.clear();
 			param_streams.retain(|&mut stream_id| {
 				let Some(slot) = streams.get_mut(stream_id) else { return false; };
-				if !in_cancel_range(slot.allowed_tick, latest, oldest)
+				if !range.contains(slot.allowed_tick)
 					|| !slot.requesters.remove(&requester)
 					|| !slot.requesters.is_empty()
 				{
@@ -182,14 +182,14 @@ impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
 			if param_streams.is_empty() {
 				streams_by_param.remove(param_id);
 				params.remove(param_id);
-				for_each_unheld_range(std::iter::empty(), latest, oldest, |latest, oldest| {
-					cancel_ranges.push(CancelArgs { param_id, latest, oldest });
-				});
+				if !range.is_empty() {
+					cancel_ranges.push(CancelArgs { param_id, range });
+				}
 			} else {
 				let held = param_streams.iter().filter_map(|&stream_id| streams.get(stream_id).map(|slot| slot.allowed_tick));
-				for_each_unheld_range(held, latest, oldest, |latest, oldest| {
-					if cancelled.iter().any(|&allowed_tick| in_cancel_range(allowed_tick, latest, oldest)) {
-						cancel_ranges.push(CancelArgs { param_id, latest, oldest });
+				for_each_unheld_range(held, range, |sub| {
+					if cancelled.iter().any(|&allowed_tick| sub.contains(allowed_tick)) {
+						cancel_ranges.push(CancelArgs { param_id, range: sub });
 					}
 				});
 			}
@@ -298,7 +298,7 @@ impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
 			send_batch.clear();
 			send_batch.extend(group.iter().map(|&(_, idx)| {
 				let d = &dirtied[idx];
-				DirtyDataArgs { param_id: d.param_id, last_clean_tick: d.last_clean_tick, diff: d.diff }
+				DirtyDataArgs { param_id: d.param_id, dirtied_tick: d.dirtied_tick, diff: d.diff }
 			}));
 			requester_api.dirty_data(&mut requester_params, &send_batch);
 		}

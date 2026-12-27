@@ -4,7 +4,7 @@ use bevy::prelude::*;
 use bile_math::{BVH, NonZeroRegion, aabb_of_transformed_aabb};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::{NodeBounds, SceneNode};
+use crate::{NodeBounds, SceneNodeId};
 
 #[derive(Component, Debug)]
 pub struct SceneBvh(BVH<Entity>);
@@ -37,7 +37,7 @@ impl Deref for SceneBvh {
 	}
 }
 
-/// Marks a `SceneNode` whose `NodeBounds` was automatically derived from its children.
+/// Marks a scene node whose `NodeBounds` was automatically derived from its children.
 #[derive(Component, Default, Debug)]
 pub struct DerivedNodeBounds;
 
@@ -86,8 +86,8 @@ impl Deref for RootSceneBvh {
 
 fn scene_parent_of(
 	entity: Entity,
-	parents: &Query<&ChildOf, With<SceneNode>>,
-	scene_nodes: &Query<(), With<SceneNode>>,
+	parents: &Query<&ChildOf, With<SceneNodeId>>,
+	scene_nodes: &Query<(), With<SceneNodeId>>,
 ) -> Option<Entity> {
 	let parent = parents.get(entity).ok()?.parent();
 	scene_nodes.contains(parent).then_some(parent)
@@ -95,8 +95,8 @@ fn scene_parent_of(
 
 fn node_depth(
 	mut entity: Entity,
-	parents: &Query<&ChildOf, With<SceneNode>>,
-	scene_nodes: &Query<(), With<SceneNode>>,
+	parents: &Query<&ChildOf, With<SceneNodeId>>,
+	scene_nodes: &Query<(), With<SceneNodeId>>,
 ) -> usize {
 	let mut depth = 0;
 	while let Some(parent) = scene_parent_of(entity, parents, scene_nodes) {
@@ -109,17 +109,17 @@ fn node_depth(
 pub fn update_scene_bvhs(
 	mut commands: Commands,
 	mut root_bvh: ResMut<RootSceneBvh>,
-	mut removed_scene: RemovedComponents<SceneNode>,
+	mut removed_scene: RemovedComponents<SceneNodeId>,
 	mut removed_bounds: RemovedComponents<NodeBounds>,
 	mut removed_parent: RemovedComponents<ChildOf>,
-	scene_nodes: Query<(), With<SceneNode>>,
-	parents: Query<&ChildOf, With<SceneNode>>,
-	children_query: Query<&Children, With<SceneNode>>,
-	mut bvhs: Query<&mut SceneBvh, With<SceneNode>>,
+	scene_nodes: Query<(), With<SceneNodeId>>,
+	parents: Query<&ChildOf, With<SceneNodeId>>,
+	children_query: Query<&Children, With<SceneNodeId>>,
+	mut bvhs: Query<&mut SceneBvh, With<SceneNodeId>>,
 	mut bounds_set: ParamSet<(
-		Query<(Entity, Option<&ChildOf>), (With<SceneNode>, Or<(Added<SceneNode>, Changed<Transform>, Changed<NodeBounds>, Changed<ChildOf>)>)>,
-		Query<(&Transform, Option<&NodeBounds>), With<SceneNode>>,
-		Query<(Option<&mut NodeBounds>, Has<DerivedNodeBounds>), With<SceneNode>>,
+		Query<(Entity, Option<&ChildOf>), (With<SceneNodeId>, Or<(Added<SceneNodeId>, Changed<Transform>, Changed<NodeBounds>, Changed<ChildOf>)>)>,
+		Query<(&Transform, Option<&NodeBounds>), With<SceneNodeId>>,
+		Query<(Option<&mut NodeBounds>, Has<DerivedNodeBounds>), With<SceneNodeId>>,
 	)>,
 ) {
 	let mut dirty_parents: FxHashSet<Entity> = FxHashSet::default();

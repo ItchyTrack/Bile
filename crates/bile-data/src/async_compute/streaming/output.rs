@@ -14,11 +14,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::{
-	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId,
-	cancel_range::in_cancel_range,
-	dyn_system_params::DynSystemParams,
-	id::{EntryId, IdAllocator, IdMap},
-	streaming::api as streaming_api,
+	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId, cancel_range::CancelRange, dyn_system_params::DynSystemParams, id::{EntryId, IdAllocator, IdMap}, setup::DirtiedTick, streaming::api as streaming_api,
 };
 use super::super::{
 	builder::{AsyncComputeBuilder, ComputeTarget, register_node_once},
@@ -177,12 +173,12 @@ impl StreamEntryState {
 		self.streams.push(ActiveStream { stream_id, allowed_tick, passed: false });
 	}
 
-	fn on_cancel(&mut self, latest: DirtyState, oldest: Option<u64>) {
-		self.streams.retain(|s| !in_cancel_range(s.allowed_tick, latest, oldest));
-		if oldest.is_none() && latest == DirtyState::UpToDate {
+	fn on_cancel(&mut self, range: CancelRange) {
+		self.streams.retain(|s| !range.contains(s.allowed_tick));
+		if range.is_all() {
 			self.held.clear();
 		} else {
-			self.held.retain(|h| !in_cancel_range(*h, latest, oldest));
+			self.held.retain(|&h| !range.contains(h));
 		}
 	}
 
@@ -273,7 +269,7 @@ fn stream_on_stale_abort(
 
 pub(crate) enum StreamEvent<DT: DataType> {
 	Request(streaming_api::StreamId, ParamId, DT::Params, DirtyState),
-	Cancel(ParamId, DirtyState, Option<u64>),
+	Cancel(ParamId, CancelRange),
 }
 
 enum StreamRunPhase<Q: NodeQuery, DT: DataType> {
@@ -429,8 +425,8 @@ fn discard_stream_delivered<DT: DataType, Q: NodeQuery>(
 pub(crate) struct StreamPropagateScratch<Q: NodeQuery> {
 	slot_batches: Vec<Vec<Entity>>,
 	dirtied_per_node: Vec<Q::Dirtied>,
-	affected: FxHashMap<EntryId, (Option<u64>, Option<u64>)>,
-	to_mark_dirty: Vec<(ParamId, u64)>,
+	affected: FxHashMap<EntryId, (Option<DirtiedTick>, Option<DirtiedTick>)>,
+	to_mark_dirty: Vec<(ParamId, DirtiedTick)>,
 }
 
 impl<Q: NodeQuery> Default for StreamPropagateScratch<Q> {
@@ -453,7 +449,7 @@ pub(crate) fn stream_propagate_dirty<C, DT, Q, Map, Func, Dirtier>(
 	scratch: &mut StreamPropagateScratch<Q>,
 	core_ref: impl Fn(&C) -> &StreamCore<DT, Q, Map, Func>,
 	mut core_mut: impl FnMut(&mut C) -> &mut StreamCore<DT, Q, Map, Func>,
-	mut mark_dirty: impl FnMut(&mut bevy::ecs::system::SystemParamItem<'_, '_, Dirtier>, &[(ParamId, u64)]),
+	mut mark_dirty: impl FnMut(&mut bevy::ecs::system::SystemParamItem<'_, '_, Dirtier>, &[(ParamId, DirtiedTick)]),
 ) where
 	C: Component<Mutability = Mutable>,
 	DT: DataType,
@@ -511,7 +507,7 @@ pub(crate) fn stream_propagate_dirty<C, DT, Q, Map, Func, Dirtier>(
 			for (entry_id, (active_tick, delivered_tick)) in affected.drain() {
 				let Some(entry) = core.entries.get_mut(entry_id) else { continue };
 				if let Some(tick) = active_tick && let Some(run) = &mut entry.active_run {
-					run.dirty_state = run.dirty_state.min(DirtyState::Dirty { tick });
+					run.dirty_state = run.dirty_state.min(DirtyState::Dirty(tick));
 					if !entry.stream.any_waiting_satisfied(run.dirty_state) {
 						queue_evaluate(entry_id, entry, &mut core.to_evaluate);
 					}
@@ -708,10 +704,10 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 						entry.stream.on_request(stream_id, allowed_tick);
 						queue_evaluate(entry_id, entry, &mut core.to_evaluate);
 					}
-					StreamEvent::Cancel(param_id, latest, oldest) => {
+					StreamEvent::Cancel(param_id, range) => {
 						let Some(&entry_id) = core.by_param.get(param_id) else { continue };
 						let Some(entry) = core.entries.get_mut(entry_id) else { continue };
-						entry.stream.on_cancel(latest, oldest);
+						entry.stream.on_cancel(range);
 						if !entry.stream.is_active() {
 							core.by_param.remove(param_id);
 							let entry = core.entries.remove(entry_id).expect("just found");
@@ -1128,7 +1124,7 @@ where
 
 	fn cancel(&mut self, _fulfiller_params: &mut streaming_api::DynFulfillerParams<DT>, cancels: &[streaming_api::CancelArgs]) {
 		for cancel in cancels {
-			self.core.events.push(StreamEvent::Cancel(cancel.param_id, cancel.latest, cancel.oldest));
+			self.core.events.push(StreamEvent::Cancel(cancel.param_id, cancel.range));
 		}
 	}
 }
@@ -1154,7 +1150,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 		|node| &mut node.core,
 		|dirtier, entries| {
 			let dirtied: SmallVec<[streaming_api::DirtyDataArgs<'_, DT>; 8]> = entries.iter()
-				.map(|&(param_id, tick)| streaming_api::DirtyDataArgs { param_id, last_clean_tick: tick, diff: None })
+				.map(|&(param_id, tick)| streaming_api::DirtyDataArgs { param_id, dirtied_tick: tick, diff: None })
 				.collect();
 			dirtier.mark_dirty(&dirtied);
 		},

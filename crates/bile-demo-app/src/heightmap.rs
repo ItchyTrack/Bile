@@ -2,7 +2,7 @@ use std::{collections::{BTreeSet, HashMap}, sync::Arc};
 
 use bevy::{prelude::*, tasks::{block_on, AsyncComputeTaskPool, Task}};
 use bevy_trait_query::RegisterExt;
-use bile_data::{DataType, DirtyState, IdMap, ParamId, btree_drain, cancel_range::in_cancel_range};
+use bile_data::{DataType, DirtyState, IdMap, ParamId, btree_drain};
 use bile_data::simple::{
 	self,
 	api::{CancelArgs, CostArgs, DataDirtier, DataPasser, DirtyDataArgs, FulfillerAPI, RequestArgs, SimpleFulfillerAPI, StoragePassDataArgs},
@@ -153,11 +153,11 @@ impl SimpleFulfillerAPI<Heightmap> for HeightmapSource {
 	}
 
 	fn cancel(&mut self, cancels: &[CancelArgs]) {
-		for &CancelArgs { param_id, latest, oldest } in cancels {
+		for &CancelArgs { param_id, range } in cancels {
 			let Some(&tile_key) = self.by_param.get(param_id) else { continue; };
 			let Some((_, waiting, used)) = self.live.get_mut(&tile_key) else { continue; };
-			waiting.retain(|&dirty_state| !in_cancel_range(dirty_state, latest, oldest));
-			if used.is_some_and(|used| in_cancel_range(used, latest, oldest)) { *used = None; }
+			waiting.retain(|&dirty_state| !range.contains(dirty_state));
+			if used.is_some_and(|used| range.contains(used)) { *used = None; }
 			if waiting.is_empty() && used.is_none() {
 				self.live.remove(&tile_key);
 				self.by_param.remove(param_id);
@@ -201,14 +201,14 @@ fn apply_height_edits(
 	let mut source = source.into_inner();
 	source.sampler = field.sampler.clone();
 	let touched = |tile_key: &TileKey| edited.iter().any(|rect| !footprint(*tile_key).intersect(*rect).is_empty());
-	let tick = dirtier.current_tick();
+	let tick = dirtier.dirtied_tick();
 
 	for (_, _, dirty_state) in source.tasks.iter_mut().filter(|(tile_key, ..)| touched(tile_key)) {
-		*dirty_state = (*dirty_state).min(DirtyState::Dirty { tick });
+		*dirty_state = (*dirty_state).min(DirtyState::Dirty(tick));
 	}
 	let dirtied: SmallVec<[DirtyDataArgs<'_, Heightmap>; 8]> = source.live.iter()
 		.filter(|(tile_key, _)| touched(tile_key))
-		.map(|(_, &(param_id, ..))| DirtyDataArgs { param_id, last_clean_tick: tick, diff: Some(&raised) })
+		.map(|(_, &(param_id, ..))| DirtyDataArgs { param_id, dirtied_tick: tick, diff: Some(&raised) })
 		.collect();
 	if !dirtied.is_empty() {
 		dirtier.mark_dirty(&dirtied);

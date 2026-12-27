@@ -14,11 +14,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::{
-	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId,
-	cancel_range::in_cancel_range,
-	dyn_system_params::DynSystemParams,
-	id::{EntryId, IdAllocator, IdMap},
-	simple::api as simple_api,
+	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId, cancel_range::CancelRange, dyn_system_params::DynSystemParams, id::{EntryId, IdAllocator, IdMap}, setup::DirtiedTick, simple::api as simple_api,
 };
 use super::super::{
 	builder::{AsyncComputeBuilder, ComputeTarget, register_node_once},
@@ -217,13 +213,13 @@ impl<Q: NodeQuery, DT: DataType> SimpleParamEntry<Q, DT> {
 		}
 	}
 
-	fn cancel(&mut self, latest: DirtyState, oldest: Option<u64>) {
-		if oldest.is_none() && latest == DirtyState::UpToDate {
+	fn cancel(&mut self, range: CancelRange) {
+		if range.is_all() {
 			self.waiting.clear();
 		} else {
-			self.waiting.retain(|w| !in_cancel_range(*w, latest, oldest));
+			self.waiting.retain(|&w| !range.contains(w));
 		}
-		if self.used.is_some_and(|used| in_cancel_range(used, latest, oldest)) {
+		if self.used.is_some_and(|used| range.contains(used)) {
 			self.used = None;
 		}
 	}
@@ -253,7 +249,7 @@ impl<Q: NodeQuery, DT: DataType> SimpleParamEntry<Q, DT> {
 
 enum SimpleEvent<DT: DataType> {
 	Request(ParamId, DT::Params, DirtyState),
-	Cancel(ParamId, DirtyState, Option<u64>),
+	Cancel(ParamId, CancelRange),
 }
 
 struct SimplePendingSpawn<DT: DataType, Q: NodeQuery> {
@@ -358,7 +354,7 @@ where
 
 	fn cancel(&mut self, cancels: &[simple_api::CancelArgs]) {
 		for cancel in cancels {
-			self.events.push(SimpleEvent::Cancel(cancel.param_id, cancel.latest, cancel.oldest));
+			self.events.push(SimpleEvent::Cancel(cancel.param_id, cancel.range));
 		}
 	}
 }
@@ -366,8 +362,8 @@ where
 struct SimplePropagateScratch<Q: NodeQuery> {
 	slot_batches: Vec<Vec<Entity>>,
 	dirtied_per_node: Vec<Q::Dirtied>,
-	affected: FxHashMap<EntryId, (Option<u64>, Option<u64>)>,
-	to_mark_dirty: Vec<(ParamId, u64)>,
+	affected: FxHashMap<EntryId, (Option<DirtiedTick>, Option<DirtiedTick>)>,
+	to_mark_dirty: Vec<(ParamId, DirtiedTick)>,
 }
 
 impl<Q: NodeQuery> Default for SimplePropagateScratch<Q> {
@@ -443,7 +439,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 			for (entry_id, (active_tick, delivered_tick)) in affected.drain() {
 				let Some(entry) = node.entries.get_mut(entry_id) else { continue };
 				let dirty = if let Some(tick) = active_tick && let Some(run) = &mut entry.active_run {
-					run.dirty_state = run.dirty_state.min(DirtyState::Dirty { tick });
+					run.dirty_state = run.dirty_state.min(DirtyState::Dirty(tick));
 					Some(run.dirty_state)
 				} else {
 					None
@@ -461,7 +457,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 	if !to_mark_dirty.is_empty() {
 		let mut dirtier = params.p2();
 		let dirtied: SmallVec<[simple_api::DirtyDataArgs<'_, DT>; 8]> = to_mark_dirty.iter()
-			.map(|&(param_id, tick)| simple_api::DirtyDataArgs { param_id, last_clean_tick: tick, diff: None })
+			.map(|&(param_id, tick)| simple_api::DirtyDataArgs { param_id, dirtied_tick: tick, diff: None })
 			.collect();
 		dirtier.mark_dirty(&dirtied);
 		drop(dirtied);
@@ -644,10 +640,10 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 						entry.waiting.insert(allowed_tick);
 						queue_evaluate(entry_id, entry, &mut node.to_evaluate);
 					}
-					SimpleEvent::Cancel(param_id, latest, oldest) => {
+					SimpleEvent::Cancel(param_id, range) => {
 						let Some(&entry_id) = node.by_param.get(param_id) else { continue };
 						let Some(entry) = node.entries.get_mut(entry_id) else { continue };
-						entry.cancel(latest, oldest);
+						entry.cancel(range);
 						if !entry.is_active() {
 							node.by_param.remove(param_id);
 							let entry = node.entries.remove(entry_id).expect("just found");

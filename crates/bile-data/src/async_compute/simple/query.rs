@@ -7,10 +7,7 @@ use small_map::FxSmallMap;
 use smallvec::SmallVec;
 
 use crate::{
-	DataType, DirtyState, ParamId,
-	dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam},
-	id::IdMap,
-	simple::api as simple_api,
+	DataType, DirtyState, ParamId, dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam}, id::IdMap, setup::DirtiedTick, simple::api as simple_api,
 };
 use super::super::query_source::{CompletedBatch, QuerySource, mark_query_source_registered, record_dirtied, release_hold_id};
 
@@ -21,7 +18,7 @@ pub struct Simple<DT: DataType>(PhantomData<fn() -> DT>);
 pub struct SimpleQuerySlot<DT: DataType> {
 	active: IdMap<ParamId, FxSmallMap<2, DirtyState, usize>>,
 	passed: CompletedBatch<ParamId, DT::Data>,
-	dirtied: FxHashMap<ParamId, u64>,
+	dirtied: FxHashMap<ParamId, DirtiedTick>,
 }
 
 impl<DT: DataType> Default for SimpleQuerySlot<DT> {
@@ -43,8 +40,13 @@ impl<DT: DataType> simple_api::SimpleRequesterAPI<DT> for SimpleQuerySlot<DT> {
 
 	fn dirty_data(&mut self, dirtied: &[simple_api::DirtyDataArgs<'_, DT>]) {
 		for dirty in dirtied {
-			record_dirtied(&mut self.dirtied, &dirty.param_id, dirty.last_clean_tick);
+			record_dirtied(&mut self.dirtied, &dirty.param_id, dirty.dirtied_tick);
 		}
+	}
+
+	// TODO: the node should fail its own requests that depend on this data
+	fn fail(&mut self, _: &[simple_api::FailArgs]) {
+		panic!("No fulfiller of {} can fulfill the request", std::any::type_name::<DT>());
 	}
 }
 
@@ -103,8 +105,8 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 		let mut slot_data = slots.get_mut(slot).expect("SimpleQuerySlot entity missing");
 		let mut cancels: SmallVec<[simple_api::CancelArgs; 8]> = SmallVec::new();
 		for &(param_id, allowed_tick) in releases {
-			release_hold_id(&mut slot_data.active, param_id, allowed_tick, |latest, oldest| {
-				cancels.push(simple_api::CancelArgs { param_id, latest, oldest });
+			release_hold_id(&mut slot_data.active, param_id, allowed_tick, |range| {
+				cancels.push(simple_api::CancelArgs { param_id, range });
 			});
 		}
 		if !cancels.is_empty() {
@@ -115,7 +117,7 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 	fn drain_dirtied<K: ?Sized + 'static>(
 		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
-		out: &mut FxHashMap<ParamId, u64>,
+		out: &mut FxHashMap<ParamId, DirtiedTick>,
 	) {
 		out.clear();
 		let (mut slots, _) = dyn_params.get::<SimpleSlotDynParam<DT>>();

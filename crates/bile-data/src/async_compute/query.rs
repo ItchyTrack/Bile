@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use variadics_please::all_tuples_enumerated;
 
-use crate::{DirtyState, ParamId, dyn_system_params::DynSystemParams, id::IdMap};
+use crate::{DirtyState, ParamId, dyn_system_params::DynSystemParams, id::IdMap, setup::DirtiedTick};
 use super::query_source::{CompletedBatch, QuerySource, SingleDepTracker};
 
 // ============================ QueryBatch (for Before<B>) ============================
@@ -105,7 +105,7 @@ pub trait QueryBatch: Send + Sync + 'static {
 	fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
 		dirtied: &Self::Dirtied,
 		tracker: &Self::Tracker<Out>,
-		on_entry: &mut impl FnMut(&Out, u64, bool, bool),
+		on_entry: &mut impl FnMut(&Out, DirtiedTick, bool, bool),
 	);
 
 	fn release<K: ?Sized + 'static>(
@@ -128,7 +128,7 @@ impl<S: QuerySource> QueryBatch for S {
 	type State = SingleBatchState<S>;
 	type HeldDeps = (ParamId, DirtyState);
 	type Completed = CompletedBatch<ParamId, S::Output>;
-	type Dirtied = FxHashMap<ParamId, u64>;
+	type Dirtied = FxHashMap<ParamId, DirtiedTick>;
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = SingleDepTracker<ParamId, Out>;
 
 	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>) {
@@ -254,7 +254,7 @@ impl<S: QuerySource> QueryBatch for S {
 	fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
 		dirtied: &Self::Dirtied,
 		tracker: &Self::Tracker<Out>,
-		on_entry: &mut impl FnMut(&Out, u64, bool, bool),
+		on_entry: &mut impl FnMut(&Out, DirtiedTick, bool, bool),
 	) {
 		tracker.for_each_held_dirtied(dirtied, on_entry);
 	}
@@ -430,7 +430,7 @@ impl<B: QueryBatch> QueryBatch for Option<B> {
 	fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
 		dirtied: &Self::Dirtied,
 		tracker: &Self::Tracker<Out>,
-		on_entry: &mut impl FnMut(&Out, u64, bool, bool),
+		on_entry: &mut impl FnMut(&Out, DirtiedTick, bool, bool),
 	) {
 		B::collect_dirtied(dirtied, tracker, on_entry);
 	}
@@ -608,7 +608,7 @@ impl<B: QueryBatch> QueryBatch for Vec<B> {
 	fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
 		dirtied: &Self::Dirtied,
 		tracker: &Self::Tracker<Out>,
-		on_entry: &mut impl FnMut(&Out, u64, bool, bool),
+		on_entry: &mut impl FnMut(&Out, DirtiedTick, bool, bool),
 	) {
 		B::collect_dirtied(dirtied, tracker, on_entry);
 	}
@@ -972,7 +972,7 @@ pub trait NodeQuery: Send + Sync + 'static {
 	fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
 		dirtied: &Self::Dirtied,
 		tracker: &Self::Tracker<Out>,
-		on_entry: &mut impl FnMut(&Out, u64, bool, bool),
+		on_entry: &mut impl FnMut(&Out, DirtiedTick, bool, bool),
 	);
 
 	fn release_deps<K: ?Sized + 'static>(
@@ -1133,7 +1133,7 @@ impl<B: QueryBatch> NodeQuery for Before<B> {
 	fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
 		dirtied: &Self::Dirtied,
 		tracker: &Self::Tracker<Out>,
-		on_entry: &mut impl FnMut(&Out, u64, bool, bool),
+		on_entry: &mut impl FnMut(&Out, DirtiedTick, bool, bool),
 	) {
 		B::collect_dirtied(dirtied, tracker, on_entry);
 	}
@@ -1155,7 +1155,7 @@ impl<S: QuerySource> NodeQuery for During<S> {
 	type State = DuringRunState<S>;
 	type HeldDeps = Vec<(ParamId, DirtyState)>;
 	type Completed = CompletedBatch<ParamId, S::Output>;
-	type Dirtied = FxHashMap<ParamId, u64>;
+	type Dirtied = FxHashMap<ParamId, DirtiedTick>;
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = SingleDepTracker<ParamId, Out>;
 
 	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>) {
@@ -1373,7 +1373,7 @@ impl<S: QuerySource> NodeQuery for During<S> {
 	fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
 		dirtied: &Self::Dirtied,
 		tracker: &Self::Tracker<Out>,
-		on_entry: &mut impl FnMut(&Out, u64, bool, bool),
+		on_entry: &mut impl FnMut(&Out, DirtiedTick, bool, bool),
 	) {
 		tracker.for_each_held_dirtied(dirtied, on_entry);
 	}
@@ -1554,7 +1554,7 @@ macro_rules! impl_node_query_tuple {
 			fn collect_dirtied<Out: Eq + Hash + Clone + Send + Sync + 'static>(
 				dirtied: &Self::Dirtied,
 				tracker: &Self::Tracker<Out>,
-				on_entry: &mut impl FnMut(&Out, u64, bool, bool),
+				on_entry: &mut impl FnMut(&Out, DirtiedTick, bool, bool),
 			) {
 				$($query::collect_dirtied(&dirtied.$index, &tracker.$index, on_entry);)*
 			}
