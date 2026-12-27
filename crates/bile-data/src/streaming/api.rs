@@ -7,7 +7,7 @@ use bevy_trait_query::One;
 use smallvec::SmallVec;
 use tracy_client::span;
 
-use crate::{ArenaId, DataType, DirtyState, ParamId, StateTick, dyn_system_params::DynSystemParams};
+use crate::{ArenaId, DataType, DirtyState, ParamId, StateTick, dyn_system_params::DynSystemParams, setup::DirtiedTick};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StreamId(pub u64);
@@ -50,7 +50,7 @@ pub struct CancelArgs {
 	pub param_id: ParamId,
 	pub latest: DirtyState,
 	/// The oldest unclean tick that should be canceled, so [`DirtyState::Dirty`]`{ tick: oldest }` is kept. None if everything up to latest.
-	pub oldest: Option<u64>,
+	pub oldest: Option<DirtiedTick>,
 }
 
 #[bevy_trait_query::queryable]
@@ -109,7 +109,7 @@ pub struct FinishArgs {
 
 pub struct DirtyDataArgs<'a, DT: DataType> {
 	pub param_id: ParamId,
-	pub dirtied_tick: u64,
+	pub dirtied_tick: DirtiedTick,
 	pub diff: Option<&'a DT::Diff>,
 }
 
@@ -206,8 +206,8 @@ pub struct DataDirtier<'w, 's, DT: DataType> {
 
 impl<DT: DataType> DataDirtier<'_, '_, DT> {
 	// The tick a leaf source dirties with, a node that passes on a dirty uses the tick it got
-	pub fn current_tick(&self) -> u64 {
-		self.bile_state_tick.current_tick()
+	pub fn dirtied_tick(&self) -> DirtiedTick {
+		self.bile_state_tick.dirtied_tick()
 	}
 	pub fn mark_dirty(&mut self, dirtied: &[DirtyDataArgs<'_, DT>]) {
 		let _zone = span!("streaming::DataDirtier::mark_dirty");

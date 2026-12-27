@@ -170,7 +170,7 @@ pub(super) fn update_lists(
 	needed.children.extend(store.nodes.keys()); // keeps the requests that the children lists continue
 	(foreign.wanted, children.wanted) = (needed.nodes, needed.children);
 	if diffs.is_empty() { return; }
-	let dirtied_tick = dirtier.current_tick();
+	let dirtied_tick = dirtier.dirtied_tick();
 	let dirtied: Vec<_> = diffs.iter()
 		.map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id: *param_id, dirtied_tick, diff: diff.as_ref() })
 		.collect();
@@ -194,7 +194,7 @@ pub(super) fn update_children_lists(mut store: Single<&mut SceneStore>, scene: S
 	}
 	store.children_lists = lists;
 	if diffs.is_empty() { return; }
-	let dirtied_tick = dirtier.current_tick();
+	let dirtied_tick = dirtier.dirtied_tick();
 	let dirtied: Vec<_> = diffs.iter()
 		.map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id: *param_id, dirtied_tick, diff: Some(diff) })
 		.collect();
@@ -205,7 +205,7 @@ pub(super) fn dirty_nodes(mut store: Single<&mut SceneStore>, mut dirtier: simpl
 	store.changed = false;
 	if store.diffs.is_empty() { return; }
 	let diffs = std::mem::take(&mut store.diffs);
-	let dirtied_tick = dirtier.current_tick();
+	let dirtied_tick = dirtier.dirtied_tick();
 	let dirtied: Vec<_> = diffs.iter()
 		.filter_map(|(id, diff)| Some(simple_api::DirtyDataArgs { param_id: store.readers.get(id)?.param_id, dirtied_tick, diff: diff.as_ref() }))
 		.collect();

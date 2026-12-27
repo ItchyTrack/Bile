@@ -106,7 +106,7 @@ impl StorageFulfillerAPI<SceneNodeData> for SceneStorage {
 						self.needs_loading = true;
 					}
 					// Diffs can only be applied to clean data, so it has to be requested again
-					_ => *dirty_state = (*dirty_state).min(DirtyState::Dirty { tick: dirtied_tick }),
+					_ => *dirty_state = (*dirty_state).min(DirtyState::Dirty(dirtied_tick)),
 				}
 				self.needs_requests = true;
 			}
@@ -124,7 +124,7 @@ impl StorageFulfillerAPI<SceneNodeData> for SceneStorage {
 	}
 
 	fn fail(&mut self, storage_params: &mut StorageFailParams<SceneNodeData>, fulfiller: Entity, fails: &[FailArgs]) {
-		let current_tick = storage_params.p2().current_tick();
+		let current_tick = storage_params.p2().dirtied_tick();
 		let mut dirtied: SmallVec<[DirtyDataArgs<'_, SceneNodeData>; 8]> = SmallVec::new();
 		let mut waited: SmallVec<[(FailArgs, SceneNodeId, DirtyState); 8]> = SmallVec::new();
 		for &args in fails {

@@ -7,7 +7,7 @@ use small_map::FxSmallSet;
 use smallvec::SmallVec;
 use tracy_client::span;
 
-use crate::{BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId, StateTick, cancel_range::in_cancel_range, dyn_system_params::{DynParam, RegisterDynParam}, id::IdMap};
+use crate::{BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId, StateTick, cancel_range::in_cancel_range, dyn_system_params::{DynParam, RegisterDynParam}, id::IdMap, setup::DirtiedTick};
 use super::api::{CancelArgs, DirtyDataArgs, DynFulfillerParams, DynStorageFulfillerParams, FulfillerAPI, FulfillerParams, StorageFulfillerAPI, StoragePushArgs, StreamId, CostArgs, RequestArgs};
 
 // ============================ Producing API ============================
@@ -186,8 +186,8 @@ pub struct DataDirtier<'w, 's, DT: DataType> {
 
 impl<DT: DataType> DataDirtier<'_, '_, DT> {
 	// The tick a leaf source dirties with, a node that passes on a dirty uses the tick it got
-	pub fn current_tick(&self) -> u64 {
-		self.bile_state_tick.current_tick()
+	pub fn dirtied_tick(&self) -> DirtiedTick {
+		self.bile_state_tick.dirtied_tick()
 	}
 	pub fn mark_dirty(&mut self, dirtied: &[DirtyDataArgs<'_, DT>]) {
 		let _zone = span!("streaming::GatherDataDirtier::mark_dirty");

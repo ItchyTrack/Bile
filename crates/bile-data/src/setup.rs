@@ -12,9 +12,19 @@ pub struct StateTick {
 }
 
 impl StateTick {
-	/// Gets the current tick
+	/// Gets the current tick.
 	pub fn current_tick(&self) -> u64 {
 		self.current_tick
+	}
+
+	/// Gets the [`DirtiedTick`] for data that was dirtied this current tick.
+	pub fn dirtied_tick(&self) -> DirtiedTick {
+		DirtiedTick(self.current_tick)
+	}
+
+	/// Gets the [`DirtiedTick`] for data that was last clean this current tick.
+	pub fn currently_clean_dirtied_tick(&self) -> DirtiedTick {
+		DirtiedTick::from_last_clean_tick(self.current_tick)
 	}
 }
 
@@ -22,9 +32,20 @@ fn update_state_tick(mut state_tick: ResMut<StateTick>) {
 	state_tick.current_tick += 1;
 }
 
+/// Stored on which tick data was changed/dirtied.
+///
+/// The data is dirty for >= tick and clean for < tick.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct DirtiedTick(pub u64);
+
+impl DirtiedTick {
+	/// Gets the [`DirtiedTick`] for when data was last valid on `last_clean_tick` (dirtied on last_clean_tick + 1).
+	pub fn from_last_clean_tick(last_clean_tick: u64) -> Self { Self(last_clean_tick + 1) }
+}
+
 /// Represents the dirty state of loaded or requested data.
 ///
-/// If [`Dirty`](DirtyState::Dirty) then the data is old and was first dirtied in `tick`. It is still clean for every tick before that.
+/// If [`Dirty`](DirtyState::Dirty) then the data is dirty.
 ///
 /// If [`UpToDate`](DirtyState::UpToDate) then the data is not dirty.
 ///
@@ -34,7 +55,7 @@ fn update_state_tick(mut state_tick: ResMut<StateTick>) {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum DirtyState {
 	UpToDate,
-	Dirty{tick: u64}
+	Dirty(DirtiedTick)
 }
 
 impl DirtyState {
@@ -43,7 +64,7 @@ impl DirtyState {
 		match (self, required) {
 			(DirtyState::UpToDate, _) => true,
 			(_, DirtyState::UpToDate) => false,
-			(DirtyState::Dirty { tick: have }, DirtyState::Dirty { tick: need }) => have >= need,
+			(DirtyState::Dirty(have), DirtyState::Dirty(need)) => have >= need,
 		}
 	}
 
@@ -53,7 +74,25 @@ impl DirtyState {
 			(DirtyState::UpToDate, DirtyState::UpToDate) => false,
 			(DirtyState::UpToDate, _) => true,
 			(_, DirtyState::UpToDate) => false,
-			(DirtyState::Dirty { tick: a }, DirtyState::Dirty { tick: b }) => a > b,
+			(DirtyState::Dirty(a), DirtyState::Dirty(b)) => a > b,
+		}
+	}
+}
+
+impl PartialEq<DirtiedTick> for DirtyState {
+	fn eq(&self, other: &DirtiedTick) -> bool {
+		match self {
+			DirtyState::UpToDate => false,
+			DirtyState::Dirty(dirtied_tick) => dirtied_tick == other,
+		}
+	}
+}
+
+impl PartialOrd<DirtiedTick> for DirtyState {
+	fn partial_cmp(&self, other: &DirtiedTick) -> Option<std::cmp::Ordering> {
+		match self {
+			DirtyState::UpToDate => Some(std::cmp::Ordering::Greater),
+			DirtyState::Dirty(dirtied_tick) => dirtied_tick.partial_cmp(other),
 		}
 	}
 }
@@ -70,7 +109,7 @@ impl Ord for DirtyState {
 			(DirtyState::UpToDate, DirtyState::UpToDate) => std::cmp::Ordering::Equal,
 			(DirtyState::UpToDate, _) => std::cmp::Ordering::Greater,
 			(_, DirtyState::UpToDate) => std::cmp::Ordering::Less,
-			(DirtyState::Dirty { tick: a }, DirtyState::Dirty { tick: b }) => a.cmp(b),
+			(DirtyState::Dirty(a), DirtyState::Dirty(b)) => a.cmp(b),
 		}
 	}
 }

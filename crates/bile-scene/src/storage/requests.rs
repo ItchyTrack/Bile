@@ -1,10 +1,7 @@
 use bevy::prelude::*;
 use bevy_trait_query::One;
 use bile_data::{
-	DirtyState, ParamId,
-	cancel_range::{for_each_unheld_range, in_cancel_range},
-	dyn_system_params::DynParam,
-	simple::api::{
+	DirtyState, ParamId, cancel_range::{for_each_unheld_range, in_cancel_range}, dyn_system_params::DynParam, setup::DirtiedTick, simple::api::{
 		CancelArgs, CostArgs, DynFulfillerParams, DynStorageRequesterParams, FulfillerAPI, RequestArgs, StorageRequestArgs, StorageRequesterAPI,
 		StorageRequesterParams,
 	},
@@ -200,7 +197,7 @@ impl SceneStorage {
 impl Entry {
 	/// Cancels the requests to the fulfillers in this range that no requester waits for anymore. The source of the stored data
 	/// keeps the request for that data, because it has to dirty it.
-	fn cancel_unwaited(&mut self, param_id: ParamId, latest: DirtyState, oldest: Option<u64>, cancels: &mut SmallVec<[(Entity, CancelArgs); 8]>) {
+	fn cancel_unwaited(&mut self, param_id: ParamId, latest: DirtyState, oldest: Option<DirtiedTick>, cancels: &mut SmallVec<[(Entity, CancelArgs); 8]>) {
 		let Self { requesters, fulfillers, stored_data, .. } = self;
 		let source = stored_data.as_ref().map(|&(_, dirty_state, source)| (dirty_state, source));
 		let unwaited = |dirty_state: &DirtyState| {
@@ -211,7 +208,7 @@ impl Entry {
 			let cancelled: SmallVec<[DirtyState; 8]> = passed_on.iter().copied().filter(unwaited).collect();
 			let held = passed_on.iter().copied().filter(|dirty_state| !cancelled.contains(dirty_state))
 				.chain(source.filter(|&(_, source)| source == fulfiller).map(|(dirty_state, _)| dirty_state));
-			let mut ranges: SmallVec<[(DirtyState, Option<u64>); 8]> = SmallVec::new();
+			let mut ranges: SmallVec<[(DirtyState, Option<DirtiedTick>); 8]> = SmallVec::new();
 			for_each_unheld_range(held, latest, oldest, |latest, oldest| {
 				if cancelled.iter().any(|&dirty_state| in_cancel_range(dirty_state, latest, oldest)) { ranges.push((latest, oldest)); }
 			});

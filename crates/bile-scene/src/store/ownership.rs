@@ -6,11 +6,12 @@ use bile_data::{
 		api as simple_api,
 		ownership::{DynOwnershipFulfillerParams, OwnershipFulfillerAPI, OwnershipFulfillerParams, OwnershipTaker},
 	},
+	setup::DirtiedTick,
 };
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
-use crate::{SceneNodeAllocator, SceneNodeData, SceneNodeEntry, SceneNodeId, SceneNodeRequest, SceneNodes, source::as_of_now};
+use crate::{SceneNodeAllocator, SceneNodeData, SceneNodeEntry, SceneNodeId, SceneNodeRequest, SceneNodes};
 use super::{ChildrenList, LostNode, SceneStore, foreign::{ForeignChildren, ForeignNodes}, nodes::all_have_parent, search::{ListedNodes, Needed, Search}};
 
 // ============================ Taking ============================
@@ -30,7 +31,7 @@ pub(super) fn take_nodes(
 	let missing: FxHashSet<SceneNodeId> = store.missing.iter().flatten().copied().collect();
 	if missing.is_empty() { return; }
 	// Requested before the previous owners lose the nodes. finish_taking reads the answers from the storage
-	let now = as_of_now(&tick);
+	let now = DirtyState::Dirty(tick.currently_clean_dirtied_tick());
 	let requests: Vec<_> = missing.iter().map(|id| simple_api::StorageRequestArgs { params: id, allowed_tick: now }).collect();
 	params.p1().request(store_entity, &requests);
 
@@ -126,10 +127,10 @@ impl OwnershipFulfillerAPI<SceneNodeData> for SceneStore {
 		&mut self,
 		ownership_params: &mut DynOwnershipFulfillerParams<SceneNodeData>,
 		params: &[SceneNodeId],
-		tick: u64,
+		tick: DirtiedTick,
 	) -> SmallVec<[ParamId; 4]> {
 		let mut allocator = ownership_params.get::<StoreOwnershipParams>();
-		let dirty_state = DirtyState::Dirty { tick };
+		let dirty_state = DirtyState::Dirty(tick);
 		let mut requested = SmallVec::new();
 		for &id in params {
 			let Some(node) = self.nodes.remove(&id) else { continue };

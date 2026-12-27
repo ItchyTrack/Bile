@@ -7,11 +7,7 @@ use small_map::FxSmallMap;
 use smallvec::SmallVec;
 
 use crate::{
-	DataType, DirtyState, ParamId,
-	cancel_range::{for_each_unheld_range, in_cancel_range},
-	dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam},
-	id::IdMap,
-	streaming::api as streaming_api,
+	DataType, DirtyState, ParamId, cancel_range::{for_each_unheld_range, in_cancel_range}, dyn_system_params::{DynParam, DynSystemParams, RegisterDynParam}, id::IdMap, setup::DirtiedTick, streaming::api as streaming_api,
 };
 use super::super::query_source::{CompletedBatch, QuerySource, mark_query_source_registered, record_dirtied};
 
@@ -45,7 +41,7 @@ pub struct StreamQuerySlot<DT: DataType> {
 	in_flight_by_param: IdMap<ParamId, SmallVec<[streaming_api::StreamId; 1]>>,
 	finished: Vec<streaming_api::StreamId>,
 	finished_scratch: Vec<streaming_api::StreamId>,
-	dirtied: FxHashMap<ParamId, u64>,
+	dirtied: FxHashMap<ParamId, DirtiedTick>,
 }
 
 impl<DT: DataType> Default for StreamQuerySlot<DT> {
@@ -99,7 +95,7 @@ impl<DT: DataType> streaming_api::SimpleRequesterAPI<DT> for StreamQuerySlot<DT>
 			if let Some(streams) = self.in_flight_by_param.get(dirty.param_id) {
 				for &stream_id in streams {
 					if let Some(gathering) = self.in_flight.get_mut(&stream_id) {
-						gathering.min_dirty = gathering.min_dirty.min(DirtyState::Dirty { tick: dirty.dirtied_tick });
+						gathering.min_dirty = gathering.min_dirty.min(DirtyState::Dirty(dirty.dirtied_tick));
 					}
 				}
 			}
@@ -249,7 +245,7 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 	fn drain_dirtied<K: ?Sized + 'static>(
 		dyn_params: &mut DynSystemParams<K>,
 		slot: Entity,
-		out: &mut FxHashMap<ParamId, u64>,
+		out: &mut FxHashMap<ParamId, DirtiedTick>,
 	) {
 		out.clear();
 		let (mut slots, _) = dyn_params.get::<StreamSlotDynParam<DT>>();

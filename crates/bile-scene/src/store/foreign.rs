@@ -6,7 +6,7 @@ use bile_data::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::{SceneChildrenData, SceneNodeData, SceneNodeId, SceneNodesDiff, source::as_of_now};
+use crate::{SceneChildrenData, SceneNodeData, SceneNodeId, SceneNodesDiff};
 
 // ============================ Nodes ============================
 
@@ -83,7 +83,7 @@ pub(super) fn request_foreign_nodes(store: Single<(Entity, &mut ForeignNodes)>, 
 	let ForeignNodes { wanted, changed, requested, by_param, .. } = &mut *foreign;
 	let missing: Vec<SceneNodeId> = wanted.iter().copied().filter(|id| requested.get(id).is_none_or(|node| node.stale && !node.waiting)).collect();
 	if missing.is_empty() { return; }
-	let requests: Vec<_> = missing.iter().map(|id| StorageRequestArgs { params: id, allowed_tick: as_of_now(&tick) }).collect();
+	let requests: Vec<_> = missing.iter().map(|id| StorageRequestArgs { params: id, allowed_tick: DirtyState::Dirty(tick.currently_clean_dirtied_tick()) }).collect();
 	let answers = requester.request(store, &requests);
 	for (id, (param_id, answer)) in missing.into_iter().zip(answers) {
 		by_param.insert(param_id, id);

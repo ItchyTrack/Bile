@@ -2,8 +2,7 @@ use std::{collections::{HashMap, HashSet}, sync::Arc};
 
 use bevy::prelude::*;
 use bile_data::{
-	DirtyState, IdMap, ParamId,
-	simple::api::{self as simple_api, Requester, SimpleRequesterAPI},
+	DirtyState, IdMap, ParamId, setup::DirtiedTick, simple::api::{self as simple_api, Requester, SimpleRequesterAPI},
 };
 use bile_tiles::TileKey;
 
@@ -15,7 +14,7 @@ use super::{generation::{SceneryNode, rock_tile}, source::ScenerySource};
 pub(super) struct RockGround {
 	tiles: HashMap<TileKey, GroundTile>,
 	by_param: IdMap<ParamId, TileKey>,
-	pub dirtied: HashMap<TileKey, u64>, // the dirtied tiles with their first dirtied tick, until dirty_rocks dirties the rocks on them
+	pub dirtied: HashMap<TileKey, DirtiedTick>, // the dirtied tiles with their first dirtied tick, until dirty_rocks dirties the rocks on them
 }
 
 struct GroundTile {
@@ -39,7 +38,7 @@ impl SimpleRequesterAPI<Heightmap> for ScenerySource {
 			let Some(&tile_key) = by_param.get(param_id) else { continue };
 			let Some(tile) = tiles.get_mut(&tile_key) else { continue };
 			tile.requested = None; // the requested heights can be older than this, so they do not count anymore
-			if let Some((_, dirty_state)) = &mut tile.heights { *dirty_state = (*dirty_state).min(DirtyState::Dirty { tick: dirtied_tick }); }
+			if let Some((_, dirty_state)) = &mut tile.heights { *dirty_state = (*dirty_state).min(DirtyState::Dirty(dirtied_tick)); }
 			dirtied.entry(tile_key).and_modify(|tick| *tick = dirtied_tick.min(*tick)).or_insert(dirtied_tick);
 		}
 	}

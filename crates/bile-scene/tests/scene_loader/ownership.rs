@@ -1,7 +1,7 @@
 //! Nodes that the store takes from their source, and gives back to it.
 
 use bevy::prelude::*;
-use bile_data::DirtyState;
+use bile_data::{DirtyState, setup::DirtiedTick};
 
 use crate::{readers::{Reader, children_result, list_result, read, read_children, read_list}, setup::*};
 
@@ -274,7 +274,7 @@ fn lists_are_outdated_when_a_node_changes_owner_while_they_are_passed() {
 fn children_are_not_dirtied_by_another_owner() {
 	let mut app = app();
 	request_nodes(&mut app, &[*HOUSE]);
-	let before = read_children(&mut app, *HOUSE, DirtyState::Dirty { tick: 0 }); // the store does not request it like this
+	let before = read_children(&mut app, *HOUSE, DirtyState::Dirty(DirtiedTick(0))); // the store does not request it like this
 	settle(&mut app);
 	store(&mut app).set_transform(*HOUSE, at(50.0));
 	settle(&mut app);

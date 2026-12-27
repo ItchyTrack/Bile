@@ -2,14 +2,10 @@ use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::*;
 use bile_data::{
-	DirtyState, IdMap, ParamId,
-	cancel_range::in_cancel_range,
-	dyn_system_params::DynParam,
-	simple::{
+	DirtyState, IdMap, ParamId, cancel_range::in_cancel_range, dyn_system_params::DynParam, setup::DirtiedTick, simple::{
 		api as simple_api,
 		ownership::{DynOwnershipFulfillerParams, OwnershipFulfillerAPI, OwnershipFulfillerParams},
-	},
-	streaming::{
+	}, streaming::{
 		api::{self as streaming_api, StreamId},
 		gather::{self, ProducingNodeAPI},
 	},
@@ -213,10 +209,10 @@ impl OwnershipFulfillerAPI<SceneNodeData> for ScenerySource {
 		&mut self,
 		ownership_params: &mut DynOwnershipFulfillerParams<SceneNodeData>,
 		params: &[SceneNodeId],
-		tick: u64,
+		tick: DirtiedTick,
 	) -> SmallVec<[ParamId; 4]> {
 		let ids = ownership_params.get::<SceneryOwnershipParams>();
-		let dirty_state = DirtyState::Dirty { tick };
+		let dirty_state = DirtyState::Dirty(tick);
 		let newly_lost: HashMap<SceneNodeId, SceneryNode> = params.iter()
 			.filter(|id| !self.lost.contains_key(id))
 			.filter_map(|&id| Some((id, ids.node(id)?)))
@@ -311,7 +307,7 @@ pub(super) fn dirty_lists(
 		*listed = Some(found);
 	}
 	if diffs.is_empty() { return; }
-	let dirtied_tick = dirtier.current_tick();
+	let dirtied_tick = dirtier.dirtied_tick();
 	let dirtied: Vec<_> = diffs.iter()
 		.map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id: *param_id, dirtied_tick, diff: diff.as_ref() })
 		.collect();

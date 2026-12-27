@@ -4,8 +4,7 @@ use bevy::{ecs::system::RunSystemOnce, prelude::*};
 use bevy_trait_query::RegisterExt;
 use bile_components::{AddComponentData, ComponentData, WantCommands};
 use bile_data::{
-	ArenaId, BileDataPlugin, DataType, DirtyState, ParamId, StateTick,
-	simple::{
+	ArenaId, BileDataPlugin, DataType, DirtyState, ParamId, StateTick, setup::DirtiedTick, simple::{
 		api::{
 			CancelArgs, CostArgs, DataDirtier, DataFailer, DataPasser, DirtyDataArgs, FailArgs, FulfillerAPI, PassDataArgs, RequestArgs, Requester,
 			RequesterAPI, SimpleFulfillerAPI, SimpleRequesterAPI, StoragePassDataArgs, StorageRequestArgs,
@@ -18,7 +17,7 @@ use bile_scene::{SceneLoaderPlugin, SceneNodeData, SceneNodeId};
 use smallvec::SmallVec;
 
 const UP_TO_DATE: DirtyState = DirtyState::UpToDate;
-const BEFORE: DirtyState = DirtyState::Dirty { tick: 5 };
+const BEFORE: DirtyState = DirtyState::Dirty(DirtiedTick(5));
 
 /// Provides the data if it has a cost.
 #[derive(Component)]
@@ -44,8 +43,8 @@ impl<DT: DataType> SimpleFulfillerAPI<DT> for Source {
 #[derive(Component, Default)]
 struct Reader {
 	passed: Vec<DirtyState>,
-	dirtied: Vec<u64>,
-	failed: Vec<Option<u64>>,
+	dirtied: Vec<DirtiedTick>,
+	failed: Vec<Option<DirtiedTick>>,
 }
 
 impl<DT: DataType> SimpleRequesterAPI<DT> for Reader {
@@ -58,7 +57,7 @@ impl<DT: DataType> SimpleRequesterAPI<DT> for Reader {
 #[derive(Component, Default)]
 struct Applier {
 	busy: bool, // does not accept more
-	last_applied_ticks: Vec<u64>,
+	last_applied_ticks: Vec<DirtiedTick>,
 }
 
 impl<DT: DataType> DiffApplyingNode<DT> for Applier {
@@ -104,21 +103,21 @@ impl<DT: DataType<Data: Default>> Test<DT> {
 		}).unwrap();
 	}
 
-	fn dirty(&mut self, dirtied_tick: u64, diff: Option<DT::Diff>) {
+	fn dirty(&mut self, dirtied_tick: DirtiedTick, diff: Option<DT::Diff>) {
 		let param_id = self.param_id.unwrap();
 		self.app.world_mut().run_system_once(move |mut dirtier: DataDirtier<DT>| {
 			dirtier.mark_dirty(&[DirtyDataArgs { param_id, dirtied_tick, diff: diff.as_ref() }]);
 		}).unwrap();
 	}
 
-	fn pass_diffs(&mut self, last_applied_tick: u64) {
+	fn pass_diffs(&mut self, last_applied_tick: DirtiedTick) {
 		let param_id = self.param_id.unwrap();
 		self.app.world_mut().run_system_once(move |mut passer: diff::DataPasser<DT>| {
 			passer.pass_data(&mut vec![StorageDiffPassDataArgs { param_id, last_applied_tick, data: default() }]);
 		}).unwrap();
 	}
 
-	fn fail(&mut self, source: Entity, oldest: Option<u64>) {
+	fn fail(&mut self, source: Entity, oldest: Option<DirtiedTick>) {
 		let param_id = self.param_id.unwrap();
 		self.app.world_mut().run_system_once(move |mut failer: DataFailer<DT>| failer.fail(source, &[FailArgs { param_id, oldest }])).unwrap();
 	}
@@ -147,7 +146,7 @@ fn older_requests_do_not_fail<DT: DataType<Data: Default>>(mut test: Test<DT>) {
 	let (first, second) = (test.first, test.second);
 	let older = test.request(None, BEFORE);
 	let newer = test.request(None, UP_TO_DATE);
-	test.fail(first, Some(5));
+	test.fail(first, Some(DirtiedTick(5)));
 	assert_eq!(test.source(second).requested, [UP_TO_DATE]);
 	test.pass(first, BEFORE);
 	assert_eq!((&test.reader(older).passed[..], test.reader(newer).passed.len()), (&[BEFORE][..], 0));
@@ -159,9 +158,9 @@ fn passed_data_gets_dirty<DT: DataType<Data: Default>>(mut test: Test<DT>) {
 	let (first, second) = (test.first, test.second);
 	let reader = test.request(None, UP_TO_DATE);
 	test.pass(first, UP_TO_DATE);
-	test.fail(first, Some(5));
-	test.fail(first, Some(5));
-	assert_eq!((&test.reader(reader).dirtied[..], test.source(second).requested.len()), (&[5][..], 0));
+	test.fail(first, Some(DirtiedTick(5)));
+	test.fail(first, Some(DirtiedTick(5)));
+	assert_eq!((&test.reader(reader).dirtied[..], test.source(second).requested.len()), (&[DirtiedTick(5)][..], 0));
 	test.set_cost(first, None);
 	test.request(Some(reader), BEFORE);
 	assert_eq!(test.source(second).requested.len(), 0); // what was passed is still from before
@@ -169,19 +168,19 @@ fn passed_data_gets_dirty<DT: DataType<Data: Default>>(mut test: Test<DT>) {
 	assert_eq!(test.source(second).requested, [UP_TO_DATE]);
 	test.pass(second, UP_TO_DATE);
 	test.fail(first, None); // is not where the data is from
-	assert_eq!((&test.reader(reader).dirtied[..], &test.reader(reader).passed[..]), (&[5][..], &[UP_TO_DATE; 2][..]));
-	let tick = test.app.world().resource::<StateTick>().current_tick();
+	assert_eq!((&test.reader(reader).dirtied[..], &test.reader(reader).passed[..]), (&[DirtiedTick(5)][..], &[UP_TO_DATE; 2][..]));
+	let tick = test.app.world().resource::<StateTick>().dirtied_tick();
 	test.fail(second, None);
-	assert_eq!(test.reader(reader).dirtied, [5, tick]);
+	assert_eq!(test.reader(reader).dirtied, [DirtiedTick(5), tick]);
 }
 
 /// The reader can have applied the diffs since then, but gets no more of them.
 fn dirty_data_gets_dirty_again<DT: DataType<Data: Default>>(mut test: Test<DT>) {
 	let reader = test.request(None, UP_TO_DATE);
 	test.pass(test.first, UP_TO_DATE);
-	test.dirty(4, None);
-	test.fail(test.first, Some(5));
-	assert_eq!(test.reader(reader).dirtied, [4, 5]);
+	test.dirty(DirtiedTick(4), None);
+	test.fail(test.first, Some(DirtiedTick(5)));
+	assert_eq!(test.reader(reader).dirtied, [DirtiedTick(4), DirtiedTick(5)]);
 }
 
 fn only_what_fails_is_requested_again<DT: DataType<Data: Default>>(mut test: Test<DT>) {
@@ -205,18 +204,18 @@ fn data_of_another_fulfiller_stays_clean<DT: DataType<Data: Default>>(mut test: 
 	test.set_cost(first, Some(3.0));
 	test.request(Some(reader), BEFORE);
 	test.pass(second, BEFORE);
-	test.fail(first, Some(3));
+	test.fail(first, Some(DirtiedTick(3)));
 	assert_eq!((test.reader(reader).passed.len(), test.reader(reader).dirtied.len()), (1, 0));
 	assert_eq!(test.source(second).requested, [BEFORE, UP_TO_DATE]);
 }
 
 fn only_requests_without_a_fulfiller_fail<DT: DataType<Data: Default>>(mut test: Test<DT>) {
 	let (first, second) = (test.first, test.second);
-	let newer = DirtyState::Dirty { tick: 6 };
+	let newer = DirtyState::Dirty(DirtiedTick(6));
 	test.app.world_mut().get_mut::<Source>(second).unwrap().newest = newer;
 	let reader = test.request(None, newer);
 	test.request(Some(reader), UP_TO_DATE);
-	test.fail(first, Some(5));
+	test.fail(first, Some(DirtiedTick(5)));
 	assert_eq!((&test.reader(reader).failed[..], &test.source(second).requested[..]), (&[Some(6)][..], &[newer][..]));
 	test.pass(second, newer);
 	assert_eq!(test.reader(reader).passed, [newer]);
@@ -227,7 +226,7 @@ fn nothing_waits_without_a_fulfiller<DT: DataType<Data: Default>>(mut test: Test
 	let (first, second) = (test.first, test.second);
 	let reader = test.request(None, BEFORE);
 	test.set_cost(first, Some(3.0));
-	test.request(Some(reader), DirtyState::Dirty { tick: 6 });
+	test.request(Some(reader), DirtyState::Dirty(DirtiedTick(6)));
 	test.set_cost(second, None);
 	test.fail(first, None);
 	assert_eq!(test.reader(reader).failed, [None]);
@@ -236,7 +235,7 @@ fn nothing_waits_without_a_fulfiller<DT: DataType<Data: Default>>(mut test: Test
 
 fn what_failed_is_canceled_for_readers_of_older_data<DT: DataType<Data: Default>>(mut test: Test<DT>) {
 	let (first, second) = (test.first, test.second);
-	let older = DirtyState::Dirty { tick: 3 };
+	let older = DirtyState::Dirty(DirtiedTick(3));
 	let reader = test.request(None, older);
 	test.pass(first, older);
 	test.request(Some(reader), BEFORE);
@@ -257,16 +256,16 @@ fn the_earliest_failure_counts<DT: DataType<Data: Default>>(mut test: Test<DT>) 
 	let param_id = test.param_id.unwrap();
 	let fail = |test: &mut Test<DT>| {
 		test.app.world_mut().run_system_once(move |mut failer: DataFailer<DT>| {
-			failer.fail(first, &[Some(8), Some(5)].map(|oldest| FailArgs { param_id, oldest }));
+			failer.fail(first, &[Some(DirtiedTick(8)), Some(DirtiedTick(5))].map(|oldest| FailArgs { param_id, oldest }));
 		}).unwrap();
 	};
 	fail(&mut test);
 	assert_eq!(test.source(second).requested, [UP_TO_DATE]); // only once
-	test.request(Some(reader), DirtyState::Dirty { tick: 9 });
+	test.request(Some(reader), DirtyState::Dirty(DirtiedTick(9)));
 	assert_eq!(test.source(first).requested.len(), 3);
-	test.pass(first, DirtyState::Dirty { tick: 9 });
+	test.pass(first, DirtyState::Dirty(DirtiedTick(9)));
 	fail(&mut test);
-	assert_eq!(test.reader(reader).dirtied, [5]);
+	assert_eq!(test.reader(reader).dirtied, [DirtiedTick(5)]);
 }
 
 fn fulfillers_do_not_wait_for_themselves<DT: DataType<Data: Default>>(mut test: Test<DT>) {
@@ -341,13 +340,13 @@ fn requesters_fail_when_nothing_else_has_the_data<DT: DataType<Data: Default>>(m
 	test.request(Some(reader), UP_TO_DATE);
 	let older = test.request(None, BEFORE);
 	test.fail(first, Some(5));
-	assert_eq!((&test.reader(reader).failed[..], test.reader(older).failed.len()), (&[Some(5)][..], 0));
+	assert_eq!((&test.reader(reader).failed[..], test.reader(older).failed.len()), (&[Some(DirtiedTick(5))][..], 0));
 	test.pass(first, BEFORE);
 	assert_eq!([reader, older].map(|reader| test.reader(reader).passed.len()), [1, 1]);
 
 	test.request(Some(reader), UP_TO_DATE);
 	test.fail(first, None);
-	assert_eq!((&test.reader(reader).failed[..], test.reader(older).failed.len()), (&[Some(5), None][..], 0));
+	assert_eq!((&test.reader(reader).failed[..], test.reader(older).failed.len()), (&[Some(DirtiedTick(5)), None][..], 0));
 	assert_eq!((test.source(second).requested.len(), test.source(first).canceled), (0, 0));
 }
 
@@ -384,7 +383,7 @@ fn diffs_are_applied_after_the_source_failed<DT: DataType<Data: Default, Diff = 
 	let [older, newer] = [BEFORE, UP_TO_DATE].map(|allowed_tick| test.request(None, allowed_tick));
 	test.fail(test.first, None);
 	assert_eq!((test.reader(older).failed.len(), &test.reader(newer).failed[..]), (0, &[None][..]));
-	assert_eq!(test.app.world().get::<Applier>(applier).unwrap().last_applied_ticks, [4]);
+	assert_eq!(test.app.world().get::<Applier>(applier).unwrap().last_applied_ticks, [DirtiedTick(4)]);
 	test.pass_diffs(4);
 	assert_eq!([older, newer].map(|reader| test.reader(reader).passed.len()), [1, 0]);
 }
@@ -396,7 +395,7 @@ fn applied_diffs_do_not_fail<DT: DataType<Data: Default, Diff = ()>>(mut test: T
 	test.request(None, UP_TO_DATE);
 	test.pass(first, UP_TO_DATE);
 	let param_id = test.param_id.unwrap();
-	test.dirty(4, Some(()));
+	test.dirty(DirtiedTick(4), Some(()));
 	test.set_cost(first, None);
 	let older = test.request(None, BEFORE);
 	test.set_cost(second, None);
