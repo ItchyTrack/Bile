@@ -1,15 +1,16 @@
-//! Data with one owner at a time, the only fulfiller that provides it.
+//! Data with one owner at a time. The owner is the only fulfiller that accepts requests for the data.
 //!
 //! To take the data from its owner, a node
-//! 1. requests it as it is now, as [`DirtyState::Dirty`](crate::DirtyState::Dirty)`{ tick: current_tick + 1 }`. The previous
-//!    owner still passes that, if the storage does not have it already.
-//! 2. starts to accept requests for it, and calls [`OwnershipTaker::take`] in the same tick.
-//! 3. passes the data and edits it from the next tick on, as soon as its own request was answered. If that one
-//!    [failed](super::api::RequesterAPI::fail) the previous owner did not have it, so the node decides what the data is.
+//! 1. requests data that is clean for the current tick, so [`DirtyState::Dirty`](crate::DirtyState::Dirty)`{ tick: current_tick + 1 }`.
+//!    If the storage does not have it, then the previous owner still passes it.
+//! 2. starts to accept requests for the data, and calls [`OwnershipTaker::take`], in the same tick as step 1.
+//! 3. waits for the answer to its own request. After that, but not before the next tick, it passes the data to its requesters
+//!    and can edit it. If its own request [failed](super::api::RequesterAPI::fail) then the previous owner could not pass the
+//!    data, so the node decides what the data is.
+//! 4. cancels its own request.
 //!
-//! After that it cancels its own request. The data stays the same, so the new owner does not dirty it until it makes the first
-//! edit. Only the storage dirties it once without a diff, if the previous owner had passed it, so that what uses it requests it
-//! again and the new owner knows of it.
+//! Changing the owner does not change the data, so the new owner does not dirty it before its first edit. If the stored data is
+//! from the previous owner, then the storage dirties it once without a diff, so that it is requested from the new owner.
 
 use std::marker::PhantomData;
 
@@ -36,29 +37,30 @@ pub type DynOwnershipFulfillerParams<'w, 's, DT: DataType> = DynSystemParams<'w,
 /// A fulfiller that other nodes can take data from.
 #[bevy_trait_query::queryable]
 pub trait OwnershipFulfillerAPI<DT: DataType>: FulfillerAPI<DT> {
-	/// Another node owns the data from the tick `earliest` on. This is called on every other node, also on those that do not
-	/// have it.
+	/// Another node owns the data from `tick` on, which is the next tick. This is called on every node except for the new owner,
+	/// also if the node does not have the data.
 	///
-	/// The node does not take requests for it anymore, and does not dirty it. What was requested before it still passes, at
-	/// most as fresh as [`DirtyState::Dirty`](crate::DirtyState::Dirty)`{ tick: earliest }`. Everything newer than that fails.
+	/// The node immediately stops accepting requests for the data, and does not dirty it anymore. It still passes the data for
+	/// the requests that it already has, at most as fresh as [`DirtyState::Dirty`](crate::DirtyState::Dirty)`{ tick }`.
 	///
-	/// Returns what of it was requested from the node.
+	/// Returns the [`ParamId`]s of the lost data that is requested from the node, also of data that it already passed. The
+	/// [`OwnershipTaker`] then fails the requests for data that is newer than that.
 	fn lose_ownership(
 		&mut self,
 		ownership_params: &mut DynOwnershipFulfillerParams<DT>,
 		params: &[DT::Params],
-		earliest: u64,
+		tick: u64,
 	) -> SmallVec<[ParamId; 4]>;
 }
 
 /// [`OwnershipFulfillerAPI`] for nodes that do not need [`DynOwnershipFulfillerParams`].
 pub trait SimpleOwnershipFulfillerAPI<DT: DataType>: SimpleFulfillerAPI<DT> {
-	fn lose_ownership(&mut self, params: &[DT::Params], earliest: u64) -> SmallVec<[ParamId; 4]>;
+	fn lose_ownership(&mut self, params: &[DT::Params], tick: u64) -> SmallVec<[ParamId; 4]>;
 }
 
 impl<DT: DataType, T: SimpleOwnershipFulfillerAPI<DT>> OwnershipFulfillerAPI<DT> for T {
-	fn lose_ownership(&mut self, _ownership_params: &mut DynOwnershipFulfillerParams<DT>, params: &[DT::Params], earliest: u64) -> SmallVec<[ParamId; 4]> {
-		SimpleOwnershipFulfillerAPI::lose_ownership(self, params, earliest)
+	fn lose_ownership(&mut self, _ownership_params: &mut DynOwnershipFulfillerParams<DT>, params: &[DT::Params], tick: u64) -> SmallVec<[ParamId; 4]> {
+		SimpleOwnershipFulfillerAPI::lose_ownership(self, params, tick)
 	}
 }
 
@@ -66,7 +68,8 @@ impl<DT: DataType, T: SimpleOwnershipFulfillerAPI<DT>> OwnershipFulfillerAPI<DT>
 
 /// Makes a node the owner of data, see the [module](self) for how to use it.
 ///
-/// It tells the other nodes, so a system needs a [`ParamSet`] to use it next to one of them.
+/// It accesses the storage and all owners, fulfillers and requesters of the data. A system that also accesses one of these
+/// needs a [`ParamSet`].
 #[derive(SystemParam)]
 pub struct OwnershipTaker<'w, 's, DT: DataType> {
 	params: ParamSet<'w, 's, (
@@ -80,22 +83,22 @@ pub struct OwnershipTaker<'w, 's, DT: DataType> {
 }
 
 impl<DT: DataType> OwnershipTaker<'_, '_, DT> {
-	/// The `owner` already has to accept requests for the data.
+	/// The new `owner` must already accept requests for the data.
 	pub fn take(&mut self, owner: Entity, params: &[DT::Params]) {
 		let _zone = span!("simple::OwnershipTaker::take");
-		let earliest = self.params.p2().current_tick() + 1;
+		let tick = self.params.p2().current_tick() + 1;
 		let mut lost: SmallVec<[(Entity, SmallVec<[ParamId; 4]>); 4]> = SmallVec::new();
 		{
 			let (mut nodes, mut ownership_params) = self.params.p0();
 			for (entity, mut node) in &mut nodes {
 				if entity == owner { continue; }
-				let param_ids = node.lose_ownership(&mut ownership_params, params, earliest);
+				let param_ids = node.lose_ownership(&mut ownership_params, params, tick);
 				if !param_ids.is_empty() { lost.push((entity, param_ids)); }
 			}
 		}
 		let mut failer = self.params.p1();
 		for (previous_owner, param_ids) in lost {
-			let fails: SmallVec<[FailArgs; 4]> = param_ids.into_iter().map(|param_id| FailArgs { param_id, oldest: Some(earliest) }).collect();
+			let fails: SmallVec<[FailArgs; 4]> = param_ids.into_iter().map(|param_id| FailArgs { param_id, oldest: Some(tick) }).collect();
 			failer.fail(previous_owner, &fails);
 		}
 	}

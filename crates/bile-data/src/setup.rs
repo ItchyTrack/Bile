@@ -24,7 +24,7 @@ fn update_state_tick(mut state_tick: ResMut<StateTick>) {
 
 /// Represents the dirty state of loaded or requested data.
 ///
-/// If [`Dirty`](DirtyState::Dirty) then the data is old, `tick` is the first one with a change that it does not have.
+/// If [`Dirty`](DirtyState::Dirty) then the data is old and was first dirtied in `tick`. It is still clean for every tick before that.
 ///
 /// If [`UpToDate`](DirtyState::UpToDate) then the data is not dirty.
 ///

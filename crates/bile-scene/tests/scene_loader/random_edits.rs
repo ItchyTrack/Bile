@@ -52,7 +52,7 @@ fn edit_randomly(seed: u64) {
 		assert_loaded(&mut app, &expected, &requests, &context);
 		assert_read(&mut app, &expected, read_params.keys().copied(), &context);
 	}
-	assert!(source(&mut app).given.keys().all(|id| nodes().contains(id)));
+	assert!(source(&mut app).lost.keys().all(|id| nodes().contains(id)));
 }
 
 fn edit(app: &mut App, expected: &mut ExpectedScene, random: &mut Random) {

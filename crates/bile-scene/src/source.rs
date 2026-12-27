@@ -9,7 +9,7 @@ use crate::SceneNodeId;
 pub struct SceneNodeRequest {
 	/// In world space.
 	pub region: NonZeroRegion,
-	/// No unloaded node in the region has bounds with a longer side than this. With 0 there are none in it.
+	/// The longest side that the bounds of a listed unloaded node can have. With 0 no unloaded nodes are listed.
 	pub max_size: u32,
 }
 
@@ -22,21 +22,27 @@ impl SceneNodeRequest {
 	}
 }
 
-/// The nodes that overlap the region of a request. Gathered from every source, each lists the nodes that it owns and that
-/// have no parent, and everything in them. What is in a node of another source it finds with [`SceneChildrenData`].
+/// The nodes that overlap the region of a request, gathered from all sources.
 ///
-/// A source has one tree of nodes that it shows to all the requests. An unloaded node is split when it is too large for one
-/// of the requests that it overlaps, and only then, also for the requests that it is small enough for. They get the change
-/// as diffs. All of them have to be dirtied in the same [`PropagateDirty`](bile_data::BileDataSystemSet::PropagateDirty), so
-/// that they always show the same tree.
+/// A source lists the nodes that overlap the region, out of the nodes without a parent that it owns and all their descendants.
+/// This includes the descendants that other sources own, it finds them with [`SceneChildrenData`].
 ///
-/// This is not dirtied when a node gets another owner. The previous source stops to list the node and what is in it, and the
-/// new one goes on with the same, both without a diff. Only an unloaded node that the previous source has shown instead of it
-/// does not include it anymore, so the lists with that are dirtied. For this the nodes have to be taken after
-/// `PropagateDirty` and before [`Cancel`](bile_data::BileDataSystemSet::Cancel), when both have the same requests.
+/// All requests to a source see the same tree of nodes. If an unloaded node is too large for one of the requests that it
+/// overlaps, then the source splits it for all requests, also for those that would allow it. If none of the requests needs the
+/// split anymore, then it can be undone. The source sends these changes as diffs to all requests in the same
+/// [`PropagateDirty`](bile_data::BileDataSystemSet::PropagateDirty).
 ///
-/// The parents of a node do not have to be listed. Loaded nodes outside of the region can be, and those that were deleted, the
-/// data of these is `None`.
+/// Changing the owner of a node does not change which nodes exist. When a node without a parent is taken, the previous source
+/// stops listing it and its descendants, and the new source starts listing the same nodes. Neither of them dirties its list for
+/// that. The node has to be taken after `PropagateDirty` and before [`Cancel`](bile_data::BileDataSystemSet::Cancel), when both
+/// sources have the same requests.
+///
+/// There are two cases in which a list has to be dirtied, with `None` as the diff. The previous source does it if it listed an
+/// unloaded node in place of the taken node, because the unloaded node does not include the taken one anymore. The new source
+/// does it if it does not know what the previous source listed.
+///
+/// A list can contain a node without its parent. It can also contain loaded nodes outside of the region, and deleted nodes,
+/// which have `None` as their [`SceneNodeData`].
 pub struct SceneNodesData;
 
 impl DataType for SceneNodesData {
@@ -45,13 +51,15 @@ impl DataType for SceneNodesData {
 	type Diff = SceneNodesDiff;
 }
 
-/// The nodes directly in a node, or what an unloaded node is split into. Only passed by the source that owns the node.
+/// The children of a node, or the nodes that an unloaded node is split into. Only the source that owns the node
+/// accepts requests for them.
 ///
-/// An unloaded node can still list nodes that were taken from it, the new source of those knows where they are now.
+/// The children of an unloaded node can include nodes that another source has taken. Only that source knows where they are now.
 ///
-/// It is not dirtied when the node gets another owner, because what is in the node stays the same. The new source keeps the
-/// request that it had to make before (see [`SceneNodeData`]), so it has the [`ParamId`](bile_data::ParamId) to dirty this
-/// with when it changes. Streams that the previous source did not finish are [`DirtyState::Dirty`] since the node was taken.
+/// Changing the owner of a node does not change its children, so this is not dirtied for that. The new source has requested the
+/// children before it took the node (see [`SceneNodeData`]). It keeps that request, because it needs the
+/// [`ParamId`](bile_data::ParamId) to dirty the children when they change. If the previous source still has to answer a
+/// request, then it passes the children as [`DirtyState::Dirty`], with the first tick of the new source.
 pub struct SceneChildrenData;
 
 impl DataType for SceneChildrenData {
@@ -68,10 +76,10 @@ pub enum SceneNodesDiff {
 
 /// A single node, [owned](bile_data::simple::ownership) by one source at a time. `None` if it was deleted.
 ///
-/// Only the source changes it, see [`SceneStore`](crate::store::SceneStore) for how to edit a node.
+/// Only the source that owns the node changes it, see [`SceneStore`](crate::store::SceneStore) for how to edit a node.
 ///
-/// The ownership is only of the node itself. What takes it from another source has to ask for the [`SceneChildrenData`]
-/// before, or it does not know what is in the node.
+/// A source owns only the node itself, not its children. A source that takes the node has to request its
+/// [`SceneChildrenData`] before that, because the previous source does not accept requests for them afterwards.
 pub struct SceneNodeData;
 
 impl DataType for SceneNodeData {
@@ -86,8 +94,9 @@ pub struct SceneNodeEntry {
 	pub parent: Option<SceneNodeId>,
 	/// Relative to the parent, never scaled.
 	pub transform: Transform,
-	/// Includes the children, also those that are not loaded. If one can change without an edit, then also where it can be
-	/// after that, because nothing follows it while it is not loaded.
+	/// Relative to the node itself. Includes all children, also those that are not loaded. If a child can move without an edit,
+	/// then the bounds have to include every place that it can move to, because they are not updated while nothing requests the
+	/// child.
 	pub bounds: NonZeroRegion,
 	/// See [`UnloadedNode`](crate::UnloadedNode).
 	pub unloaded: bool,
@@ -119,8 +128,8 @@ impl SceneNodeEntry {
 	}
 }
 
-/// The data with everything that has happened until now. Unlike [`DirtyState::UpToDate`] this is also passed while the
-/// data is changed all the time.
+/// The [`DirtyState`] to request data that is clean for the current tick. Unlike for [`DirtyState::UpToDate`], the data still
+/// satisfies the request if it is dirtied in a later tick.
 pub(crate) fn as_of_now(tick: &StateTick) -> DirtyState {
 	DirtyState::Dirty { tick: tick.current_tick() + 1 }
 }

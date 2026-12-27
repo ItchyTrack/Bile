@@ -26,7 +26,7 @@ impl DynParam<StorageFulfillerParams<SceneNodeData>> for FulfillerSystemParams {
 type Deliveries = SmallVec<[(Entity, ParamId); 8]>;
 
 impl Entry {
-	/// The requesters that waited for data like this get it.
+	/// Finds the requesters with waiting requests that this data satisfies. They use the data from now on.
 	fn deliver(&mut self, param_id: ParamId, dirty_state: DirtyState, deliveries: &mut Deliveries) {
 		self.requesters.retain(|&requester, (waiting, usage)| {
 			let count = waiting.partition_point(|&w| w <= dirty_state);
@@ -41,11 +41,11 @@ impl Entry {
 }
 
 impl SceneStorage {
-	/// The storage is the requester of what the loaders want, but does not deliver to itself. The entities are updated at
-	/// the end of the bile update.
+	/// The storage is also a requester, for the loaders. Its own data is not passed here, [`load_nodes`](super::loading::load_nodes)
+	/// moves it into the world.
 	fn pass_deliveries(&mut self, storage_params: &mut DynStorageFulfillerParams<SceneNodeData>, mut deliveries: Deliveries) {
-		self.moved = true;
-		self.unsatisfied = true;
+		self.needs_loading = true;
+		self.needs_requests = true;
 		if deliveries.is_empty() { return; }
 		deliveries.sort_unstable();
 		deliveries.dedup();
@@ -103,12 +103,12 @@ impl StorageFulfillerAPI<SceneNodeData> for SceneStorage {
 					(Some(mut data), Some(&diff)) if *dirty_state == DirtyState::UpToDate => {
 						data.apply(diff);
 						*location = Location::Column(Some(data));
-						self.moved = true;
+						self.needs_loading = true;
 					}
-					// Has to be requested again, a later diff would be for newer data
+					// Diffs can only be applied to clean data, so it has to be requested again
 					_ => *dirty_state = (*dirty_state).min(DirtyState::Dirty { tick: dirtied_tick }),
 				}
-				self.unsatisfied = true;
+				self.needs_requests = true;
 			}
 			deliveries.extend(entry.requesters.iter().map(|(&requester, _)| (requester, idx)));
 		}
@@ -147,7 +147,7 @@ impl StorageFulfillerAPI<SceneNodeData> for SceneStorage {
 		if !dirtied.is_empty() { self.dirty_data(&mut storage_params.p1(), &dirtied); }
 		if waited.is_empty() { return; }
 
-		// Newest first, so that what waits for the newer data now is not asked for the older data that this can depend on
+		// Newest first, because `waiting_for` has to know who was asked for the newer data when the older data is requested
 		waited.sort_by_key(|(.., allowed_tick)| std::cmp::Reverse(*allowed_tick));
 		let mut unfulfilled: SmallVec<[(FailArgs, DirtyState); 8]> = SmallVec::new();
 		for chunk in waited.chunk_by(|a, b| a.2 == b.2) {
@@ -167,7 +167,7 @@ impl StorageFulfillerAPI<SceneNodeData> for SceneStorage {
 		}
 		for &(requester, args) in &failed {
 			self.cancel_requests(&mut storage_params.p0(), requester, &[CancelArgs { param_id: args.param_id, latest: DirtyState::UpToDate, oldest: args.oldest }], true);
-			self.unsatisfied |= requester == self.entity;
+			self.needs_requests |= requester == self.entity;
 		}
 		failed.sort_by_key(|(requester, _)| *requester);
 		let mut fulfiller_params = storage_params.p1();

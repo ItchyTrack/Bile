@@ -47,7 +47,7 @@ impl<DT: DataType> simple_api::SimpleRequesterAPI<DT> for SimpleQuerySlot<DT> {
 		}
 	}
 
-	// TODO: fail what the node computes from it, for now a dependency that nothing can fulfill is a bug
+	// TODO: the node should fail its own requests that depend on this data
 	fn fail(&mut self, _: &[simple_api::FailArgs]) {
 		panic!("No fulfiller of {} can fulfill the request", std::any::type_name::<DT>());
 	}

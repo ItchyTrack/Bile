@@ -12,13 +12,13 @@ use super::{Entry, Location, NodeQuery, SceneStorage, read_node};
 // ============================ Wanting ============================
 
 impl SceneStorage {
-	/// Has to be called when a loader wants other nodes.
+	/// Must be called when the nodes that a loader wants change.
 	pub(crate) fn wants_changed(&mut self) {
-		self.moved = true;
-		self.unsatisfied = true;
+		self.needs_loading = true;
+		self.needs_requests = true;
 	}
 
-	/// What the loaders want, and what is in the world until it is unloaded. The ancestors of these are wanted too.
+	/// The nodes that the loaders want, and all loaded nodes. This does not add their ancestors, they have to be requested too.
 	fn wanted_nodes(&self, loaders: &Query<&LoaderWants>) -> Vec<SceneNodeId> {
 		let in_world = self.entries.iter().filter(|(_, entry)| entry.node.is_some()).filter_map(|(param_id, _)| self.params.get(param_id).copied());
 		loaders.iter().flat_map(LoaderWants::iter).chain(in_world).collect()
@@ -31,7 +31,7 @@ pub(super) fn cancel_unwanted(
 	loaders: Query<&LoaderWants>,
 	nodes: NodeQuery,
 ) {
-	if !storage.unsatisfied { return; }
+	if !storage.needs_requests { return; }
 	let storage = &mut *storage;
 	let mut wanted = FxHashSet::default();
 	for id in storage.wanted_nodes(&loaders) {
@@ -54,7 +54,7 @@ pub(super) fn request_wanted(
 	nodes: NodeQuery,
 	tick: Res<StateTick>,
 ) {
-	if !std::mem::take(&mut storage.unsatisfied) { return; }
+	if !std::mem::take(&mut storage.needs_requests) { return; }
 	let storage = &mut *storage;
 	let mut wanted = FxHashSet::default();
 	let mut next = storage.wanted_nodes(&loaders);
@@ -64,15 +64,15 @@ pub(super) fn request_wanted(
 		let requests: Vec<_> = missing.iter().map(|id| StorageRequestArgs { params: id, allowed_tick: as_of_now(&tick) }).collect();
 		if !requests.is_empty() {
 			let answers = storage.request(&mut storage_params, storage.entity, &requests);
-			storage.moved |= answers.iter().any(|(_, answer)| answer.is_some());
-			storage.unsatisfied |= answers.iter().any(|&(_, answer)| answer.is_some_and(|(_, dirty_state)| dirty_state != DirtyState::UpToDate));
+			storage.needs_loading |= answers.iter().any(|(_, answer)| answer.is_some());
+			storage.needs_requests |= answers.iter().any(|&(_, answer)| answer.is_some_and(|(_, dirty_state)| dirty_state != DirtyState::UpToDate));
 		}
 		next = next.into_iter().filter_map(|id| storage.data(id, &nodes)??.parent).collect();
 	}
 }
 
 impl SceneStorage {
-	/// If the loaders have the newest data of the node, or wait for it.
+	/// If the storage has requested the node for the loaders, and the data is up to date or on its way.
 	fn is_requested(&self, id: SceneNodeId) -> bool {
 		let Some(entry) = self.entry(id) else { return false };
 		let Some((waiting, _)) = entry.requesters.get(&self.entity) else { return false };
@@ -82,20 +82,20 @@ impl SceneStorage {
 
 // ============================ Loading ============================
 
-/// Moves nodes from the column into the world.
+/// Loads nodes into the world.
 struct Loading<'a, 'w, 's> {
 	storage: &'a mut SceneStorage,
 	commands: Commands<'w, 's>,
 	nodes: &'a NodeQuery<'w, 's>,
-	/// What these do not cover anymore might not be loaded yet, so they only grow and stay unloaded. Nothing is known about
-	/// the listed nodes that are not there yet, so any of them can be what is missing.
+	/// Nodes that do not shrink and do not change if they are unloaded for now. Not all wanted nodes are known, and one that is
+	/// missing could be a node that they were split into.
 	incomplete: FxHashSet<SceneNodeId>,
-	/// The entities, with what they show now. `None` if it can not be loaded yet.
+	/// The entity of each node with the data that it shows now, `None` if the node can not be loaded yet.
 	loaded: FxHashMap<SceneNodeId, Option<(Entity, SceneNodeEntry)>>,
 }
 
 impl Loading<'_, '_, '_> {
-	/// Loads the node and its ancestors, the data of all of them has to be there.
+	/// Loads the node after its ancestors. `None` if the node or an ancestor can not be loaded.
 	fn load(&mut self, id: SceneNodeId) -> Option<(Entity, SceneNodeEntry)> {
 		if let Some(&loaded) = self.loaded.get(&id) { return loaded; }
 		let loaded = self.load_node(id);
@@ -106,7 +106,7 @@ impl Loading<'_, '_, '_> {
 	fn load_node(&mut self, id: SceneNodeId) -> Option<(Entity, SceneNodeEntry)> {
 		let data = self.storage.data(id, self.nodes)??;
 		let parent = match data.parent {
-			// An unloaded node has no children
+			// An unloaded node can not have children
 			Some(parent) => Some(self.load(parent).filter(|(_, parent)| !parent.unloaded)?.0),
 			None => None,
 		};
@@ -142,7 +142,7 @@ impl Loading<'_, '_, '_> {
 		Some((entity, shown))
 	}
 
-	/// Adds the node if it is in the world. If it still is where it was before, then also what it is in there.
+	/// Adds the node if it is loaded. If its new data could not be loaded, then it still has its old parent, so adds that too.
 	fn keep(&self, id: SceneNodeId, kept: &mut FxHashSet<SceneNodeId>) {
 		let Some(mut node) = self.storage.entry(id).and_then(|entry| entry.node) else { return };
 		let mut next = id;
@@ -154,12 +154,13 @@ impl Loading<'_, '_, '_> {
 	}
 }
 
-/// Loads every node as soon as its data is there. Unloads only when everything that the loader wants is loaded, so
-/// there is always something in place of a node that was split up.
+/// Loads every node as soon as its data and that of its ancestors is there. Other nodes are only unloaded when all nodes that
+/// the loader wants can be loaded, so that there is no hole when an unloaded node is split. Deleted nodes do not have to wait,
+/// unless they are unloaded nodes.
 pub(super) fn load_nodes(commands: Commands, mut storage: ResMut<SceneStorage>, nodes: NodeQuery, mut loaders: Query<(&LoaderWants, &mut LoaderNodes)>) {
-	if !std::mem::take(&mut storage.moved) { return; }
+	if !std::mem::take(&mut storage.needs_loading) { return; }
 	let mut loading = Loading { storage: &mut storage, commands, nodes: &nodes, incomplete: FxHashSet::default(), loaded: FxHashMap::default() };
-	let mut found: Vec<FxHashSet<SceneNodeId>> = Vec::new(); // for each loader
+	let mut found: Vec<FxHashSet<SceneNodeId>> = Vec::new(); // for each loader, the nodes that it keeps loaded
 	let mut loadable: FxHashSet<SceneNodeId> = FxHashSet::default();
 	for (wants, loader_nodes) in &loaders {
 		let mut found_nodes = FxHashSet::default();
@@ -206,8 +207,8 @@ pub(super) fn load_nodes(commands: Commands, mut storage: ResMut<SceneStorage>, 
 }
 
 impl SceneStorage {
-	/// Moves the data back to the column, for what else requests it. What changed parents is already in the new one, so it
-	/// is not despawned with the old one.
+	/// Moves the data back to the column, in case there are other requesters. Nodes that changed parents were already moved to the
+	/// new parent, so they are not despawned with the old one.
 	fn unload_except(&mut self, commands: &mut Commands, nodes: &NodeQuery, kept: &FxHashSet<SceneNodeId>) {
 		let unloaded: Vec<ParamId> = self.entries.iter()
 			.filter(|(param_id, entry)| entry.node.is_some() && self.params.get(*param_id).is_some_and(|id| !kept.contains(id)))
@@ -218,7 +219,7 @@ impl SceneStorage {
 			let Some(node) = entry.node.take() else { continue };
 			if let Some((location @ Location::Node, ..)) = &mut entry.stored_data { *location = Location::Column(Some(read_node(nodes, node))); }
 			commands.entity(node).try_despawn();
-			self.unsatisfied = true; // the request for it is cancelled next
+			self.needs_requests = true; // so that cancel_unwanted cancels the request for it
 		}
 	}
 }

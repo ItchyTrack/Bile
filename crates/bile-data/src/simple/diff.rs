@@ -181,17 +181,17 @@ struct InFlight {
 	fulfiller: Entity,
 	wanted: DirtyState,
 	last_applied_tick: u64,
-	applied_len: usize, // How many of the diffs it applies, later ones can have the same tick
+	applied_len: usize, // Number of diffs that it applies, from the front of `diffs`. More diffs with the same tick can arrive later
 }
 
 struct DiffEntry<DT: DataType> {
 	in_flight: SmallVec<[InFlight; 2]>,
 	diffs: Vec<(u64, DT::Diff)>,                         // Unapplied diffs by tick, in arrival order
-	breaks: Vec<(usize, u64, u64)>,                      // Diff-less dirties as (index in diffs, first tick, last tick)
+	breaks: Vec<(usize, u64, u64)>,                      // Diff-less dirties as (index in diffs, oldest tick, newest tick)
 }
 
 impl<DT: DataType> DiffEntry<DT> {
-	/// How fresh the data is once the first `count` diffs are applied.
+	/// The dirty state of the data after the first `count` diffs are applied.
 	fn state_after(&self, count: usize) -> DirtyState {
 		let breaks = self.breaks.iter().filter(|&&(idx, ..)| idx >= count).map(|&(_, first, _)| first);
 		let first = self.diffs[count..].iter().map(|&(tick, _)| tick).chain(breaks).min();
@@ -251,7 +251,7 @@ impl<DT: DataType> DiffManager<DT> {
 		if entry.state_after(0) > dirty_state { entry.breaks.insert(0, (0, tick, tick)); }
 	}
 
-	/// If diffs are being applied that make the data at least this fresh.
+	/// Checks if diffs are being applied for a request that is at least as fresh as `allowed_tick`, and the result still will be.
 	pub fn is_in_flight(&self, param_id: ParamId, allowed_tick: DirtyState) -> bool {
 		self.entries.get(param_id).is_some_and(|entry| {
 			entry.in_flight.iter().any(|in_flight| in_flight.wanted.min(entry.state_after(in_flight.applied_len)) >= allowed_tick)

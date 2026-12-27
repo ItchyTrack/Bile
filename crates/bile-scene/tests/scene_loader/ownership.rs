@@ -235,8 +235,8 @@ fn nodes_given_out_of_a_stored_unloaded_node_are_listed() {
 	settle(&mut app);
 	let reader = read_list(&mut app, (300, 10, 60));
 	settle(&mut app);
-	let (listed, dirtied, outdated) = list_result(&app, reader);
-	assert_eq!((listed.len(), listed.contains(&*HOUSE), dirtied, outdated), (1, false, 0, false));
+	let (listed, dirtied, stale) = list_result(&app, reader);
+	assert_eq!((listed.len(), listed.contains(&*HOUSE), dirtied, stale), (1, false, 0, false));
 	give_back(&mut app, *HOUSE);
 	settle(&mut app);
 	assert!(list_result(&app, reader).2);
@@ -253,7 +253,7 @@ fn lists_are_outdated_when_a_node_changes_owner_while_they_are_passed() {
 		if is_taken { source(&mut app).slow = [*DOOR].into(); }
 		store(&mut app).set_transform(*HOUSE, at(5000.0));
 		settle(&mut app);
-		assert_eq!(source(&mut app).given.contains_key(&*HOUSE), !is_taken);
+		assert_eq!(source(&mut app).lost.contains_key(&*HOUSE), !is_taken);
 		// The store has to know what is on the planet for this one
 		source(&mut app).slow_children = true;
 		let reader = read_list(&mut app, (0, if is_taken { 12 } else { 6000 }, 0));
@@ -261,7 +261,7 @@ fn lists_are_outdated_when_a_node_changes_owner_while_they_are_passed() {
 		source(&mut app).slow.clear();
 		if !is_taken { give_back(&mut app, *HOUSE); }
 		settle(&mut app);
-		assert_eq!(source(&mut app).given.contains_key(&*HOUSE), is_taken);
+		assert_eq!(source(&mut app).lost.contains_key(&*HOUSE), is_taken);
 		source(&mut app).slow_children = false;
 		settle(&mut app);
 		assert!(list_result(&app, reader).2, "{is_taken}");

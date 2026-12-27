@@ -1,10 +1,12 @@
-//! Edits scene nodes, and keeps those that were edited.
+//! Edits scene nodes. The store takes the ownership of the nodes that an edit changes, and is their source from then on.
 //!
-//! - `edits` finds out what an edit changes, and applies it when the store has all of that.
-//! - `ownership` takes these nodes from the sources that had them, and gives them to others.
-//! - `nodes` changes the stored nodes. `groups` has them by where they are, to show them as unloaded nodes.
-//! - `search` finds the nodes for a request, `source` answers it.
-//! - `foreign` requests what the store has to know about the nodes of other sources.
+//! - `edits` finds the nodes that an edit changes, and applies the edit when the store owns all of them.
+//! - `ownership` takes nodes from other sources, and loses nodes to other sources.
+//! - `nodes` changes the stored nodes.
+//! - `groups` groups nodes by their position, so that a group can be listed as one unloaded node.
+//! - `search` finds the nodes for a request.
+//! - `source` answers the requests to the store.
+//! - `foreign` requests the nodes of other sources that the store has to know.
 
 use bevy::prelude::*;
 use bevy_trait_query::RegisterExt;
@@ -44,46 +46,48 @@ use self::{
 
 /// The source of the nodes that were edited. The nodes are only kept in memory.
 ///
-/// An edit takes the ownership of the node from the source that had it, and of its ancestors because their bounds include
-/// it. The nodes in a stored node stay with their source, the store only knows their ids and where they are.
+/// To edit a node, the store takes the ownership of the node and of its ancestors, because their bounds include it. If the
+/// edit changes the parent, then it also takes the new parent and the ancestors of that. The children of a stored node can
+/// still belong to other sources, the store only keeps their ids and where they are.
 ///
-/// It asks what is in a node before it takes it, and applies the edits when the previous owner has passed the node.
+/// Before the store takes a node it requests the children of the node. It applies the edit after the previous owners have
+/// passed the taken nodes. If one can not, then the store uses the data that it took the node with.
 #[derive(Component, Default)]
 #[require(ForeignNodes, ForeignChildren)]
 pub struct SceneStore {
 	nodes: FxHashMap<SceneNodeId, StoredNode>,
-	groups: NodeGroups, // the stored nodes and all their children, also those of other sources
-	edits: Vec<(SceneNodeId, Edit)>, // those that change the same nodes are applied in order
-	needed: Needed, // for the edits
-	missing: Vec<Vec<SceneNodeId>>, // what has to be taken for each of the edits
+	groups: NodeGroups, // of the stored nodes and all their children, also those of other sources
+	edits: Vec<(SceneNodeId, Edit)>, // not applied yet. Edits that change the same nodes are applied in order
+	needed: Needed, // to prepare the edits
+	missing: Vec<Vec<SceneNodeId>>, // the nodes that have to be taken, for each edit
 	lists: IdMap<ParamId, NodesList>,
 	children_lists: IdMap<ParamId, ChildrenList>,
 	readers: FxHashMap<SceneNodeId, Reader>,
 	readers_by_param: IdMap<ParamId, SceneNodeId>,
-	waiting: FxHashSet<SceneNodeId>, // the nodes with readers that wait
-	diffs: Diffs, // of the edits, and of the bounds and groups that changed with them
-	awaited: FxHashMap<SceneNodeId, DirtyState>, // the stored nodes that the previous owner has to pass, at least this fresh
-	given: Vec<GivenNode>,
-	changed: bool, // since the lists were updated
-	requests_changed: bool, // also since then, what one request splits is split for all of them
+	waiting: FxHashSet<SceneNodeId>, // the nodes with a reader that is waiting
+	diffs: Diffs, // for the readers
+	awaited: FxHashMap<SceneNodeId, DirtyState>, // the taken nodes that the store still waits for, with the dirty state that it requested
+	lost: Vec<LostNode>,
+	changed: bool, // if nodes changed, so the lists have to be updated
+	requests_changed: bool, // if the requests for lists changed, each can split unloaded nodes for all others
 }
 
-/// What the readers do not know yet. `None` if the node is gone.
+/// Changes that the readers were not told yet. `None` if the node or group does not exist anymore.
 type Diffs = Vec<(SceneNodeId, Option<SceneNodeDiff>)>;
 
 struct StoredNode {
 	entry: Option<SceneNodeEntry>, // None if it was deleted
-	own_bounds: NonZeroRegion, // the ones it had when it was stored, the entry's also include where the children are now
-	outdated: bool, // if the previous owner failed to pass it, the entry can be older than that of other nodes
+	initial_bounds: NonZeroRegion, // that it was stored with. The bounds in the entry include these, and the children where they are now
+	passing_failed: bool, // if the previous owner could not pass it, so the entry can be old
 }
 
-/// A node that another source took, until it is passed for the requests from before that.
-struct GivenNode {
+/// A node that another source has taken, but that still has to be passed for requests from before that.
+struct LostNode {
 	id: SceneNodeId,
 	param_id: ParamId,
 	entry: Option<SceneNodeEntry>,
-	dirty_state: DirtyState, // since then it belongs to the other source
-	awaited: Option<DirtyState>, // if it was taken again before the store got it
+	dirty_state: DirtyState, // to pass it with, dirty from the first tick of the new owner on
+	awaited: Option<DirtyState>, // like SceneStore::awaited, if the node was lost while the store still waited for it
 }
 
 /// A request for [`SceneNodesData`].
@@ -91,25 +95,25 @@ struct NodesList {
 	request: SceneNodeRequest,
 	allowed_ticks: SmallVec<[DirtyState; 1]>, // what was not canceled
 	unanswered: SmallVec<[StreamId; 1]>,
-	listed: Option<ListedNodes>, // None if something has to be known first
-	outdated: bool, // if it has to be requested again
-	given: Option<(SceneNodeId, DirtyState)>, // to another source while a stream was not answered, it is passed as dirty
+	listed: Option<ListedNodes>, // None if nodes of other sources have to be known first
+	must_dirty: bool, // if the next update_lists has to dirty it without a diff
+	lost: Option<(SceneNodeId, DirtyState)>, // a node that was lost before the streams were answered, makes the answer dirty
 }
 
-/// A request for [`SceneChildrenData`]. The ones for a node that is taken from another source are continued here.
+/// A request for [`SceneChildrenData`]. When the store takes a node, it also continues the request for the children of it.
 struct ChildrenList {
 	id: SceneNodeId,
 	allowed_ticks: SmallVec<[DirtyState; 1]>, // what was not canceled
 	unanswered: SmallVec<[StreamId; 1]>,
 	listed: FxHashSet<SceneNodeId>,
-	dirty_state: DirtyState, // of the answers, dirty since the node was given to another source
+	dirty_state: DirtyState, // to pass the children with. If the node was lost, dirty from the first tick of the new owner on
 }
 
 /// The requests for the [`SceneNodeData`] of a node.
 struct Reader {
 	param_id: ParamId,
 	waiting: SmallVec<[DirtyState; 1]>,
-	used: bool, // the data that was passed, until everything is canceled
+	used: bool, // if data was passed and is not canceled, so it has to be dirtied
 }
 
 #[derive(Clone, Copy)]
@@ -119,19 +123,22 @@ enum Edit {
 	Delete,
 }
 
-/// The nodes have to be in a source, and must not be unloaded.
+/// A source has to own the edited nodes and their ancestors, and none of them can be an unloaded node. The same goes for a new
+/// parent.
 impl SceneStore {
 	/// The `transform` is relative to the parent. It can not have a scale.
 	pub fn set_transform(&mut self, id: SceneNodeId, transform: Transform) {
 		self.edits.push((id, Edit::Transform(transform)));
 	}
 
-	/// The `transform` is relative to the new parent, which must not be inside of the node.
+	/// The `transform` is relative to the new parent. It can not have a scale. The new parent must not be the node itself or one of
+	/// its descendants.
 	pub fn change_parent(&mut self, id: SceneNodeId, parent: Option<SceneNodeId>, transform: Transform) {
 		self.edits.push((id, Edit::Parent(parent, transform)));
 	}
 
-	/// Also removes the children, except for those that changed parents before.
+	/// Also removes the descendants from the scene, but those that other sources own keep their [`SceneNodeData`]. To keep one in
+	/// the scene, change its parent before this.
 	pub fn delete(&mut self, id: SceneNodeId) {
 		self.edits.push((id, Edit::Delete));
 	}

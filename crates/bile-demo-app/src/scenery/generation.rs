@@ -13,7 +13,7 @@ const CELL_HALF_HEIGHT: i32 = 512;
 const ROOT_LEVEL: u8 = 16;
 const ROCKS_PER_CELL: u8 = 12;
 pub(super) const ROCK_RADII: [u32; 3] = [3, 6, 12];
-const ROCK_MARGIN: f32 = 17.0; // Keeps the bounds of a rock inside of its cell, however it is rotated
+const ROCK_MARGIN: f32 = 17.0; // Keeps the bounds of a rock horizontally inside of its cell, however it is rotated
 const ISLAND_CHANCE: f32 = 0.4;
 pub(super) const ISLAND_RADIUS: u32 = 48;
 pub(super) const ISLAND_DEPTH: u32 = 40;
@@ -21,8 +21,8 @@ const ISLAND_MARGIN: f32 = 80.0;
 const ISLAND_HEIGHTS: (f32, f32) = (220.0, 380.0);
 const ROCKS_PER_ISLAND: u8 = 9;
 
-/// The world is an unloaded cell. It is split into four smaller ones where it is too large, and the smallest into rocks
-/// and floating islands. An island has an unloaded node with the rocks that are on it.
+/// The whole world is one unloaded cell. A cell is split into four smaller cells, and the smallest cells into rocks and floating
+/// islands. The rocks on an island are the children of the island, or one unloaded node if they are not loaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum SceneryNode {
 	Cell { level: u8, cell: UVec2 },
@@ -68,7 +68,7 @@ impl SceneryNode {
 		}
 	}
 
-	/// The node itself, and those that it is in.
+	/// The node itself and its ancestors, including the unloaded nodes that it is split from.
 	pub(super) fn with_ancestors(self) -> impl Iterator<Item = Self> {
 		std::iter::successors(Some(self), |&node| match node {
 			Self::Cell { level, cell } => (level < ROOT_LEVEL).then(|| Self::Cell { level: level + 1, cell: cell / 2 }),
@@ -78,7 +78,7 @@ impl SceneryNode {
 		})
 	}
 
-	/// `None` for the rocks that stand on the terrain, they have a [`rock_entry`].
+	/// `None` for the rocks on the terrain, use [`rock_entry`] for them because they need the heights.
 	pub(super) fn entry(self, ids: &mut SceneryIds, allocator: &mut SceneNodeAllocator) -> Option<SceneNodeEntry> {
 		let entry = match self {
 			Self::Cell { level, cell } => {
@@ -136,7 +136,7 @@ fn rock_position(cell: UVec2, index: u8) -> Vec2 {
 	position_in_cell(cell, index as u32 * 3, ROCK_MARGIN)
 }
 
-/// The tile with the heights that a rock stands on.
+/// The [`Heightmap`](crate::heightmap::Heightmap) tile that a rock stands on.
 pub(super) fn rock_tile(cell: UVec2, index: u8) -> TileKey {
 	let tile = (rock_position(cell, index) / TILE_SIZE as f32).floor().as_ivec2() * TILE_SIZE as i32;
 	TileKey::new(NonZeroRegion::new(IVec3::new(tile.x, 0, tile.y), UVec3::splat(TILE_SIZE)).unwrap(), 0)
@@ -150,7 +150,7 @@ fn rock_bounds(radius: u32) -> NonZeroRegion {
 	NonZeroRegion::new(-IVec3::splat(radius as i32), UVec3::splat(radius * 2)).unwrap()
 }
 
-/// With what is on it.
+/// Includes the rocks on the island.
 fn island_bounds(bottom: i32) -> NonZeroRegion {
 	let radius = ISLAND_RADIUS as i32;
 	NonZeroRegion::from_min_end(IVec3::new(-radius, bottom, -radius), IVec3::new(radius, ROCK_RADII[0] as i32, radius)).unwrap()

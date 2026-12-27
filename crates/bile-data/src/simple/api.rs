@@ -115,7 +115,7 @@ pub struct PassDataArgs<'a, DT: DataType> {
 pub struct DirtyDataArgs<'a, DT: DataType> {
 	/// Id of the Params for the data.
 	pub param_id: ParamId,
-	/// The tick with the change that made the data dirty (Set [`DirtyState::Dirty`]`{ tick: dirtied_tick }`).
+	/// The tick in which the data was dirtied (Set [`DirtyState::Dirty`]`{ tick: dirtied_tick }`). Data that was already dirty keeps the older tick.
 	pub dirtied_tick: u64,
 	/// An optinal diff that represents the changes that happened to the data.
 	pub diff: Option<&'a DT::Diff>,
@@ -126,8 +126,8 @@ pub struct DirtyDataArgs<'a, DT: DataType> {
 pub struct FailArgs {
 	/// Id of the Params for the data.
 	pub param_id: ParamId,
-	/// The oldest tick whose changes can not be provided, so data that is [`DirtyState::Dirty`]`{ tick: oldest }` still can.
-	/// None if nothing can be provided.
+	/// The oldest tick that clean data can not be provided for, so data that is [`DirtyState::Dirty`]`{ tick: oldest }` still
+	/// can. None if no data can be provided.
 	pub oldest: Option<u64>,
 }
 
@@ -137,8 +137,9 @@ impl FailArgs {
 		self.oldest.is_none_or(|tick| dirty_state > DirtyState::Dirty { tick })
 	}
 
-	/// What fails for a requester that is `waiting`, when no other fulfiller can fulfill the `unfulfilled` requests. The oldest
-	/// one of them that it waits for fails, and every newer request. Older requests still have a fulfiller.
+	/// What fails for one requester, after a fulfiller failed with these args. The requester has the `waiting` requests, and no
+	/// other fulfiller can fulfill the `unfulfilled` ones. The oldest `unfulfilled` request of the requester fails, and every
+	/// newer request, even if it still has a fulfiller. The older requests do not fail. `None` if nothing fails.
 	pub fn for_requester(self, waiting: &[DirtyState], unfulfilled: &[DirtyState]) -> Option<Self> {
 		let oldest_unfulfilled = waiting.iter().filter(|dirty_state| unfulfilled.contains(dirty_state)).min()?;
 		let oldest = match waiting.iter().filter(|dirty_state| *dirty_state < oldest_unfulfilled).max() {
@@ -162,11 +163,11 @@ pub trait RequesterAPI<DT: DataType> {
 		requester_params: &mut DynRequesterParams<DT>,
 		dirtied: &[DirtyDataArgs<'_, DT>],
 	);
-	/// No fulfiller can provide the data. The requests that wait for it and [fail](FailArgs::fails) are already canceled, but
-	/// data that was passed before is still used until the requester cancels it.
+	/// Requests of this requester can not be fulfilled. The waiting requests that [fail](FailArgs::fails) are already canceled.
+	/// Data that was already passed is not canceled, the requester can go on using it.
 	///
-	/// The requester can request it again later or do without it. If it is also a fulfiller that needs the data for what was
-	/// requested from it, then it fails that too.
+	/// The requester can request the data again later, or do without it. If it is also a fulfiller, then it has to fail the
+	/// requests that it can not answer without the data.
 	fn fail(
 		&mut self,
 		requester_params: &mut DynRequesterParams<DT>,
@@ -231,12 +232,15 @@ pub trait StorageFulfillerAPI<DT: DataType> {
 		storage_params: &mut DynStorageFulfillerParams<DT>,
 		dirtied: &[DirtyDataArgs<'_, DT>],
 	);
-	/// The fulfiller can no longer provide the data. Its requests that [fail](FailArgs::fails) count as canceled, so it must
-	/// not pass anything newer than `oldest` for the others, and it does not dirty the data anymore. Every param is only
-	/// once in the `fails`. Later requests are not affected, it can still say in its cost that it has no data for them.
+	/// The fulfiller can no longer provide the data. The requests to it that [fail](FailArgs::fails) count as canceled. For its
+	/// other requests it must not pass data that is newer than [`DirtyState::Dirty`]`{ tick: oldest }`. It does not dirty
+	/// the data anymore. The `fails` contain each param at most once.
 	///
-	/// The storage requests what is still waited for from another fulfiller. Only if none can provide it, the requesters fail
-	/// too. Data that was already passed gets dirty, so that it is requested again where it has to stay up to date.
+	/// This is only about requests that were already made. To decline new ones, return `None` from [`FulfillerAPI::cost`].
+	///
+	/// The storage requests the data from another fulfiller if a requester still waits for it. The requester only fails if
+	/// there is none. If the stored data is from the fulfiller then it is dirtied, so that requesters that need it up to date
+	/// request it again.
 	fn fail(
 		&mut self,
 		storage_params: &mut StorageFailParams<DT>,
@@ -278,7 +282,8 @@ impl<DT: DataType> DataDirtier<'_, '_, DT> {
 
 /// This wraps [`StorageFulfillerAPI::fail`] without the [`StorageFailParams`] argument.
 ///
-/// Other fulfillers can get requests from it, so a system needs a [`ParamSet`] to use it next to a fulfiller.
+/// It accesses the storage and all fulfillers and requesters of the data. A system that also accesses one of these needs a
+/// [`ParamSet`].
 #[derive(SystemParam)]
 pub struct DataFailer<'w, 's, DT: DataType> {
 	storage: Single<'w, 's, One<&'static mut dyn StorageFulfillerAPI<DT>>, With<IsResource>>,
@@ -289,7 +294,7 @@ impl<DT: DataType> DataFailer<'_, '_, DT> {
 	pub fn fail(&mut self, fulfiller: Entity, fails: &[FailArgs]) {
 		let _zone = span!("simple::DataFailer::fail");
 		let mut fails: SmallVec<[FailArgs; 8]> = fails.into();
-		fails.sort_by_key(|args| (args.param_id, args.oldest)); // None is the first
+		fails.sort_by_key(|args| (args.param_id, args.oldest)); // The first one for a param fails the most, None is before Some
 		fails.dedup_by_key(|args| args.param_id);
 		self.storage.fail(&mut self.storage_params, fulfiller, &fails);
 	}
