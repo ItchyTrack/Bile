@@ -1,4 +1,4 @@
-//! BVH building and quering.
+//! BVH building and querying.
 
 use std::fmt::Debug;
 
