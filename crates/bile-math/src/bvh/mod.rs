@@ -2,7 +2,7 @@
 
 use std::fmt::Debug;
 
-use bevy::math::Vec3;
+use bevy_math::Vec3;
 
 mod building;
 mod query;

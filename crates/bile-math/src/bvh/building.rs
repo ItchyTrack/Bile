@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use bevy::math::Vec3;
-use bevy::tasks::{ComputeTaskPool, TaskPoolBuilder};
+use bevy_math::Vec3;
+use bevy_tasks::{ComputeTaskPool, TaskPoolBuilder};
 use tracy_client::span;
 
 use super::{BVH, BVHInternal, BVHNode};

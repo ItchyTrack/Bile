@@ -216,7 +216,7 @@ fn only_requests_without_a_fulfiller_fail<DT: DataType<Data: Default>>(mut test:
 	let reader = test.request(None, newer);
 	test.request(Some(reader), UP_TO_DATE);
 	test.fail(first, Some(DirtiedTick(5)));
-	assert_eq!((&test.reader(reader).failed[..], &test.source(second).requested[..]), (&[Some(6)][..], &[newer][..]));
+	assert_eq!((&test.reader(reader).failed[..], &test.source(second).requested[..]), (&[Some(DirtiedTick(6))][..], &[newer][..]));
 	test.pass(second, newer);
 	assert_eq!(test.reader(reader).passed, [newer]);
 }

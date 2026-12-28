@@ -1,7 +1,7 @@
 //! This module contains helpers for using AABBs.
 
-use bevy::math::{Vec3, Mat3};
-use bevy::transform::components::Transform;
+use bevy_math::{Vec3, Mat3};
+use bevy_transform::components::Transform;
 
 /// Gets all the corners of an AABB from `low` to `high`.
 pub fn aabb_corners(low: Vec3, high: Vec3) -> [Vec3; 8] {

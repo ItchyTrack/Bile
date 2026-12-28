@@ -2,20 +2,29 @@
 name = "bile-math"
 version = "0.1.0"
 edition = "2024"
+description = "Math helpers for bile"
+readme = "README.md"
+repository = "https://github.com/ItchyTrack/Bile"
+license = "MIT"
+keywords = ["bevy", "bile"]
+
+[dependencies]
+bevy_math = { version = "0.20", default-features = false, features = ["std"] }
+bevy_tasks = { version = "0.20", default-features = false, features = ["multi_threaded"] }
+bevy_transform = { version = "0.20", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+smallvec = "1.15"
+tracy-client = { version = "0.18", default-features = false }
+
+[dev-dependencies]
+approx = "0.7.2"
 
 [features]
 default = []
-gpu_profiling = []
 tracy = ["tracy-client/enable"]
-
-[dependencies]
-serde = { version = "1", features = ["derive"] }
-bevy = { workspace = true }
-tracy-client = { workspace = true }
-smallvec = "1.15"
-
-[dev-dependencies]
-approx = { workspace = true }
 
 [lints]
 workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

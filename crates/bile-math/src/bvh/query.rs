@@ -2,8 +2,8 @@ use std::{cmp::Ordering, collections::BinaryHeap, fmt::Debug};
 
 use smallvec::SmallVec;
 
-use bevy::math::Vec3;
-use bevy::transform::components::Transform;
+use bevy_math::Vec3;
+use bevy_transform::components::Transform;
 use tracy_client::span;
 
 use super::{BVH, BVHInternal, BVHNode};

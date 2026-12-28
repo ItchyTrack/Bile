@@ -1,6 +1,6 @@
 //! This module contains integer region box types.
 
-use bevy::prelude::*;
+use bevy_math::{IVec3, UVec3};
 use serde::{Deserialize, Serialize};
 
 /// Returned when a nonzero region is constructed with a zero-sized axis.
