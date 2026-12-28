@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 /// # Example
 /// ```
 /// # use bevy::ecs::world::World;
-/// # use bile-data::FanoutColumn;
+/// # use bile_data::column::FanoutColumn;
 /// #
 /// # let mut world = World::new();
 /// let a = world.spawn_empty().id();
