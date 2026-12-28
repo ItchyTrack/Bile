@@ -7,7 +7,7 @@ use bevy_trait_query::One;
 use smallvec::SmallVec;
 use tracy_client::span;
 
-use crate::{ArenaId, DataType, DirtyState, ParamId, StateTick, dyn_system_params::DynSystemParams, setup::DirtiedTick};
+use crate::{ArenaId, DataType, DirtyState, ParamId, StateTick, setup::DirtiedTick};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StreamId(pub u64);

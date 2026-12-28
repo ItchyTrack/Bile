@@ -7,7 +7,6 @@ use tracy_client::span;
 use bevy::prelude::*;
 use bevy_trait_query::{One, RegisterExt};
 
-use crate::dyn_system_params::{DynParam, RegisterDynParam};
 use crate::id::IdMap;
 use crate::params::ParamIdAllocator;
 use crate::cancel_range::{CancelRange, cancel_sorted};
