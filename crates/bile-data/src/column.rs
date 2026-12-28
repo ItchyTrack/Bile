@@ -1,20 +1,21 @@
+//! Defines column types that are used in different parts of bile APIs to increase preformace.
 use bevy::ecs::entity::{Entity, EntityHashMap};
 use rustc_hash::FxHashMap;
 
 /// Used to pass values from storage to requesters and fulfillers.
 ///
-/// Internaly this stores values once per set of entities to reduce value copies.
+/// Internally this stores values once per set of entities to reduce value copies.
 ///
 /// # Example
 /// ```
 /// # use bevy::ecs::world::World;
-/// # use my_crate::Column;
+/// # use bile-data::FanoutColumn;
 /// #
 /// # let mut world = World::new();
 /// let a = world.spawn_empty().id();
 /// let b = world.spawn_empty().id();
 ///
-/// let mut column = Column::new();
+/// let mut column = FanoutColumn::new();
 /// column.push(&mut [a, b], vec![1, 2]);
 /// column.push(&mut [b, a], vec![3]);
 /// column.push(&mut [a], vec![4]);
@@ -29,15 +30,15 @@ use rustc_hash::FxHashMap;
 /// assert_eq!(column.read(a).count(), 0);
 /// ```
 #[derive(Debug)]
-pub struct Column<Value> {
+pub struct FanoutColumn<Value> {
 	value_buckets: Vec<Vec<Value>>,
 	buckets_used: usize,
 	entities_to_bucket: FxHashMap<Box<[Entity]>, usize>,
 	entity_to_buckets: EntityHashMap<Vec<usize>>,
 }
 
-impl<Value> Column<Value> {
-	/// Makes a new [`Column`].
+impl<Value> FanoutColumn<Value> {
+	/// Makes a new [`FanoutColumn`].
 	pub fn new() -> Self {
 		Self {
 			value_buckets: Default::default(),
@@ -86,7 +87,7 @@ impl<Value> Column<Value> {
 	}
 }
 
-impl<Value> Default for Column<Value> {
+impl<Value> Default for FanoutColumn<Value> {
 	fn default() -> Self {
 		Self::new()
 	}
