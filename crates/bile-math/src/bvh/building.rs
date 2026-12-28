@@ -50,23 +50,23 @@ impl<Index> BuildBuffer<Index> {
 }
 
 struct Bin {
-	min_corner:	  Vec3,
-	max_corner:	  Vec3,
+	min_corner:	Vec3,
+	max_corner:	Vec3,
 	primitive_count: u32,
 }
 
 impl Bin {
 	fn empty() -> Self {
 		Bin {
-			min_corner:	  Vec3::splat(f32::INFINITY),
-			max_corner:	  Vec3::splat(f32::NEG_INFINITY),
+			min_corner:	Vec3::splat(f32::INFINITY),
+			max_corner:	Vec3::splat(f32::NEG_INFINITY),
 			primitive_count: 0,
 		}
 	}
 
 	fn extend(&mut self, item_min: Vec3, item_max: Vec3) {
-		self.min_corner	  = self.min_corner.min(item_min);
-		self.max_corner	  = self.max_corner.max(item_max);
+		self.min_corner = self.min_corner.min(item_min);
+		self.max_corner = self.max_corner.max(item_max);
 		self.primitive_count += 1;
 	}
 }
@@ -321,8 +321,8 @@ impl<Index: Copy + std::fmt::Debug + PartialEq> BVH<Index> {
 	/// let item1 = (1u32, (Vec3::splat(2.0), Vec3::splat(3.0)));
 	///
 	/// let bvh = BVH::new(vec![
-	///     item0,
-	///     item1,
+	/// 	item0,
+	/// 	item1,
 	/// ]);
 	///
 	/// let (_nodes, items) = bvh.internals();
