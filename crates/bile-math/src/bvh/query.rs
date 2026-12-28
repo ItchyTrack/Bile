@@ -13,6 +13,22 @@ impl<Index: Copy + Debug + PartialEq> BVH<Index> {
 		aabb_a.0.cmple(aabb_b.1).all() && aabb_a.1.cmpge(aabb_b.0).all()
 	}
 
+	/// Gets all the items intersecting with an AABB.
+	///
+	/// # Example
+	/// ```
+	/// # use bevy::math::Vec3;
+	/// # use crate::bile_math::bvh::BVH;
+	/// #
+	/// let item0 = (0u32, (Vec3::ZERO, Vec3::ONE));
+	/// let item1 = (1u32, (Vec3::splat(2.0), Vec3::splat(3.0)));
+	/// let bvh = BVH::new(vec![item0, item1]);
+	///
+	/// let bounds = (Vec3::new(-0.5, -2.0, -2.0), Vec3::new(0.5, 2.0, 2.0));
+	/// let mut collisions = bvh.collisions(&bounds).into_iter();
+	/// assert_eq!(collisions.next(), Some(0));
+	/// assert_eq!(collisions.next(), None);
+	/// ```
 	pub fn collisions(&self, bounds: &(Vec3, Vec3)) -> impl IntoIterator<Item = Index> {
 		let _zone = span!("BVH get collisions");
 		let mut out = SmallVec::<[Index; 8]>::default();
@@ -63,6 +79,34 @@ impl<Index: Copy + Debug + PartialEq> BVH<Index> {
 		Some(tmin)
 	}
 
+	/// Raycasts into the BVH and returns hits in order.
+	///
+	/// # Note
+	/// Right now this is +Z forward instead of Bevy's -Z forward.
+	///
+	/// # Example
+	/// ```
+	/// # use approx::assert_relative_eq;
+	/// # use bevy::prelude::{Transform, Vec3};
+	/// # use bile_math::bvh::BVH;
+	/// #
+	/// let item0 = (0u32, (Vec3::ZERO, Vec3::ONE));
+	/// let item1 = (1u32, (Vec3::splat(2.0), Vec3::splat(3.0)));
+	/// let bvh = BVH::new(vec![item0, item1]);
+	///
+	/// let ray = Transform::IDENTITY.looking_at(-Vec3::ONE, Vec3::Y);
+	/// let mut hits = bvh.raycast(&ray, Some(10.0));
+	///
+	/// let (id, dist) = hits.next().unwrap();
+	/// assert_eq!(id, 0);
+	/// assert_relative_eq!(dist, 0.0);
+	///
+	/// let (id, dist) = hits.next().unwrap();
+	/// assert_eq!(id, 1);
+	/// assert_relative_eq!(dist, 3.46410161d);
+	///
+	/// assert_eq!(hits.next(), None);
+	/// ```
 	pub fn raycast(&'_ self, transform: &Transform, max_length: Option<f32>) -> BVHRaycastIterator<'_, Index> {
 		let start	 = transform.translation;
 		let direction = transform.rotation * Vec3::Z;
@@ -76,8 +120,24 @@ impl<Index: Copy + Debug + PartialEq> BVH<Index> {
 		BVHRaycastIterator { bvh: self, start, direction, max_length, heap }
 	}
 
+	/// Returns the internals of the BVH as `(nodes, items)`.
+	///
+	/// `nodes` is all the nodes in the [`BVH`]. The first node is the root.
+	///
+	/// `items` is all the items passed in through [`BVH::new`] but reorder.
 	pub fn internals(&self) -> (&Vec<BVHNode>, &Vec<(Index, (Vec3, Vec3))>) {
 		(&self.nodes, &self.items)
+	}
+
+	/// Returns the internals of the BVH as `(nodes, items)`.
+	///
+	/// Same as internals but by value instead of ref.
+	///
+	/// `nodes` is all the nodes in the [`BVH`]. The first node is the root.
+	///
+	/// `items` is all the items passed in through [`BVH::new`] but reorder.
+	pub fn into_internals(self) -> (Vec<BVHNode>, Vec<(Index, (Vec3, Vec3))>) {
+		(self.nodes, self.items)
 	}
 }
 
@@ -103,6 +163,7 @@ impl<Index: PartialEq> Ord for Candidate<Index> {
 	}
 }
 
+/// An [`Iterator`] over a BVH raycast. Created by [`BVH::raycast`].
 pub struct BVHRaycastIterator<'a, Index: Copy + Debug + PartialEq> {
 	bvh:		&'a BVH<Index>,
 	start:	  Vec3,

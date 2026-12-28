@@ -6,5 +6,5 @@ pub mod bvh;
 pub mod region;
 
 pub use aabb::{aabb_corners, aabb_of_transformed_aabb};
-pub use bvh::{BVH, BVHInternal, BVHNode, BVHRaycastIterator};
+pub use bvh::{BVH, BVHRaycastIterator};
 pub use region::{NonZeroRegion, Region};

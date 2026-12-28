@@ -310,6 +310,26 @@ impl BVHNode {
 }
 
 impl<Index: Copy + std::fmt::Debug + PartialEq> BVH<Index> {
+	/// Creates a new [`BVH`] with `items`
+	///
+	/// # Example
+	/// ```
+	/// # use bevy::math::Vec3;
+	/// # use crate::bile_math::bvh::BVH;
+	/// #
+	/// let item0 = (0u32, (Vec3::ZERO, Vec3::ONE));
+	/// let item1 = (1u32, (Vec3::splat(2.0), Vec3::splat(3.0)));
+	///
+	/// let bvh = BVH::new(vec![
+	///     item0,
+	///     item1,
+	/// ]);
+	///
+	/// let (_nodes, items) = bvh.internals();
+	///
+	/// assert!(items.contains(&item0));
+	/// assert!(items.contains(&item1));
+	/// ```
 	pub fn new(items: Vec<(Index, (Vec3, Vec3))>) -> Self
 	where
 		Index: Send + Sync + 'static,

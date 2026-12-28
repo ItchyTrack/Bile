@@ -14,5 +14,8 @@ bevy = { workspace = true }
 tracy-client = { workspace = true }
 smallvec = "1.15"
 
+[dev-dependencies]
+approx = { workspace = true }
+
 [lints]
 workspace = true
