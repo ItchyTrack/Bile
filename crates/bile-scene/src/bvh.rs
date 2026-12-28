@@ -213,8 +213,7 @@ pub fn update_scene_bvhs(
 					.copied()
 					.unwrap_or_else(|| existing_bounds.map(NodeBounds::region));
 				let Some(region) = region else { continue };
-				let (lo, hi) = region.to_aabb();
-				items.push((child, aabb_of_transformed_aabb(child_tf, lo, hi)));
+				items.push((child, aabb_of_transformed_aabb(child_tf, region.min().as_vec3(), region.end().as_vec3())));
 			}
 		}
 
@@ -228,16 +227,16 @@ pub fn update_scene_bvhs(
 		let mut bounds_changed = false;
 		if let Ok((existing_bounds, has_derived)) = bounds_set.p2().get_mut(node) {
 			match (root_aabb, existing_bounds, has_derived) {
-				(Some((lo, hi)), Some(mut bounds), true) => {
-					let enclosing = NonZeroRegion::from_aabb_enclosing(lo, hi);
+				(Some((low, high)), Some(mut bounds), true) => {
+					let enclosing = NonZeroRegion::from_min_end(low.floor().as_ivec3(), high.ceil().as_ivec3()).unwrap();
 					if bounds.region() != enclosing {
 						bounds.set_region(enclosing);
 						computed_bounds.insert(node, Some(enclosing));
 						bounds_changed = true;
 					}
 				}
-				(Some((lo, hi)), None, _) => {
-					let enclosing = NonZeroRegion::from_aabb_enclosing(lo, hi);
+				(Some((low, high)), None, _) => {
+					let enclosing = NonZeroRegion::from_min_end(low.floor().as_ivec3(), high.ceil().as_ivec3()).unwrap();
 					commands.entity(node).insert((NodeBounds::new(enclosing), DerivedNodeBounds));
 					computed_bounds.insert(node, Some(enclosing));
 					bounds_changed = true;
@@ -272,8 +271,7 @@ pub fn update_scene_bvhs(
 				.copied()
 				.unwrap_or_else(|| existing_bounds.map(NodeBounds::region));
 			let Some(region) = region else { continue };
-			let (lo, hi) = region.to_aabb();
-			items.push((entity, aabb_of_transformed_aabb(tf, lo, hi)));
+			items.push((entity, aabb_of_transformed_aabb(tf, region.min().as_vec3(), region.end().as_vec3())));
 		}
 		root_bvh.bvh = BVH::new(items);
 	}

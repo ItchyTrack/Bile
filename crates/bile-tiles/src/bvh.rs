@@ -122,7 +122,7 @@ pub(crate) fn update_tile_bvhs<F: QueryFilter + 'static>(
 		let mut items = Vec::new();
 		for child in children.iter() {
 			let Ok(tile_key) = matching_tiles.get(child) else { continue };
-			items.push((child, tile_key.region.to_aabb()));
+			items.push((child, (tile_key.region.min().as_vec3(), tile_key.region.end().as_vec3())));
 		}
 		if items.is_empty() {
 			commands.entity(parent).try_remove::<TileBvh<F>>();

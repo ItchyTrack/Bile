@@ -15,10 +15,8 @@ pub struct SceneNodeRequest {
 
 impl SceneNodeRequest {
 	pub fn overlaps(&self, world_transform: &Transform, bounds: NonZeroRegion) -> bool {
-		let (min, max) = bounds.to_aabb();
-		let (min, max) = aabb_of_transformed_aabb(world_transform, min, max);
-		let (region_min, region_max) = self.region.to_aabb();
-		min.cmplt(region_max).all() && max.cmpgt(region_min).all()
+		let (min, max) = aabb_of_transformed_aabb(world_transform, bounds.min().as_vec3(), bounds.end().as_vec3());
+		min.cmplt(self.region.end().as_vec3()).all() && max.cmpgt(self.region.min().as_vec3()).all()
 	}
 }
 
@@ -113,9 +111,8 @@ pub enum SceneNodeDiff {
 impl SceneNodeEntry {
 	/// The bounds relative to the parent.
 	pub fn bounds_in_parent(&self) -> NonZeroRegion {
-		let (min, max) = self.bounds.to_aabb();
-		let (min, max) = aabb_of_transformed_aabb(&self.transform, min, max);
-		NonZeroRegion::from_aabb_enclosing(min, max)
+		let (min, max) = aabb_of_transformed_aabb(&self.transform, self.bounds.min().as_vec3(), self.bounds.end().as_vec3());
+		NonZeroRegion::from_min_end(min.floor().as_ivec3(), max.ceil().as_ivec3()).unwrap()
 	}
 
 	pub fn apply(&mut self, diff: SceneNodeDiff) {

@@ -107,8 +107,7 @@ where
 
 		for tile_a in bvh_a.collisions(&bounds_b_in_a) {
 			let Ok(&key_a) = self.tiles.get(tile_a) else { continue };
-			let (tlo_a, thi_a) = key_a.region.to_aabb();
-			let tile_a_in_b = aabb_of_transformed_aabb(&a_in_b, tlo_a, thi_a);
+			let tile_a_in_b = aabb_of_transformed_aabb(&a_in_b, key_a.region.min().as_vec3(), key_a.region.end().as_vec3());
 			for tile_b in bvh_b.collisions(&tile_a_in_b) {
 				let Ok(&key_b) = self.tiles.get(tile_b) else { continue };
 				visit(tile_a, key_a, tile_b, key_b);
