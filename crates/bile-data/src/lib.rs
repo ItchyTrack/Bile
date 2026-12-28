@@ -28,7 +28,6 @@ pub mod params;
 pub mod simple;
 pub mod streaming;
 
-
 use bevy::prelude::*;
 
 use crate::{setup::BileDataDefaultPlugin};
