@@ -1,307 +1,202 @@
-use std::marker::PhantomData;
-
 use bevy::prelude::*;
-use bevy_trait_query::{One, RegisterExt};
 use small_map::FxSmallSet;
 use smallvec::SmallVec;
-use tracy_client::span;
 
+use super::api::*;
 use crate::{
-	DataType, DirtyState, ParamId,
-	cancel_range::for_each_unheld_range,
-	dyn_system_params::{DynParam, RegisterDynParam},
-	id::{IdAllocator, IdMap},
-	params::ParamIdAllocator,
+	DataType,
+	DirtyState,
+	Exchange,
+	ExchangeSet,
+	IdAllocator,
+	IdMap,
+	ParamId,
+	ParamIdAllocator,
+	Pending,
+	cancel_range::{CancelRange, for_each_unheld_range},
+	columns::Command,
 };
-use super::api::{
-	StorageRequestArgs, CancelArgs, DirtyDataArgs, DynFulfillerParams, DynRequesterParams, DynStorageFulfillerParams, DynStorageRequesterParams, FinishArgs, FulfillerAPI,
-	PushArgs, RequesterAPI, StorageFulfillerAPI, StorageFulfillerParams, StoragePushArgs, StorageRequesterAPI, StorageRequesterParams, StreamId, CostArgs, RequestArgs
-};
 
-// ============================ Streaming Storage ============================
-
-pub struct StorageRequesterSystemParams<DT: DataType>(PhantomData<DT>);
-
-impl<DT: DataType> DynParam<StorageRequesterParams<DT>> for StorageRequesterSystemParams<DT> {
-	type Param = (Query<'static, 'static, (Entity, One<&'static mut dyn FulfillerAPI<DT>>)>, DynFulfillerParams<'static, 'static, DT>);
-}
-
-pub struct StorageFulfillerSystemParams<DT: DataType>(PhantomData<DT>);
-
-impl<DT: DataType> DynParam<StorageFulfillerParams<DT>> for StorageFulfillerSystemParams<DT> {
-	type Param = (Query<'static, 'static, One<&'static mut dyn RequesterAPI<DT>>>, DynRequesterParams<'static, 'static, DT>);
-}
-
-struct StreamSlot {
+struct Subscriber {
+	entity: Entity,
+	stream_id: StreamId,
 	param_id: ParamId,
-	allowed_tick: DirtyState,
-	requesters: FxSmallSet<2, Entity>,
-	passed: bool,
 }
 
-// Keeps no data. A request joins a stream of the same request until anything was passed on it, after that it gets a
-// new stream that is requested from the fulfillers again.
+struct Stream {
+	allowed_tick: DirtyState,
+	subscribers: SmallVec<[Subscriber; 2]>,
+	started: bool,
+	finished: bool,
+}
+
+/// A stream can be shared until its first push or finish. Storage keeps no data.
 #[derive(Resource)]
 pub struct Storage<DT: DataType> {
-	stream_ids: IdAllocator<StreamId>,
-	streams: IdMap<StreamId, StreamSlot>,
+	ids: IdAllocator<StreamId>,
+	streams: IdMap<StreamId, Stream>,
 	params: ParamIdAllocator<DT::Params>,
-	streams_by_param: IdMap<ParamId, SmallVec<[StreamId; 1]>>,
+	by_param: IdMap<ParamId, SmallVec<[StreamId; 1]>>,
 }
 
 impl<DT: DataType> Default for Storage<DT> {
-	fn default() -> Self {
-		Self {
-			stream_ids: IdAllocator::default(),
-			streams: IdMap::default(),
-			params: ParamIdAllocator::default(),
-			streams_by_param: IdMap::default(),
+	fn default() -> Self { Self { ids: default(), streams: default(), params: default(), by_param: default() } }
+}
+
+#[derive(Resource)]
+pub struct Costs<DT: DataType> {
+	pub requests: Vec<RequestArgs<DT>>,
+}
+
+impl<DT: DataType> Default for Costs<DT> {
+	fn default() -> Self { Self { requests: default() } }
+}
+
+impl<DT: DataType> Costs<DT> {
+	pub fn pending(costs: Res<Self>) -> bool { !costs.requests.is_empty() }
+}
+
+impl<DT: DataType> Storage<DT> {
+	pub fn param_id(&self, params: &DT::Params) -> Option<ParamId> { self.params.id(params) }
+
+	fn request(&mut self, entity: Entity, local: StreamId, arg: CostArgs<DT>, costs: &mut Costs<DT>) {
+		let (param_id, _) = self.params.allocate(&arg.params);
+		let streams = self.by_param.get_or_default(param_id);
+		let existing = streams.iter().copied().find(|&id| {
+			let stream = &self.streams[id];
+			!stream.started && stream.allowed_tick == arg.allowed_tick
+		});
+		let stream_id = existing.unwrap_or_else(|| {
+			let stream_id = self.ids.alloc();
+			self.streams.insert(stream_id, Stream { allowed_tick: arg.allowed_tick, subscribers: default(), started: false, finished: false });
+			streams.push(stream_id);
+			costs.requests.push(RequestArgs { stream_id, param_id, params: arg.params, allowed_tick: arg.allowed_tick });
+			stream_id
+		});
+		self.streams[stream_id].subscribers.push(Subscriber { entity, stream_id: local, param_id: arg.param_id });
+	}
+
+	fn cancel(&mut self, entity: Entity, param_id: ParamId, range: CancelRange, nodes: &mut Query<&mut Fulfiller<DT>>) {
+		let Some(ids) = self.by_param.get_mut(param_id) else { return };
+		let mut cancelled = SmallVec::<[DirtyState; 4]>::new();
+		ids.retain(|&mut id| {
+			let stream = &mut self.streams[id];
+			if !range.contains(stream.allowed_tick) {
+				return true;
+			}
+			stream.subscribers.retain(|sub| sub.entity != entity);
+			if !stream.subscribers.is_empty() {
+				return true;
+			}
+			cancelled.push(stream.allowed_tick);
+			self.streams.remove(id);
+			self.ids.free(id);
+			false
+		});
+		if cancelled.is_empty() {
+			return;
+		}
+		let held = ids.iter().map(|&id| self.streams[id].allowed_tick);
+		for_each_unheld_range(held, range, |range| {
+			if cancelled.iter().any(|&tick| range.contains(tick)) {
+				for mut node in &mut *nodes {
+					node.cancels.push(CancelArgs { param_id, range });
+				}
+			}
+		});
+		if ids.is_empty() {
+			self.by_param.remove(param_id);
+			self.params.remove(param_id);
 		}
 	}
 }
 
-impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
-	fn request(
-		&mut self,
-		storage_params: &mut DynStorageRequesterParams<DT>,
-		requester: Entity,
-		requests: &[StorageRequestArgs<'_, DT>],
-	) -> SmallVec<[(StreamId, ParamId); 4]> {
-		let _zone = span!("streaming::Storage::request");
-		let mut out = SmallVec::with_capacity(requests.len());
-		let mut misses: SmallVec<[(StreamId, ParamId, DirtyState); 8]> = SmallVec::new();
-		{
-			let Self { stream_ids, streams, params, streams_by_param } = self;
-			for request in requests {
-				let (param_id, inserted) = params.allocate(request.params);
-				if inserted {
-					streams_by_param.insert(param_id, SmallVec::new());
-				}
-				let param_streams = streams_by_param.get_mut(param_id).expect("param_id just allocated");
-				if let Some(&stream_id) = param_streams.iter().find(|&&stream_id| {
-					streams.get(stream_id).is_some_and(|slot| !slot.passed && slot.allowed_tick == request.allowed_tick)
-				}) {
-					let slot = streams.get_mut(stream_id).expect("stream just found");
-					slot.requesters.insert(requester);
-					out.push((stream_id, param_id));
-					continue;
-				}
-				let mut requesters = FxSmallSet::default();
-				requesters.insert(requester);
-				let stream_id = stream_ids.alloc();
-				streams.insert(stream_id, StreamSlot {
-					param_id,
-					allowed_tick: request.allowed_tick,
-					requesters,
-					passed: false,
-				});
-				param_streams.push(stream_id);
-				misses.push((stream_id, param_id, request.allowed_tick));
-				out.push((stream_id, param_id));
-			}
-		}
-		if misses.is_empty() { return out; }
+fn has_input<DT: DataType>(requests: Query<&Requests<DT>>, mut removed: RemovedComponents<Requests<DT>>, nodes: Query<&Fulfiller<DT>>) -> bool {
+	removed.read().count() > 0 || requests.iter().any(|r| !r.is_empty()) || nodes.iter().any(Fulfiller::has_output)
+}
 
-		let cost_args: SmallVec<[CostArgs<'_, DT>; 8]> = misses.iter()
-			.map(|&( _, param_id, allowed_tick)| CostArgs {
-				param_id,
-				params: self.params.get(param_id).expect("param_id just allocated"),
-				allowed_tick,
-			})
-			.collect();
-		let (mut fulfillers, mut fulfiller_params) = storage_params.get::<StorageRequesterSystemParams<DT>>();
-		let mut best: SmallVec<[Option<(f32, Entity)>; 8]> = smallvec::smallvec![None; misses.len()];
-		for (entity, fulfiller) in &fulfillers {
-			let costs = fulfiller.cost(&mut fulfiller_params, &cost_args);
-			for (i, cost) in costs.into_iter().enumerate() {
-				let Some(cost) = cost else { continue; };
-				if best[i].is_none_or(|(best_cost, _)| cost < best_cost) {
-					best[i] = Some((cost, entity));
-				}
-			}
+fn receive<DT: DataType>(
+	mut storage: ResMut<Storage<DT>>, mut costs: ResMut<Costs<DT>>, mut requests: Query<(Entity, &mut Requests<DT>)>,
+	mut removed: RemovedComponents<Requests<DT>>, mut nodes: Query<&mut Fulfiller<DT>>, mut replies: Query<&mut Replies<DT>>, pending: Res<Pending>,
+) {
+	pending.wake();
+	for entity in removed.read() {
+		let ids: Vec<_> = storage.by_param.iter().map(|(id, _)| id).collect();
+		for id in ids {
+			storage.cancel(entity, id, CancelRange::ALL, &mut nodes);
 		}
-		let mut by_fulfiller: SmallVec<[(Entity, usize); 8]> = best.into_iter().enumerate().map(|(i, winner)| {
-			// TODO: a failure path, for now a request nothing can fulfill is a bug
-			let Some((_, entity)) = winner else { panic!("No fulfiller of {} can fulfill the request", std::any::type_name::<DT>()); };
-			(entity, i)
-		}).collect();
-		by_fulfiller.sort_unstable_by_key(|&(entity, idx)| (entity, idx));
-		let mut send_batch: Vec<RequestArgs<DT>> = Vec::new();
-		for group in by_fulfiller.chunk_by(|a, b| a.0 == b.0) {
-			let entity = group[0].0;
-			send_batch.extend(group.iter().map(|&(_, i)| {
-				let (stream_id, param_id, allowed_tick) = misses[i];
-				RequestArgs {
-					stream_id,
-					param_id,
-					params: cost_args[i].params.clone(),
-					allowed_tick,
-				}
-			}));
-			fulfillers.get_mut(entity).expect("It was just found").1
-				.request(&mut fulfiller_params, &mut send_batch);
-			send_batch.clear();
-		}
-		out
 	}
-
-	fn cancel(
-		&mut self,
-		storage_params: &mut DynStorageRequesterParams<DT>,
-		requester: Entity,
-		cancels: &[CancelArgs],
-	) {
-		let _zone = span!("streaming::Storage::cancel");
-		let Self { stream_ids, streams, params, streams_by_param } = self;
-		let mut cancelled: SmallVec<[DirtyState; 8]> = SmallVec::new();
-		let mut cancel_ranges: SmallVec<[CancelArgs; 8]> = SmallVec::new();
-		for &CancelArgs { param_id, range } in cancels {
-			let Some(param_streams) = streams_by_param.get_mut(param_id) else { continue; };
-			cancelled.clear();
-			param_streams.retain(|&mut stream_id| {
-				let Some(slot) = streams.get_mut(stream_id) else { return false; };
-				if !range.contains(slot.allowed_tick)
-					|| !slot.requesters.remove(&requester)
-					|| !slot.requesters.is_empty()
-				{
-					return true;
-				}
-				cancelled.push(slot.allowed_tick);
-				streams.remove(stream_id);
-				stream_ids.free(stream_id);
-				false
-			});
-			if cancelled.is_empty() {
-				if param_streams.is_empty() {
-					streams_by_param.remove(param_id);
-					params.remove(param_id);
-				}
+	for mut node in &mut nodes {
+		for StoragePushArgs { stream_id, dirty_state, data } in node.pushes.drain(..) {
+			let Some(stream) = storage.streams.get_mut(stream_id) else { continue };
+			if stream.finished {
 				continue;
 			}
-			// Only what no other stream still holds, the fulfillers are not told which stream it was
-			if param_streams.is_empty() {
-				streams_by_param.remove(param_id);
-				params.remove(param_id);
-				if !range.is_empty() {
-					cancel_ranges.push(CancelArgs { param_id, range });
-				}
-			} else {
-				let held = param_streams.iter().filter_map(|&stream_id| streams.get(stream_id).map(|slot| slot.allowed_tick));
-				for_each_unheld_range(held, range, |sub| {
-					if cancelled.iter().any(|&allowed_tick| sub.contains(allowed_tick)) {
-						cancel_ranges.push(CancelArgs { param_id, range: sub });
-					}
-				});
+			stream.started = true;
+			let mut data = Some(data);
+			for (i, sub) in stream.subscribers.iter().enumerate() {
+				let Ok(mut reply) = replies.get_mut(sub.entity) else { continue };
+				let data = if i + 1 == stream.subscribers.len() { data.take().unwrap() } else { data.as_ref().unwrap().clone() };
+				reply.pushes.push(PushArgs { stream_id: sub.stream_id, param_id: sub.param_id, dirty_state, data });
 			}
 		}
-		if cancel_ranges.is_empty() { return; }
-		let (mut fulfillers, mut fulfiller_params) = storage_params.get::<StorageRequesterSystemParams<DT>>();
-		for (_, mut fulfiller) in &mut fulfillers {
-			fulfiller.cancel(&mut fulfiller_params, &cancel_ranges);
+		for id in node.finishes.drain(..) {
+			let Some(stream) = storage.streams.get_mut(id) else { continue };
+			if stream.finished {
+				continue;
+			}
+			stream.started = true;
+			stream.finished = true;
+			for sub in &stream.subscribers {
+				if let Ok(mut reply) = replies.get_mut(sub.entity) {
+					reply.finishes.push(FinishArgs { stream_id: sub.stream_id, param_id: sub.param_id });
+				}
+			}
+		}
+		for DirtyDataArgs { param_id, dirtied_tick, diff } in node.dirtied.drain(..) {
+			let Some(ids) = storage.by_param.get(param_id) else { continue };
+			let mut seen = FxSmallSet::<4, Entity>::default();
+			for &id in ids {
+				let stream = &storage.streams[id];
+				if !stream.started {
+					continue;
+				}
+				for sub in &stream.subscribers {
+					if seen.insert(sub.entity)
+						&& let Ok(mut reply) = replies.get_mut(sub.entity)
+					{
+						reply.dirtied.push(DirtyDataArgs { param_id: sub.param_id, dirtied_tick, diff: diff.clone() });
+					}
+				}
+			}
 		}
 	}
+	for (entity, mut column) in &mut requests {
+		for command in column.queue.drain(..) {
+			match command {
+				Command::Request(arg, stream) => storage.request(entity, stream, arg, &mut costs),
+				Command::Cancel(params, range) => {
+					if let Some(id) = storage.params.id(&params) {
+						storage.cancel(entity, id, range, &mut nodes);
+					}
+				}
+			}
+		}
+	}
+	costs.requests.retain(|arg| storage.streams.contains(arg.stream_id));
 }
 
-impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
-	fn push(&mut self,
-		storage_params: &mut DynStorageFulfillerParams<DT>,
-		pushes: &mut Vec<StoragePushArgs<DT>>,
-	) {
-		let _zone = span!("streaming::Storage::push");
-		let mut deliveries: Vec<(Entity, usize, PushArgs<DT>)> = Vec::new();
-		for (push_idx, StoragePushArgs { stream_id, dirty_state, data }) in pushes.drain(..).enumerate() {
-			let Some(slot) = self.streams.get_mut(stream_id) else { continue; };
-			slot.passed = true;
-			let param_id = slot.param_id;
-			let mut prev_requester = None;
-			for &requester in slot.requesters.iter() {
-				if let Some(prev) = prev_requester.replace(requester) {
-					deliveries.push((prev, push_idx, PushArgs { stream_id, param_id, dirty_state, data: data.clone() }));
-				}
-			}
-			if let Some(last) = prev_requester {
-				deliveries.push((last, push_idx, PushArgs { stream_id, param_id, dirty_state, data }));
-			}
-		}
-		if deliveries.is_empty() { return; }
-		deliveries.sort_unstable_by_key(|entry| (entry.0, entry.1));
-		let (mut requester_apis, mut requester_params) = storage_params.get::<StorageFulfillerSystemParams<DT>>();
-		let mut send_batch: Vec<PushArgs<DT>> = Vec::new();
-		let mut iter = deliveries.into_iter().peekable();
-		while let Some((requester, _, first_push)) = iter.next() {
-			send_batch.push(first_push);
-			while let Some((_, _, push)) = iter.next_if(|entry| entry.0 == requester) {
-				send_batch.push(push);
-			}
-			if let Ok(mut requester_api) = requester_apis.get_mut(requester) {
-				requester_api.push(&mut requester_params, &mut send_batch);
-			}
-			send_batch.clear();
-		}
+fn dispatch<DT: DataType>(mut costs: ResMut<Costs<DT>>, mut nodes: Query<(Entity, &mut Fulfiller<DT>)>) {
+	for (_, node) in &nodes {
+		assert_eq!(node.costs.len(), costs.requests.len(), "expected one cost per stream");
 	}
-
-	fn finish(&mut self,
-		storage_params: &mut DynStorageFulfillerParams<DT>,
-		stream_ids: &[StreamId],
-	) {
-		let _zone = span!("streaming::Storage::finish");
-		let mut deliveries: SmallVec<[(Entity, StreamId, ParamId); 8]> = SmallVec::new();
-		for &stream_id in stream_ids {
-			let Some(slot) = self.streams.get_mut(stream_id) else { continue; };
-			slot.passed = true;
-			let param_id = slot.param_id;
-			for &requester in slot.requesters.iter() {
-				deliveries.push((requester, stream_id, param_id));
-			}
-		}
-		if deliveries.is_empty() { return; }
-		deliveries.sort_unstable_by_key(|&(requester, ..)| requester);
-		let (mut requester_apis, mut requester_params) = storage_params.get::<StorageFulfillerSystemParams<DT>>();
-		let mut send_batch: SmallVec<[FinishArgs; 8]> = SmallVec::new();
-		for group in deliveries.chunk_by(|a, b| a.0 == b.0) {
-			let requester = group[0].0;
-			let Ok(mut requester_api) = requester_apis.get_mut(requester) else { continue; };
-			send_batch.clear();
-			send_batch.extend(group.iter().map(|&(_, stream_id, param_id)| FinishArgs { stream_id, param_id }));
-			requester_api.finish(&mut requester_params, &send_batch);
-		}
+	for (i, request) in costs.requests.drain(..).enumerate() {
+		let winner = nodes.iter().filter_map(|(entity, node)| Some((node.costs[i]?, entity))).min_by(|a, b| a.0.total_cmp(&b.0));
+		let (_, entity) = winner.unwrap_or_else(|| panic!("No fulfiller of {} can fulfill the request", std::any::type_name::<DT>()));
+		nodes.get_mut(entity).unwrap().1.requests.push(request);
 	}
-
-	fn dirty_data(&mut self,
-		storage_params: &mut DynStorageFulfillerParams<DT>,
-		dirtied: &[DirtyDataArgs<'_, DT>],
-	) {
-		let _zone = span!("streaming::Storage::dirty_data");
-		let mut deliveries: SmallVec<[(Entity, usize); 8]> = SmallVec::new();
-		let mut dirty_seen: FxSmallSet<8, Entity> = FxSmallSet::default();
-		for (dirty_idx, &DirtyDataArgs { param_id, .. }) in dirtied.iter().enumerate() {
-			let Some(param_streams) = self.streams_by_param.get(param_id) else { continue; };
-			// Only the requesters that got something, once per dirty entry
-			dirty_seen.clear();
-			for &stream_id in param_streams {
-				let Some(slot) = self.streams.get(stream_id) else { continue; };
-				if !slot.passed { continue; }
-				for &requester in slot.requesters.iter() {
-					if dirty_seen.insert(requester) {
-						deliveries.push((requester, dirty_idx));
-					}
-				}
-			}
-		}
-		if deliveries.is_empty() { return; }
-		deliveries.sort_unstable_by_key(|&(requester, idx)| (requester, idx));
-		let (mut requester_apis, mut requester_params) = storage_params.get::<StorageFulfillerSystemParams<DT>>();
-		let mut send_batch: SmallVec<[DirtyDataArgs<'_, DT>; 8]> = SmallVec::new();
-		for group in deliveries.chunk_by(|a, b| a.0 == b.0) {
-			let requester = group[0].0;
-			let Ok(mut requester_api) = requester_apis.get_mut(requester) else { continue; };
-			send_batch.clear();
-			send_batch.extend(group.iter().map(|&(_, idx)| {
-				let d = &dirtied[idx];
-				DirtyDataArgs { param_id: d.param_id, dirtied_tick: d.dirtied_tick, diff: d.diff }
-			}));
-			requester_api.dirty_data(&mut requester_params, &send_batch);
-		}
+	for (_, mut node) in &mut nodes {
+		node.costs.clear();
 	}
 }
 
@@ -311,10 +206,12 @@ pub trait BileAddStreamingStorage {
 
 impl BileAddStreamingStorage for App {
 	fn add_streaming_storage<DT: DataType>(&mut self) -> &mut Self {
-		self.init_resource::<Storage<DT>>()
-			.register_component_as::<dyn StorageRequesterAPI<DT>, Storage<DT>>()
-			.register_component_as::<dyn StorageFulfillerAPI<DT>, Storage<DT>>()
-			.register_dyn_param::<StorageRequesterParams<DT>, StorageRequesterSystemParams<DT>>()
-			.register_dyn_param::<StorageFulfillerParams<DT>, StorageFulfillerSystemParams<DT>>()
+		self.init_resource::<Storage<DT>>().init_resource::<Costs<DT>>().add_systems(
+			Exchange,
+			(
+				receive::<DT>.in_set(ExchangeSet::Receive).run_if(has_input::<DT>),
+				dispatch::<DT>.in_set(ExchangeSet::Dispatch).run_if(Costs::<DT>::pending),
+			),
+		)
 	}
 }

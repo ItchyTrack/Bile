@@ -1,7 +1,7 @@
 use bevy::prelude::*;
 use bile_data::{
 	DirtyState, IdMap, ParamId, StateTick, cancel_range::CancelRange,
-	simple::api::{CancelArgs, DirtyDataArgs, FailArgs, PassDataArgs, Requester, SimpleRequesterAPI, StorageRequestArgs},
+	simple::api::{CancelArgs, DirtyDataArgs, FailArgs, PassDataArgs, Requester, StorageRequestArgs},
 	streaming::api::{self as streaming_api, StreamId},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -43,8 +43,19 @@ impl ForeignNodes {
 	}
 }
 
-impl SimpleRequesterAPI<SceneNodeData> for ForeignNodes {
-	fn pass_data(&mut self, passed: &[PassDataArgs<'_, SceneNodeData>]) {
+impl ForeignNodes {
+	pub(super) fn receive(&mut self, replies: &mut bile_data::simple::api::Replies<SceneNodeData>) {
+		self.pass_data(&replies.passed);
+		replies.passed.clear();
+		if !replies.failed.is_empty() {
+			self.fail(&replies.failed);
+		}
+		replies.failed.clear();
+		self.dirty_data(&replies.dirtied);
+		replies.dirtied.clear();
+	}
+
+	fn pass_data(&mut self, passed: &[PassDataArgs<SceneNodeData>]) {
 		for &PassDataArgs { param_id, dirty_state, .. } in passed {
 			let Some(node) = self.get_mut(param_id) else { continue };
 			*node = ForeignNode { param_id, known: true, waiting: false, stale: dirty_state != DirtyState::UpToDate };
@@ -52,7 +63,7 @@ impl SimpleRequesterAPI<SceneNodeData> for ForeignNodes {
 		}
 	}
 
-	fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<'_, SceneNodeData>]) {
+	fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<SceneNodeData>]) {
 		for &DirtyDataArgs { param_id, .. } in dirtied {
 			if let Some(node) = self.get_mut(param_id) { node.stale = true; }
 		}
@@ -80,17 +91,15 @@ pub(super) fn cancel_foreign_nodes(store: Single<(Entity, &mut ForeignNodes)>, m
 
 pub(super) fn request_foreign_nodes(store: Single<(Entity, &mut ForeignNodes)>, mut requester: Requester<SceneNodeData>, tick: Res<StateTick>) {
 	let (store, mut foreign) = store.into_inner();
-	let ForeignNodes { wanted, changed, requested, by_param, .. } = &mut *foreign;
+	let ForeignNodes { wanted, requested, by_param, .. } = &mut *foreign;
 	let missing: Vec<SceneNodeId> = wanted.iter().copied().filter(|id| requested.get(id).is_none_or(|node| node.stale && !node.waiting)).collect();
 	if missing.is_empty() { return; }
 	let requests: Vec<_> = missing.iter().map(|id| StorageRequestArgs { params: id, allowed_tick: DirtyState::Dirty(tick.currently_clean_dirtied_tick()) }).collect();
 	let answers = requester.request(store, &requests);
-	for (id, (param_id, answer)) in missing.into_iter().zip(answers) {
+	for (id, param_id) in missing.into_iter().zip(answers) {
 		by_param.insert(param_id, id);
 		let was_known = requested.get(&id).is_some_and(|node| node.known);
-		let stale = answer.is_some_and(|(_, dirty_state)| dirty_state != DirtyState::UpToDate);
-		requested.insert(id, ForeignNode { param_id, known: was_known || answer.is_some(), waiting: answer.is_none(), stale });
-		*changed |= answer.is_some();
+		requested.insert(id, ForeignNode { param_id, known: was_known, waiting: true, stale: false });
 	}
 }
 
@@ -120,16 +129,21 @@ impl ForeignChildren {
 		self.requested.get(&id)?.children.as_deref()
 	}
 
-	pub fn param_id(&self, id: SceneNodeId) -> Option<ParamId> {
-		Some(self.requested.get(&id)?.param_id)
-	}
 
 	fn streaming(&mut self, stream_id: StreamId, param_id: ParamId) -> Option<&mut RequestedChildren> {
 		self.requested.get_mut(self.by_param.get(param_id)?).filter(|node| node.streaming && node.stream_id == stream_id)
 	}
 }
 
-impl streaming_api::SimpleRequesterAPI<SceneChildrenData> for ForeignChildren {
+impl ForeignChildren {
+	pub(super) fn receive(&mut self, replies: &mut bile_data::streaming::api::Replies<SceneChildrenData>) {
+		self.push(&mut replies.pushes);
+		self.finish(&replies.finishes);
+		replies.finishes.clear();
+		self.dirty_data(&replies.dirtied);
+		replies.dirtied.clear();
+	}
+
 	fn push(&mut self, pushes: &mut Vec<streaming_api::PushArgs<SceneChildrenData>>) {
 		for streaming_api::PushArgs { stream_id, param_id, dirty_state, data: child } in pushes.drain(..) {
 			let Some(node) = self.streaming(stream_id, param_id) else { continue };
@@ -149,14 +163,14 @@ impl streaming_api::SimpleRequesterAPI<SceneChildrenData> for ForeignChildren {
 		}
 	}
 
-	fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<'_, SceneChildrenData>]) {
+	fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<SceneChildrenData>]) {
 		for &streaming_api::DirtyDataArgs { param_id, diff, .. } in dirtied {
 			let Some(node) = self.by_param.get(param_id).and_then(|id| self.requested.get_mut(id)) else { continue };
 			node.stale |= node.streaming || diff.is_none(); // it is not known if the stream already includes the diff
 			let Some(children) = &mut node.children else { continue };
 			match diff {
-				Some(&SceneNodesDiff::Added(id)) => children.push(id),
-				Some(&SceneNodesDiff::Removed(id)) => {
+				Some(SceneNodesDiff::Added(id)) => children.push(id),
+				Some(SceneNodesDiff::Removed(id)) => {
 					if let Some(index) = children.iter().position(|&child| child == id) { children.swap_remove(index); }
 				}
 				None => node.children = None,

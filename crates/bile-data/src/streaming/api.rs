@@ -1,13 +1,9 @@
-// #![warn(missing_docs)]
-
-use std::marker::PhantomData;
-
-use bevy::{ecs::{resource::IsResource, system::SystemParam}, prelude::*};
-use bevy_trait_query::One;
+//! Streaming columns. Each requester sees its own stream and parameter IDs,
+//! even when storage shares a single upstream stream between several entities.
+pub use crate::columns::{CancelArgs, CostArgs, DirtyDataArgs, StorageRequestArgs};
+use crate::{ArenaId, DataType, DirtyState, ParamId};
+use bevy::{ecs::system::SystemParam, prelude::*};
 use smallvec::SmallVec;
-use tracy_client::span;
-
-use crate::{ArenaId, DataType, DirtyState, ParamId, StateTick, setup::DirtiedTick};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StreamId(pub u64);
@@ -20,77 +16,52 @@ impl ArenaId for StreamId {
 	}
 
 	#[inline]
-	fn index(self) -> usize {
-		(self.0 as u32) as usize
-	}
+	fn index(self) -> usize { (self.0 as u32) as usize }
 
 	#[inline]
-	fn generation(self) -> u32 {
-		(self.0 >> 32) as u32
+	fn generation(self) -> u32 { (self.0 >> 32) as u32 }
+}
+
+pub type Requests<DT> = crate::columns::Requests<DT, StreamId>;
+
+impl<DT: DataType> Requests<DT> {
+	pub fn request(&mut self, request: &StorageRequestArgs<DT>) -> (StreamId, ParamId) {
+		let stream_id = StreamId((1_u64 << 32) + self.next_stream);
+		self.next_stream += 1;
+		(stream_id, self.enqueue(request, stream_id))
 	}
-}
-
-// ============================ Requester ============================
-
-pub struct StorageRequesterParams<DT: DataType>(PhantomData<DT>);
-
-impl<DT: DataType> Default for StorageRequesterParams<DT> {
-	fn default() -> Self { Self(Default::default()) }
-}
-
-pub type DynStorageRequesterParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, StorageRequesterParams<DT>>;
-
-pub struct StorageRequestArgs<'a, DT: DataType> {
-	pub params: &'a DT::Params,
-	pub allowed_tick: DirtyState,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CancelArgs {
-	pub param_id: ParamId,
-	pub range: crate::cancel_range::CancelRange,
-}
-
-#[bevy_trait_query::queryable]
-pub trait StorageRequesterAPI<DT: DataType> {
-	fn request(
-		&mut self,
-		storage_params: &mut DynSystemParams<StorageRequesterParams<DT>>,
-		requester: Entity,
-		requests: &[StorageRequestArgs<'_, DT>],
-	) -> SmallVec<[(StreamId, ParamId); 4]>;
-	fn cancel(
-		&mut self,
-		storage_params: &mut DynSystemParams<StorageRequesterParams<DT>>,
-		requester: Entity,
-		cancels: &[CancelArgs],
-	);
 }
 
 #[derive(SystemParam)]
 pub struct Requester<'w, 's, DT: DataType> {
-	storage: Single<'w, 's, One<&'static mut dyn StorageRequesterAPI<DT>>, With<IsResource>>,
-	storage_params: DynStorageRequesterParams<'w, 's, DT>,
+	requests: Query<'w, 's, &'static mut Requests<DT>>,
 }
 
 impl<DT: DataType> Requester<'_, '_, DT> {
-	pub fn request(&mut self, requester_node: Entity, requests: &[StorageRequestArgs<'_, DT>]) -> SmallVec<[(StreamId, ParamId); 4]> {
-		let _zone = span!("streaming::Requester::request");
-		self.storage.request(&mut self.storage_params, requester_node, requests)
+	pub fn request(&mut self, entity: Entity, requests: &[StorageRequestArgs<DT>]) -> SmallVec<[(StreamId, ParamId); 4]> {
+		let mut column = self.requests.get_mut(entity).expect("missing streaming request column");
+		requests.iter().map(|request| column.request(request)).collect()
 	}
-	pub fn cancel(&mut self, requester_node: Entity, cancels: &[CancelArgs]) {
-		let _zone = span!("streaming::Requester::cancel");
-		self.storage.cancel(&mut self.storage_params, requester_node, cancels);
+
+	pub fn cancel(&mut self, entity: Entity, cancels: &[CancelArgs]) {
+		self.requests.get_mut(entity).expect("missing streaming request column").cancel(cancels);
 	}
 }
 
-pub struct RequesterParams<DT: DataType>(PhantomData<DT>);
-
-impl<DT: DataType> Default for RequesterParams<DT> {
-	fn default() -> Self { Self(Default::default()) }
+#[derive(Component)]
+pub struct Replies<DT: DataType> {
+	pub pushes: Vec<PushArgs<DT>>,
+	pub finishes: Vec<FinishArgs>,
+	pub dirtied: Vec<DirtyDataArgs<DT>>,
 }
 
-pub type DynRequesterParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, RequesterParams<DT>>;
+impl<DT: DataType> Default for Replies<DT> {
+	fn default() -> Self { Self { pushes: default(), finishes: default(), dirtied: default() } }
+}
+
+impl<DT: DataType> Replies<DT> {
+	pub fn is_empty(&self) -> bool { self.pushes.is_empty() && self.finishes.is_empty() && self.dirtied.is_empty() }
+}
 
 pub struct PushArgs<DT: DataType> {
 	pub stream_id: StreamId,
@@ -99,127 +70,17 @@ pub struct PushArgs<DT: DataType> {
 	pub data: DT::Data,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct FinishArgs {
 	pub stream_id: StreamId,
 	pub param_id: ParamId,
 }
-
-pub struct DirtyDataArgs<'a, DT: DataType> {
-	pub param_id: ParamId,
-	pub dirtied_tick: DirtiedTick,
-	pub diff: Option<&'a DT::Diff>,
-}
-
-#[bevy_trait_query::queryable]
-pub trait RequesterAPI<DT: DataType> {
-	fn push(&mut self,
-		requester_params: &mut DynRequesterParams<DT>,
-		pushes: &mut Vec<PushArgs<DT>>,
-	);
-	fn finish(&mut self,
-		requester_params: &mut DynRequesterParams<DT>,
-		finishes: &[FinishArgs],
-	);
-	fn dirty_data(&mut self,
-		requester_params: &mut DynRequesterParams<DT>,
-		dirtied: &[DirtyDataArgs<'_, DT>],
-	);
-}
-
-/// [`RequesterAPI`] for nodes that do not need [`DynRequesterParams`].
-pub trait SimpleRequesterAPI<DT: DataType>: 'static {
-	fn push(&mut self, pushes: &mut Vec<PushArgs<DT>>);
-	fn finish(&mut self, finishes: &[FinishArgs]);
-	fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<'_, DT>]);
-}
-
-impl<DT: DataType, T: SimpleRequesterAPI<DT>> RequesterAPI<DT> for T {
-	fn push(&mut self, _requester_params: &mut DynRequesterParams<DT>, pushes: &mut Vec<PushArgs<DT>>) {
-		SimpleRequesterAPI::push(self, pushes);
-	}
-	fn finish(&mut self, _requester_params: &mut DynRequesterParams<DT>, finishes: &[FinishArgs]) {
-		SimpleRequesterAPI::finish(self, finishes);
-	}
-	fn dirty_data(&mut self, _requester_params: &mut DynRequesterParams<DT>, dirtied: &[DirtyDataArgs<'_, DT>]) {
-		SimpleRequesterAPI::dirty_data(self, dirtied);
-	}
-}
-
-// ============================ Fulfiller ============================
-
-pub struct StorageFulfillerParams<DT: DataType>(PhantomData<DT>);
-
-impl<DT: DataType> Default for StorageFulfillerParams<DT> {
-	fn default() -> Self { Self(Default::default()) }
-}
-
-pub type DynStorageFulfillerParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, StorageFulfillerParams<DT>>;
 
 pub struct StoragePushArgs<DT: DataType> {
 	pub stream_id: StreamId,
 	pub dirty_state: DirtyState,
 	pub data: DT::Data,
 }
-
-#[bevy_trait_query::queryable]
-pub trait StorageFulfillerAPI<DT: DataType> {
-	fn push(&mut self,
-		storage_params: &mut DynStorageFulfillerParams<DT>,
-		pushes: &mut Vec<StoragePushArgs<DT>>,
-	);
-	fn finish(&mut self,
-		storage_params: &mut DynStorageFulfillerParams<DT>,
-		stream_ids: &[StreamId],
-	);
-	fn dirty_data(&mut self,
-		storage_params: &mut DynStorageFulfillerParams<DT>,
-		dirtied: &[DirtyDataArgs<'_, DT>],
-	);
-}
-
-#[derive(SystemParam)]
-pub struct DataPasser<'w, 's, DT: DataType> {
-	storage: Single<'w, 's, One<&'static mut dyn StorageFulfillerAPI<DT>>, With<IsResource>>,
-	storage_params: DynStorageFulfillerParams<'w, 's, DT>,
-}
-
-impl<DT: DataType> DataPasser<'_, '_, DT> {
-	pub fn push(&mut self, pushes: &mut Vec<StoragePushArgs<DT>>) {
-		let _zone = span!("streaming::DataPasser::push");
-		self.storage.push(&mut self.storage_params, pushes);
-	}
-	pub fn finish(&mut self, stream_ids: &[StreamId]) {
-		let _zone = span!("streaming::DataPasser::finish");
-		self.storage.finish(&mut self.storage_params, stream_ids);
-	}
-}
-
-#[derive(SystemParam)]
-pub struct DataDirtier<'w, 's, DT: DataType> {
-	bile_state_tick: Res<'w, StateTick>,
-	storage: Single<'w, 's, One<&'static mut dyn StorageFulfillerAPI<DT>>, With<IsResource>>,
-	storage_params: DynStorageFulfillerParams<'w, 's, DT>,
-}
-
-impl<DT: DataType> DataDirtier<'_, '_, DT> {
-	// The tick a leaf source dirties with, a node that passes on a dirty uses the tick it got
-	pub fn dirtied_tick(&self) -> DirtiedTick {
-		self.bile_state_tick.dirtied_tick()
-	}
-	pub fn mark_dirty(&mut self, dirtied: &[DirtyDataArgs<'_, DT>]) {
-		let _zone = span!("streaming::DataDirtier::mark_dirty");
-		self.storage.dirty_data(&mut self.storage_params, dirtied);
-	}
-}
-
-pub struct FulfillerParams<DT: DataType>(PhantomData<DT>);
-
-impl<DT: DataType> Default for FulfillerParams<DT> {
-	fn default() -> Self { Self(Default::default()) }
-}
-
-pub type DynFulfillerParams<'w, 's, DT: DataType> = DynSystemParams<'w, 's, FulfillerParams<DT>>;
 
 pub struct RequestArgs<DT: DataType> {
 	pub stream_id: StreamId,
@@ -228,27 +89,44 @@ pub struct RequestArgs<DT: DataType> {
 	pub allowed_tick: DirtyState,
 }
 
-pub struct CostArgs<'a, DT: DataType> {
-	pub param_id: crate::ParamId,
-	pub params: &'a DT::Params,
-	pub allowed_tick: DirtyState,
+#[derive(Component)]
+pub struct Fulfiller<DT: DataType> {
+	pub costs: Vec<Option<f32>>,
+	pub requests: Vec<RequestArgs<DT>>,
+	pub cancels: Vec<CancelArgs>,
+	pub pushes: Vec<StoragePushArgs<DT>>,
+	pub finishes: Vec<StreamId>,
+	pub dirtied: Vec<DirtyDataArgs<DT>>,
 }
 
-#[bevy_trait_query::queryable]
-pub trait FulfillerAPI<DT: DataType> {
-	fn cost(
-		&self,
-		fulfiller_params: &mut DynFulfillerParams<DT>,
-		requests: &[CostArgs<'_, DT>],
-	) -> SmallVec<[Option<f32>; 4]>; // None if the node can not fulfill the request
-	fn request(
-		&mut self,
-		fulfiller_params: &mut DynFulfillerParams<DT>,
-		requests: &mut Vec<RequestArgs<DT>>,
-	);
-	fn cancel(
-		&mut self,
-		fulfiller_params: &mut DynFulfillerParams<DT>,
-		cancels: &[CancelArgs],
+impl<DT: DataType> Default for Fulfiller<DT> {
+	fn default() -> Self {
+		Self { costs: default(), requests: default(), cancels: default(), pushes: default(), finishes: default(), dirtied: default() }
+	}
+}
+
+impl<DT: DataType> Fulfiller<DT> {
+	pub fn has_output(&self) -> bool { !self.pushes.is_empty() || !self.finishes.is_empty() || !self.dirtied.is_empty() }
+}
+
+impl<DT: DataType> Clone for RequestArgs<DT> {
+	fn clone(&self) -> Self {
+		Self { stream_id: self.stream_id, param_id: self.param_id, params: self.params.clone(), allowed_tick: self.allowed_tick }
+	}
+}
+
+/// Attach both columns to a requester and drain replies in the same exchange round.
+pub fn add_requester<DT: DataType, C: Component<Mutability = bevy::ecs::component::Mutable>>(app: &mut App, receive: fn(&mut C, &mut Replies<DT>)) {
+	app.register_required_components::<C, Requests<DT>>().register_required_components::<C, Replies<DT>>().add_systems(
+		crate::Exchange,
+		(move |mut nodes: Query<(&mut C, &mut Replies<DT>)>| {
+			for (mut node, mut replies) in &mut nodes {
+				if !replies.is_empty() {
+					receive(&mut node, &mut replies);
+				}
+			}
+		})
+		.in_set(crate::ExchangeSet::Handle)
+		.run_if(|nodes: Query<&Replies<DT>, With<C>>| nodes.iter().any(|r| !r.is_empty())),
 	);
 }

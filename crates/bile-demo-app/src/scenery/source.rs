@@ -2,23 +2,35 @@ use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::*;
 use bile_data::{
-	DirtyState, IdMap, ParamId, dyn_system_params::DynParam, setup::DirtiedTick, simple::{
-		api as simple_api,
-		ownership::{DynOwnershipFulfillerParams, OwnershipFulfillerAPI, OwnershipFulfillerParams},
-	}, streaming::{
+	DirtyState,
+	IdMap,
+	ParamId,
+	setup::DirtiedTick,
+	simple::{api as simple_api, ownership::Transfers},
+	streaming::{
 		api::{self as streaming_api, StreamId},
-		gather::{self, ProducingNodeAPI},
+		gather,
 	},
 };
-use bile_scene::{SceneChildrenData, SceneNodeAllocator, SceneNodeData, SceneNodeId, SceneNodeRequest, SceneNodesData, SceneNodesDiff};
+use bile_scene::{
+	SceneChildrenData,
+	SceneCosts,
+	SceneNodeAllocator,
+	SceneNodeData,
+	SceneNodeId,
+	SceneNodeRequest,
+	SceneNodesData,
+	SceneNodesDiff,
+	register_scene_source,
+};
 use bile_tiles::TileKey;
 use smallvec::SmallVec;
 
-use crate::heightmap::Heightmap;
 use super::{
 	generation::{SceneryIds, SceneryNode, rock_entry, rock_tile},
 	ground::RockGround,
 };
+use crate::heightmap::Heightmap;
 
 /// The source of the generated [`SceneryNode`]s, except for those that another source has taken.
 #[derive(Component)]
@@ -86,19 +98,23 @@ impl ScenerySource {
 
 // ============================ Requests ============================
 
-impl ProducingNodeAPI<SceneNodesData> for ScenerySource {
-	fn request(&mut self, requests: &[streaming_api::RequestArgs<SceneNodesData>]) {
+impl ScenerySource {
+	fn request_lists(&mut self, requests: &[streaming_api::RequestArgs<SceneNodesData>]) {
 		self.lists_changed = true;
 		for &streaming_api::RequestArgs { stream_id, param_id, params: request, allowed_tick } in requests {
-			let list = self.lists.get_or_insert_with(param_id, || {
-				NodesList { request, allowed_ticks: SmallVec::new(), unanswered: SmallVec::new(), listed: None, must_dirty: false }
+			let list = self.lists.get_or_insert_with(param_id, || NodesList {
+				request,
+				allowed_ticks: SmallVec::new(),
+				unanswered: SmallVec::new(),
+				listed: None,
+				must_dirty: false,
 			});
 			if !list.allowed_ticks.contains(&allowed_tick) { list.allowed_ticks.push(allowed_tick); }
 			list.unanswered.push(stream_id);
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
+	fn cancel_lists(&mut self, cancels: &[streaming_api::CancelArgs]) {
 		for &streaming_api::CancelArgs { param_id, range } in cancels {
 			let Some(list) = self.lists.get_mut(param_id) else { continue };
 			list.allowed_ticks.retain(|&mut allowed_tick| !range.contains(allowed_tick));
@@ -109,41 +125,23 @@ impl ProducingNodeAPI<SceneNodesData> for ScenerySource {
 	}
 }
 
-pub(super) struct SceneryChildrenParams;
-
-impl DynParam<streaming_api::FulfillerParams<SceneChildrenData>> for SceneryChildrenParams {
-	type Param = Res<'static, SceneryIds>;
-}
-
-impl streaming_api::FulfillerAPI<SceneChildrenData> for ScenerySource {
-	fn cost(
-		&self,
-		fulfiller_params: &mut streaming_api::DynFulfillerParams<SceneChildrenData>,
-		requests: &[streaming_api::CostArgs<'_, SceneChildrenData>],
-	) -> SmallVec<[Option<f32>; 4]> {
-		let ids = fulfiller_params.get::<SceneryChildrenParams>();
-		requests.iter()
-			.map(|request| (ids.node(*request.params).is_some() && !self.lost.contains_key(request.params)).then_some(1.0))
-			.collect()
-	}
-
-	fn request(
-		&mut self,
-		fulfiller_params: &mut streaming_api::DynFulfillerParams<SceneChildrenData>,
-		requests: &mut Vec<streaming_api::RequestArgs<SceneChildrenData>>,
-	) {
-		let ids = fulfiller_params.get::<SceneryChildrenParams>();
+impl ScenerySource {
+	fn request_children(&mut self, ids: &SceneryIds, requests: &mut Vec<streaming_api::RequestArgs<SceneChildrenData>>) {
 		for streaming_api::RequestArgs { stream_id, param_id, params: id, allowed_tick } in requests.drain(..) {
 			let Some(node) = ids.node(id) else { continue };
-			let list = self.children_lists.get_or_insert_with(param_id, || {
-				ChildrenList { id, node, allowed_ticks: SmallVec::new(), unanswered: SmallVec::new(), dirty_state: DirtyState::UpToDate }
+			let list = self.children_lists.get_or_insert_with(param_id, || ChildrenList {
+				id,
+				node,
+				allowed_ticks: SmallVec::new(),
+				unanswered: SmallVec::new(),
+				dirty_state: DirtyState::UpToDate,
 			});
 			if !list.allowed_ticks.contains(&allowed_tick) { list.allowed_ticks.push(allowed_tick); }
 			list.unanswered.push(stream_id);
 		}
 	}
 
-	fn cancel(&mut self, _: &mut streaming_api::DynFulfillerParams<SceneChildrenData>, cancels: &[streaming_api::CancelArgs]) {
+	fn cancel_children(&mut self, cancels: &[streaming_api::CancelArgs]) {
 		for &streaming_api::CancelArgs { param_id, range } in cancels {
 			let Some(list) = self.children_lists.get_mut(param_id) else { continue };
 			list.allowed_ticks.retain(|&mut allowed_tick| !range.contains(allowed_tick));
@@ -152,26 +150,14 @@ impl streaming_api::FulfillerAPI<SceneChildrenData> for ScenerySource {
 	}
 }
 
-pub(super) struct SceneryFulfillerParams;
-
-impl DynParam<simple_api::FulfillerParams<SceneNodeData>> for SceneryFulfillerParams {
-	type Param = (simple_api::Requester<'static, 'static, Heightmap>, Res<'static, SceneryIds>);
-}
-
-impl simple_api::FulfillerAPI<SceneNodeData> for ScenerySource {
-	fn cost(&self, fulfiller_params: &mut simple_api::DynFulfillerParams<SceneNodeData>, requests: &[simple_api::CostArgs<'_, SceneNodeData>]) -> SmallVec<[Option<f32>; 4]> {
-		let (_, ids) = fulfiller_params.get::<SceneryFulfillerParams>();
-		requests.iter()
-			.map(|request| (ids.node(*request.params).is_some() && !self.lost.contains_key(request.params)).then_some(1.0))
-			.collect()
-	}
-
-	fn request(&mut self, fulfiller_params: &mut simple_api::DynFulfillerParams<SceneNodeData>, requests: &mut Vec<simple_api::RequestArgs<SceneNodeData>>) {
-		let (mut requester, ids) = fulfiller_params.get::<SceneryFulfillerParams>();
+impl ScenerySource {
+	fn request_nodes(
+		&mut self, ids: &SceneryIds, requester: &mut simple_api::Requester<Heightmap>, requests: &mut Vec<simple_api::RequestArgs<SceneNodeData>>,
+	) {
 		for simple_api::RequestArgs { param_id, params: id, allowed_tick } in requests.drain(..) {
 			let Some(node) = ids.node(id) else { continue };
 			if let SceneryNode::Rock { cell, index } = node {
-				self.ground.request(&mut requester, self.self_entity, rock_tile(cell, index), allowed_tick);
+				self.ground.request(requester, self.self_entity, rock_tile(cell, index), allowed_tick);
 			}
 			let reader = self.readers.entry(id).or_insert_with(|| Reader { param_id, node, waiting: SmallVec::new(), used: false });
 			if reader.param_id != param_id { self.readers_by_param.remove(reader.param_id); }
@@ -183,7 +169,7 @@ impl simple_api::FulfillerAPI<SceneNodeData> for ScenerySource {
 	}
 
 	// cancel_ground cancels the tiles that no rock needs anymore
-	fn cancel(&mut self, _: &mut simple_api::DynFulfillerParams<SceneNodeData>, cancels: &[simple_api::CancelArgs]) {
+	fn cancel_nodes(&mut self, cancels: &[simple_api::CancelArgs]) {
 		for &simple_api::CancelArgs { param_id, range } in cancels {
 			let Some(&id) = self.readers_by_param.get(param_id) else { continue };
 			let Some(reader) = self.readers.get_mut(&id) else { continue };
@@ -198,20 +184,8 @@ impl simple_api::FulfillerAPI<SceneNodeData> for ScenerySource {
 	}
 }
 
-pub(super) struct SceneryOwnershipParams;
-
-impl DynParam<OwnershipFulfillerParams<SceneNodeData>> for SceneryOwnershipParams {
-	type Param = Res<'static, SceneryIds>;
-}
-
-impl OwnershipFulfillerAPI<SceneNodeData> for ScenerySource {
-	fn lose_ownership(
-		&mut self,
-		ownership_params: &mut DynOwnershipFulfillerParams<SceneNodeData>,
-		params: &[SceneNodeId],
-		tick: DirtiedTick,
-	) -> SmallVec<[ParamId; 4]> {
-		let ids = ownership_params.get::<SceneryOwnershipParams>();
+impl ScenerySource {
+	fn lose_ownership(&mut self, ids: &SceneryIds, params: &[SceneNodeId], tick: DirtiedTick) -> SmallVec<[ParamId; 4]> {
 		let dirty_state = DirtyState::Dirty(tick);
 		let newly_lost: HashMap<SceneNodeId, SceneryNode> = params.iter()
 			.filter(|id| !self.lost.contains_key(id))
@@ -290,7 +264,7 @@ pub(super) fn dirty_lists(
 	mut source: Single<&mut ScenerySource>,
 	mut ids: ResMut<SceneryIds>,
 	mut allocator: ResMut<SceneNodeAllocator>,
-	mut dirtier: gather::DataDirtier<SceneNodesData>,
+	mut dirtier: Single<&mut gather::Producer<SceneNodesData>, With<ScenerySource>>, tick: Res<bile_data::StateTick>,
 ) {
 	let ScenerySource { lost, lists, lists_changed, .. } = &mut **source;
 	if !std::mem::take(lists_changed) { return; }
@@ -307,73 +281,61 @@ pub(super) fn dirty_lists(
 		*listed = Some(found);
 	}
 	if diffs.is_empty() { return; }
-	let dirtied_tick = dirtier.dirtied_tick();
-	let dirtied: Vec<_> = diffs.iter()
-		.map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id: *param_id, dirtied_tick, diff: diff.as_ref() })
-		.collect();
-	dirtier.mark_dirty(&dirtied);
+	let dirtied_tick = tick.dirtied_tick();
+	dirtier.dirtied.extend(diffs.into_iter().map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id, dirtied_tick, diff }));
 }
 
-pub(super) fn dirty_rocks(mut source: Single<&mut ScenerySource>, mut dirtier: simple_api::DataDirtier<SceneNodeData>) {
-	if source.ground.dirtied.is_empty() { return; }
+pub(super) fn dirty_rocks(
+	mut source: Single<&mut ScenerySource>, mut dirtier: Single<&mut simple_api::Fulfiller<SceneNodeData>, With<ScenerySource>>,
+) {
+	if source.ground.dirtied.is_empty() {
+		return;
+	}
 	let ground_dirtied = std::mem::take(&mut source.ground.dirtied);
-	let dirtied: Vec<_> = source.read_rocks()
+	dirtier.dirtied.extend(source.read_rocks()
 		.filter(|(reader, _)| reader.used)
 		.filter_map(|(reader, tile_key)| {
 			let &dirtied_tick = ground_dirtied.get(&tile_key)?;
 			Some(simple_api::DirtyDataArgs { param_id: reader.param_id, dirtied_tick, diff: None })
-		})
-		.collect();
-	if !dirtied.is_empty() { dirtier.mark_dirty(&dirtied); }
+		}));
 }
 
 // ============================ Passing ============================
 
-pub(super) fn pass_lists(mut source: Single<&mut ScenerySource>, mut passer: gather::DataPasser<SceneNodesData>) {
-	let ScenerySource { self_entity, lists, .. } = &mut **source;
-	let mut pushes = Vec::new();
-	let mut finishes = Vec::new();
+pub(super) fn pass_lists(mut source: Single<&mut ScenerySource>, mut passer: Single<&mut gather::Producer<SceneNodesData>, With<ScenerySource>>) {
+	let ScenerySource { lists, .. } = &mut **source;
 	for (_, NodesList { unanswered, listed, .. }) in lists.iter_mut() {
 		let Some(listed) = listed else { continue };
 		for stream_id in unanswered.drain(..) {
-			pushes.extend(listed.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: DirtyState::UpToDate, data }));
-			finishes.push(stream_id);
+			passer.pushes.extend(listed.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: DirtyState::UpToDate, data }));
+			passer.finishes.push(stream_id);
 		}
 	}
-	if finishes.is_empty() { return; }
-	passer.push(*self_entity, &mut pushes);
-	passer.finish(*self_entity, &finishes);
 }
 
 pub(super) fn pass_children_lists(
 	mut source: Single<&mut ScenerySource>,
 	mut ids: ResMut<SceneryIds>,
 	mut allocator: ResMut<SceneNodeAllocator>,
-	mut passer: streaming_api::DataPasser<SceneChildrenData>,
+	mut passer: Single<&mut streaming_api::Fulfiller<SceneChildrenData>, With<ScenerySource>>,
 ) {
-	let mut pushes = Vec::new();
-	let mut finishes = Vec::new();
 	for (_, ChildrenList { node, unanswered, dirty_state, .. }) in source.children_lists.iter_mut() {
 		if unanswered.is_empty() { continue; }
 		let children: SmallVec<[SceneNodeId; 12]> = node.children().into_iter().map(|child| ids.id(child, &mut allocator)).collect();
 		for stream_id in unanswered.drain(..) {
-			pushes.extend(children.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: *dirty_state, data }));
-			finishes.push(stream_id);
+			passer.pushes.extend(children.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: *dirty_state, data }));
+			passer.finishes.push(stream_id);
 		}
 	}
-	if finishes.is_empty() { return; }
-	passer.push(&mut pushes);
-	passer.finish(&finishes);
 }
 
 pub(super) fn pass_nodes(
 	mut source: Single<&mut ScenerySource>,
 	mut ids: ResMut<SceneryIds>,
 	mut allocator: ResMut<SceneNodeAllocator>,
-	mut passer: simple_api::DataPasser<SceneNodeData>,
+	mut passer: Single<&mut simple_api::Fulfiller<SceneNodeData>, With<ScenerySource>>,
 ) {
-	let ScenerySource { self_entity, ground, lost, readers, readers_by_param, waiting, .. } = &mut **source;
-	let mut passes = Vec::new();
+	let ScenerySource { ground, lost, readers, readers_by_param, waiting, .. } = &mut **source;
 	waiting.retain(|id| {
 		let Some(reader) = readers.get_mut(id) else { return false };
 		let param_id = reader.param_id;
@@ -390,7 +352,7 @@ pub(super) fn pass_nodes(
 		reader.waiting.retain(|allowed_tick| *allowed_tick > dirty_state);
 		if reader.waiting.len() == previous_len { return previous_len > 0; }
 		reader.used = lost.is_none();
-		passes.push(simple_api::StoragePassDataArgs { param_id, dirty_state, data });
+		passer.passes.push(simple_api::StoragePassDataArgs { param_id, dirty_state, data });
 		let is_waiting = !reader.waiting.is_empty();
 		if !is_waiting && lost.is_some() {
 			readers.remove(id);
@@ -398,5 +360,44 @@ pub(super) fn pass_nodes(
 		}
 		is_waiting
 	});
-	if !passes.is_empty() { passer.pass_data(*self_entity, &mut passes); }
+}
+
+impl ScenerySource {
+	pub(super) fn register(app: &mut App) { register_scene_source::<Self, _, _, _>(app, Self::cost, Self::handle, Self::transfer); }
+
+	fn cost(mut costs: SceneCosts<Self>, ids: Res<SceneryIds>) { costs.bid(|source, id| ids.node(id).is_some() && !source.lost.contains_key(&id)); }
+
+	fn handle(
+		sources: Query<(
+			&mut Self,
+			&mut gather::Producer<SceneNodesData>,
+			&mut streaming_api::Fulfiller<SceneChildrenData>,
+			&mut simple_api::Fulfiller<SceneNodeData>,
+		)>,
+		ids: Res<SceneryIds>, mut requester: simple_api::Requester<Heightmap>,
+	) {
+		for (mut source, mut lists, mut children, mut nodes) in sources {
+			source.cancel_lists(&lists.cancels);
+			lists.cancels.clear();
+			if !lists.requests.is_empty() {
+				source.request_lists(&lists.requests);
+				lists.requests.clear();
+			}
+			source.cancel_children(&children.cancels);
+			children.cancels.clear();
+			source.request_children(&ids, &mut children.requests);
+			source.cancel_nodes(&nodes.cancels);
+			nodes.cancels.clear();
+			source.request_nodes(&ids, &mut requester, &mut nodes.requests);
+		}
+	}
+
+	fn transfer(
+		sources: Query<(&mut Self, &mut Transfers<SceneNodeData>, &mut simple_api::Fulfiller<SceneNodeData>)>, pending: Res<bile_data::Pending>,
+		ids: Res<SceneryIds>,
+	) {
+		for (mut source, mut changes, mut output) in sources {
+			changes.apply(&mut output, &pending, |lost, tick| source.lose_ownership(&ids, lost, tick));
+		}
+	}
 }

@@ -1,74 +1,45 @@
-use std::{any::TypeId, hash::Hash, marker::PhantomData};
-
-use bevy::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
+use crate::{
+	ArenaId,
+	DirtyState,
+	ParamId,
+	cancel_range::{CancelRange, unheld_range_around},
+	id::IdMap,
+	setup::DirtiedTick,
+};
+use bevy::{
+	ecs::system::{SystemParam, SystemParamItem},
+	prelude::*,
+};
+use rustc_hash::FxHashMap;
 use small_map::FxSmallMap;
 use smallvec::SmallVec;
-
-use crate::{
-	ArenaId, DirtyState, ParamId, cancel_range::{CancelRange, unheld_range_around}, dyn_system_params::DynSystemParams, id::IdMap, setup::DirtiedTick,
-};
-
-/// Key for [`DynSystemParams`] used by async compute query slots of a specific [`NodeQuery`](super::NodeQuery).
-pub struct NodeQueryParams<K: ?Sized + 'static>(PhantomData<fn(&K)>);
-
-/// Legacy global key type retained only for API compatibility.
-pub struct AsyncQueryParams;
-
-#[derive(Resource, Default)]
-struct RegisteredQuerySources(FxHashSet<(TypeId, TypeId)>);
-
-/// Marks a `(scope, QuerySource)` pair as registered once on `app`, returning `true` the first time.
-pub fn mark_query_source_registered<T: 'static>(app: &mut App) -> bool {
-	mark_query_source_registered_for::<AsyncQueryParams, T>(app)
-}
-
-/// Marks a `QuerySource` type as registered once for `K` on `app`, returning `true` the first time.
-pub fn mark_query_source_registered_for<K: ?Sized + 'static, T: 'static>(app: &mut App) -> bool {
-	app.world_mut()
-		.get_resource_or_init::<RegisteredQuerySources>()
-		.0
-		.insert((TypeId::of::<K>(), TypeId::of::<T>()))
-}
+use std::hash::Hash;
 
 /// A transport-agnostic queryable source for async compute nodes.
 ///
 /// Each query item in a node spawns its own slot entity, keeping node components
 /// decoupled from specific Bile API types.
 pub trait QuerySource: Send + Sync + 'static {
+	type Access: SystemParam + 'static;
 	type Params: Clone + Eq + Hash + Send + Sync + 'static;
 	type Output: Clone + Send + Sync + 'static;
 
-	fn register_and_spawn_slot<K: ?Sized + 'static>(app: &mut App) -> Entity;
+	fn register_and_spawn_slot(app: &mut App) -> Entity;
 
 	/// Acquires holds on `(params, allowed_tick)` for this slot and issues any upstream requests in bulk.
 	/// Returns `(param_id, Some((output, dirty_state)))` per entry where available synchronously.
-	fn acquire<K: ?Sized + 'static>(
-		dyn_params: &mut DynSystemParams<K>,
-		slot: Entity,
-		requests: &[(&Self::Params, DirtyState)],
+	fn acquire(
+		access: &mut SystemParamItem<'_, '_, Self::Access>, slot: Entity, requests: &[(&Self::Params, DirtyState)],
 	) -> SmallVec<[(ParamId, Option<(Self::Output, DirtyState)>); 1]>;
 
 	/// Releases holds on `(param_id, allowed_tick)` for this slot, cancelling upstream in bulk when unheld.
-	fn release<K: ?Sized + 'static>(
-		dyn_params: &mut DynSystemParams<K>,
-		slot: Entity,
-		releases: &[(ParamId, DirtyState)],
-	);
+	fn release(access: &mut SystemParamItem<'_, '_, Self::Access>, slot: Entity, releases: &[(ParamId, DirtyState)]);
 
 	/// Drains newly reported dirty notifications for this slot (first dirtied tick per dependency `ParamId`).
-	fn drain_dirtied<K: ?Sized + 'static>(
-		dyn_params: &mut DynSystemParams<K>,
-		slot: Entity,
-		out: &mut FxHashMap<ParamId, DirtiedTick>,
-	);
+	fn drain_dirtied(access: &mut SystemParamItem<'_, '_, Self::Access>, slot: Entity, out: &mut FxHashMap<ParamId, DirtiedTick>);
 
 	/// Drains completed responses for this slot into `out`.
-	fn drain_completed<K: ?Sized + 'static>(
-		dyn_params: &mut DynSystemParams<K>,
-		slot: Entity,
-		out: &mut CompletedBatch<ParamId, Self::Output>,
-	);
+	fn drain_completed(access: &mut SystemParamItem<'_, '_, Self::Access>, slot: Entity, out: &mut CompletedBatch<ParamId, Self::Output>);
 }
 
 /// Reusable flat batch of completed query responses grouped by param key without per-key `Vec` allocations.

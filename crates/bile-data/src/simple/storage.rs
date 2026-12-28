@@ -1,528 +1,473 @@
-use std::marker::PhantomData;
+//! Shared request bookkeeping for in-memory, component and scene data.
+use std::cmp::Reverse;
 
-use small_map::{FxSmallMap, FxSmallSet};
+use bevy::{ecs::system::SystemParam, prelude::*};
+use rustc_hash::{FxHashMap, FxHashSet};
+use small_map::FxSmallMap;
 use smallvec::SmallVec;
-use tracy_client::span;
 
-use bevy::prelude::*;
-use bevy_trait_query::{One, RegisterExt};
-
-use crate::id::IdMap;
-use crate::params::ParamIdAllocator;
-use crate::cancel_range::{CancelRange, cancel_sorted};
-use crate::{DataType, DirtyState, ParamId};
-use super::api::{
-	StorageRequestArgs, CancelArgs, DirtyDataArgs, DynFulfillerParams, DynRequesterParams, DynStorageFulfillerParams, DynStorageRequesterParams, FailArgs, FulfillerAPI,
-	PassDataArgs, CostArgs, RequestArgs, RequesterAPI, StorageFailParams, StorageFulfillerAPI, StorageFulfillerParams, StoragePassDataArgs, StorageRequesterAPI, StorageRequesterParams
+use super::{api::*, diff};
+use crate::{
+	DataType,
+	DirtyState,
+	Exchange,
+	ExchangeSet,
+	IdMap,
+	ParamId,
+	ParamIdAllocator,
+	Pending,
+	StateTick,
+	cancel_range::{CancelRange, cancel_sorted},
+	columns::Command,
 };
-use super::diff as diff_api;
 
-struct Entry<DT: DataType> {
-	stored_data: Option<(DT::Data, DirtyState, Entity)>, // data, dirty state, source fulfiller
-	requesters: FxSmallMap<2, Entity, (SmallVec<[DirtyState; 2]>, Option<DirtyState>)>, // Requester -> waiting (sorted), used
-	fulfillers: FxSmallMap<2, Entity, SmallVec<[DirtyState; 2]>>, // Fulfiller -> passed_on (sorted)
+#[derive(Default)]
+struct Interest {
+	local: Option<ParamId>, // internal requests don't need a reply
+	waiting: SmallVec<[DirtyState; 2]>,
+	used: Option<DirtyState>,
 }
 
-impl<DT: DataType> Default for Entry<DT> {
-	fn default() -> Self {
-		Self {
-			stored_data: None,
-			requesters: FxSmallMap::default(),
-			fulfillers: FxSmallMap::default(),
+impl Interest {
+	fn answer(&mut self, state: DirtyState) -> bool {
+		let count = self.waiting.partition_point(|&w| w <= state);
+		if count == 0 {
+			return false;
 		}
+		self.used = self.used.max(Some(self.waiting[count - 1]));
+		self.waiting.drain(..count);
+		true
 	}
 }
 
-impl<DT: DataType> Entry<DT> {
-	/// The requesters that wait for this data, directly or because they wait for newer data from a requester that does. When a
-	/// fulfiller of this data failed, they must not be asked for it instead, because they would wait for themselves.
-	fn waiting_for(&self, allowed_tick: DirtyState) -> SmallVec<[Entity; 2]> {
+/// `data` is empty while the value lives in the world. The storage supplies a reader for that case.
+pub struct Stored<DT: DataType> {
+	pub data: Option<DT::Data>,
+	pub dirty_state: DirtyState,
+	source: Entity,
+}
+
+pub struct Entry<DT: DataType, E> {
+	pub extra: E,
+	pub pinned: bool, // world-backed values may outlive a failed internal request
+	pub stored: Option<Stored<DT>>,
+	requesters: FxSmallMap<2, Entity, Interest>,
+	fulfillers: FxSmallMap<2, Entity, SmallVec<[DirtyState; 2]>>,
+}
+
+impl<DT: DataType, E: Default> Default for Entry<DT, E> {
+	fn default() -> Self { Self { pinned: false, extra: default(), stored: None, requesters: default(), fulfillers: default() } }
+}
+
+impl<DT: DataType, E> Entry<DT, E> {
+	pub fn data(&self, read: impl FnOnce(&E) -> DT::Data) -> Option<DT::Data> {
+		Some(self.stored.as_ref()?.data.clone().unwrap_or_else(|| read(&self.extra)))
+	}
+
+	pub fn requested_by(&self, entity: Entity) -> bool { self.requesters.get(&entity).is_some() }
+
+	pub fn waiting(&self, entity: Entity) -> bool { self.requesters.get(&entity).is_some_and(|interest| !interest.waiting.is_empty()) }
+
+	fn in_flight(&self, tick: DirtyState) -> bool { self.fulfillers.iter().any(|(_, ticks)| ticks.contains(&tick)) }
+
+	// A retry must not ask a requester that depends on it, even indirectly through a newer request.
+	fn waiting_for(&self, tick: DirtyState) -> SmallVec<[Entity; 2]> {
 		let mut found: SmallVec<[Entity; 2]> = SmallVec::new();
 		loop {
-			let comes_from_found = |w: &DirtyState| *w > allowed_tick && found.iter().any(|fulfiller| self.fulfillers.get(fulfiller).is_some_and(|passed_on| passed_on.contains(w)));
-			let is_next = |waiting: &[DirtyState]| waiting.iter().any(|w| *w == allowed_tick || comes_from_found(w));
-			let next = self.requesters.iter().find(|(requester, (waiting, _))| !found.contains(requester) && is_next(waiting));
-			let Some((&next, _)) = next else { return found };
-			found.push(next);
+			let next = self.requesters.iter().find(|(entity, interest)| {
+				!found.contains(entity)
+					&& interest.waiting.iter().any(|&w| {
+						w == tick || w > tick && found.iter().any(|source| self.fulfillers.get(source).is_some_and(|ticks| ticks.contains(&w)))
+					})
+			});
+			let Some((&entity, _)) = next else { return found };
+			found.push(entity);
 		}
 	}
-}
-
-pub struct StorageRequesterSystemParams<DT: DataType>(PhantomData<DT>);
-
-impl<DT: DataType> DynParam<StorageRequesterParams<DT>> for StorageRequesterSystemParams<DT> {
-	type Param = ParamSet<'static, 'static, (
-		(Query<'static, 'static, (Entity, One<&'static mut dyn FulfillerAPI<DT>>)>, DynFulfillerParams<'static, 'static, DT>),
-		(Query<'static, 'static, (Entity, One<&'static mut dyn diff_api::FulfillerAPI<DT>>)>, diff_api::DynFulfillerParams<'static, 'static, DT>),
-	)>;
-}
-
-pub struct StorageFulfillerSystemParams<DT: DataType>(PhantomData<DT>);
-
-impl<DT: DataType> DynParam<StorageFulfillerParams<DT>> for StorageFulfillerSystemParams<DT> {
-	type Param = (
-		Query<'static, 'static, One<&'static mut dyn RequesterAPI<DT>>>,
-		DynRequesterParams<'static, 'static, DT>,
-	);
 }
 
 #[derive(Resource)]
-pub struct Storage<DT: DataType> {
-	params: ParamIdAllocator<DT::Params>,
-	entries: IdMap<ParamId, Entry<DT>>,
-	diffs: diff_api::DiffManager<DT>,
+pub struct Storage<DT: DataType, E: Send + Sync + 'static = ()> {
+	pub params: ParamIdAllocator<DT::Params>,
+	pub entries: IdMap<ParamId, Entry<DT, E>>,
+	diffs: diff::DiffManager<DT>,
 }
 
-impl<DT: DataType> Default for Storage<DT> {
-	fn default() -> Self {
-		Self {
-			params: ParamIdAllocator::default(),
-			entries: IdMap::default(),
-			diffs: diff_api::DiffManager::default(),
-		}
-	}
+impl<DT: DataType, E: Send + Sync + 'static> Default for Storage<DT, E> {
+	fn default() -> Self { Self { params: default(), entries: default(), diffs: default() } }
 }
 
 impl<DT: DataType> Storage<DT> {
 	pub fn get(&self, params: &DT::Params) -> Option<(DirtyState, DT::Data)> {
-		let param_id = self.params.id(params)?;
-		let entry = self.entries.get(param_id)?;
-		let (data, dirty_state, _) = entry.stored_data.as_ref()?;
-		Some((*dirty_state, data.clone()))
-	}
-
-	/// Requests from the best fulfillers, and returns the indices of the requests that none can fulfill. If a fulfiller
-	/// `failed` then that one is not asked, and neither are the requesters that are [waiting for](Entry::waiting_for) the data.
-	fn pass_on(
-		&mut self,
-		storage_params: &mut DynStorageRequesterParams<DT>,
-		cost_args: &[CostArgs<'_, DT>],
-		failed: Option<Entity>,
-	) -> SmallVec<[usize; 1]> {
-		let mut fulfiller_set = storage_params.get::<StorageRequesterSystemParams<DT>>();
-		let mut best: SmallVec<[Option<(f32, Entity, bool)>; 8]> = smallvec::smallvec![None; cost_args.len()];
-		let waiting: SmallVec<[SmallVec<[Entity; 2]>; 8]> = cost_args.iter()
-			.map(|args| if failed.is_some() { self.entries[args.param_id].waiting_for(args.allowed_tick) } else { SmallVec::new() })
-			.collect();
-		{
-			let (fulfillers, mut fulfiller_params) = fulfiller_set.p0();
-			for (entity, fulfiller) in fulfillers.iter() {
-				if failed == Some(entity) { continue; }
-				let costs = fulfiller.cost(&mut fulfiller_params, cost_args);
-				for ((best, cost), waiting) in best.iter_mut().zip(costs).zip(&waiting) {
-					if waiting.contains(&entity) { continue; }
-					if let Some(cost) = cost && best.is_none_or(|(best_cost, ..)| cost < best_cost) {
-						*best = Some((cost, entity, false));
-					}
-				}
-			}
-		}
-
-		{
-			let (mut diff_fulfillers, mut diff_fulfiller_params) = fulfiller_set.p1();
-			let entries = &self.entries;
-			self.diffs.dispatch(
-				cost_args,
-				&mut best,
-				|param_id| entries.get(param_id).is_some_and(|e| e.stored_data.is_some()),
-				|param_id| entries.get(param_id).expect("diff winner has entry").stored_data.as_ref().expect("diff winner has data").0.clone(),
-				&mut diff_fulfillers,
-				&mut diff_fulfiller_params,
-			);
-		}
-
-		let mut unfulfilled: SmallVec<[usize; 1]> = SmallVec::new();
-		let mut reg_winners: SmallVec<[(Entity, usize); 8]> = SmallVec::new();
-		for (miss_idx, winner) in best.into_iter().enumerate() {
-			match winner {
-				Some((_, _, true)) => {}
-				Some((_, entity, false)) => reg_winners.push((entity, miss_idx)),
-				None => unfulfilled.push(miss_idx),
-			}
-		}
-
-		if !reg_winners.is_empty() {
-			reg_winners.sort_by_key(|(entity, _)| *entity);
-			let (mut fulfillers, mut fulfiller_params) = fulfiller_set.p0();
-			let mut reg_requests: Vec<RequestArgs<DT>> = Vec::default();
-			for chunk in reg_winners.chunk_by(|a, b| a.0 == b.0) {
-				let entity = chunk[0].0;
-				reg_requests.clear();
-				reg_requests.extend(chunk.iter().map(|&(_, idx)| {
-					RequestArgs {
-						param_id: cost_args[idx].param_id,
-						params: cost_args[idx].params.clone(),
-						allowed_tick: cost_args[idx].allowed_tick,
-					}
-				}));
-				fulfillers.get_mut(entity).expect("It was just found").1.request(&mut fulfiller_params, &mut reg_requests);
-				for &(_, miss_idx) in chunk {
-					let param_id = cost_args[miss_idx].param_id;
-					let allowed_tick = cost_args[miss_idx].allowed_tick;
-					let entry = self.entries.get_mut(param_id).expect("param_id must be allocated");
-					if let Some(passed_on) = entry.fulfillers.get_mut(&entity) {
-						if let Err(pos) = passed_on.binary_search(&allowed_tick) {
-							passed_on.insert(pos, allowed_tick);
-						}
-					} else {
-						entry.fulfillers.insert(entity, smallvec::smallvec![allowed_tick]);
-					}
-				}
-			}
-		}
-		unfulfilled
+		let stored = self.entries.get(self.params.id(params)?)?.stored.as_ref()?;
+		Some((stored.dirty_state, stored.data.clone()?))
 	}
 }
 
-impl<DT: DataType> StorageRequesterAPI<DT> for Storage<DT> {
+#[derive(Resource)]
+pub struct Costs<DT: DataType> {
+	pub requests: Vec<CostArgs<DT>>,
+	pub diffs: Vec<diff::CostArgs<DT>>,
+	// A failed source is excluded only for the work it returned.
+	retries: FxHashMap<(ParamId, DirtyState), (Entity, FailArgs)>,
+	queued: FxHashSet<(ParamId, DirtyState)>,
+}
+
+impl<DT: DataType> Default for Costs<DT> {
+	fn default() -> Self { Self { requests: default(), diffs: default(), retries: default(), queued: default() } }
+}
+
+impl<DT: DataType> Costs<DT> {
+	pub fn pending(costs: Res<Self>) -> bool { !costs.requests.is_empty() }
+	pub fn has_diffs(costs: Res<Self>) -> bool { !costs.diffs.is_empty() }
+}
+
+#[derive(SystemParam)]
+pub struct StorageIo<'w, 's, DT: DataType> {
+	requests: Query<'w, 's, (Entity, &'static mut Requests<DT>)>,
+	commands: Local<'s, Vec<(Entity, Command<DT, ()>)>>,
+	removed: RemovedComponents<'w, 's, Requests<DT>>,
+	replies: Query<'w, 's, &'static mut Replies<DT>>,
+	fulfillers: Query<'w, 's, (Entity, &'static mut Fulfiller<DT>)>,
+	appliers: Query<'w, 's, (Entity, &'static mut diff::Applier<DT>)>,
+	costs: ResMut<'w, Costs<DT>>,
+	tick: Res<'w, StateTick>,
+	transfers: Query<'w, 's, &'static super::ownership::Transfers<DT>>,
+	pending: Res<'w, Pending>,
+}
+
+pub fn has_input<DT: DataType>(
+	requests: Query<&Requests<DT>>, mut removed: RemovedComponents<Requests<DT>>, fulfillers: Query<&Fulfiller<DT>>,
+	appliers: Query<&diff::Applier<DT>>,
+) -> bool {
+	removed.read().count() > 0
+		|| requests.iter().any(|r| !r.is_empty())
+		|| fulfillers.iter().any(Fulfiller::has_output)
+		|| appliers.iter().any(|a| !a.passes.is_empty())
+}
+
+impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
+	pub fn request_internal(&mut self, io: &mut StorageIo<DT>, entity: Entity, request: StorageRequestArgs<DT>) {
+		self.request(io, entity, None, request, |_| unreachable!("internal requests don't copy data"));
+	}
+
 	fn request(
-		&mut self,
-		storage_params: &mut DynStorageRequesterParams<DT>,
-		requester: Entity,
-		requests: &[StorageRequestArgs<'_, DT>],
-	) -> SmallVec<[(ParamId, Option<(DT::Data, DirtyState)>); 1]> {
-		let _zone = span!("simple::StorageRequesterAPI::request");
-		let mut out: SmallVec<[(ParamId, Option<(DT::Data, DirtyState)>); 1]> = SmallVec::with_capacity(requests.len());
-
-		let mut cost_args: SmallVec<[CostArgs<'_, DT>; 8]> = SmallVec::new();
-		let mut seen_misses: FxSmallSet<8, (ParamId, DirtyState)> = FxSmallSet::default();
-
-		for request in requests.iter() {
-			let (param_id, _) = self.params.allocate(request.params);
-			let entry = self.entries.get_or_default(param_id);
-			if let Some((data, dirty_state, _)) = &entry.stored_data && *dirty_state >= request.allowed_tick {
-				let dirty_state = *dirty_state;
-				let data = data.clone();
-				if let Some((waiting, usage)) = entry.requesters.get_mut(&requester) {
-					let count = waiting.partition_point(|&w| w <= dirty_state);
-					let mut wanted = request.allowed_tick;
-					if count > 0 {
-						wanted = wanted.max(waiting[count - 1]);
-						waiting.drain(..count);
-					}
-					*usage = Some(usage.map_or(wanted, |u| u.max(wanted)));
-				} else {
-					entry.requesters.insert(requester, (SmallVec::new(), Some(request.allowed_tick)));
-				}
-				out.push((param_id, Some((data, dirty_state))));
-				continue;
-			}
-			if let Some((waiting, _)) = entry.requesters.get_mut(&requester) {
-				if let Err(pos) = waiting.binary_search(&request.allowed_tick) {
-					waiting.insert(pos, request.allowed_tick);
-				}
-			} else {
-				entry.requesters.insert(requester, (smallvec::smallvec![request.allowed_tick], None));
-			}
-			out.push((param_id, None));
-			let in_flight = entry.fulfillers.iter().any(|(_, passed_on)| passed_on.contains(&request.allowed_tick));
-			if in_flight {
-				continue;
-			}
-			let key = (param_id, request.allowed_tick);
-			if !seen_misses.insert(key) {
-				continue;
-			}
-			cost_args.push(CostArgs {
-				param_id,
-				params: request.params,
-				allowed_tick: request.allowed_tick,
-			});
-		}
-
-		if !cost_args.is_empty() {
-			let unfulfilled = self.pass_on(storage_params, &cost_args, None);
-			assert!(unfulfilled.is_empty(), "No fulfiller of {} can fulfill the request", std::any::type_name::<DT>());
-		}
-		out
-	}
-
-	fn cancel(
-		&mut self,
-		storage_params: &mut DynStorageRequesterParams<DT>,
-		requester: Entity,
-		cancels: &[CancelArgs],
+		&mut self, io: &mut StorageIo<DT>, entity: Entity, local: Option<ParamId>, request: StorageRequestArgs<DT>, read: impl Fn(&E) -> DT::Data,
 	) {
-		self.cancel_requests(storage_params, requester, cancels, false);
-	}
-}
-
-impl<DT: DataType> Storage<DT> {
-	/// With `keep_used` only the waiting requests are canceled, and the requester goes on using the data that it has.
-	fn cancel_requests(
-		&mut self,
-		storage_params: &mut DynStorageRequesterParams<DT>,
-		requester: Entity,
-		cancels: &[CancelArgs],
-		keep_used: bool,
-	) {
-		let _zone = span!("simple::StorageRequesterAPI::cancel");
-		let mut cancel_grouped: SmallVec<[(Entity, ParamId, CancelRange); 8]> = SmallVec::new();
-		for &CancelArgs { param_id, range } in cancels {
-			let Some(entry) = self.entries.get_mut(param_id) else { continue; };
-			let Some((waiting, usage)) = entry.requesters.get_mut(&requester) else { continue; };
-			let prev_len = waiting.len();
-			waiting.retain(|&mut w| !range.contains(w));
-			let waited = waiting.len() != prev_len;
-			let used = !keep_used && usage.is_some_and(|usage| range.contains(usage));
-			if used { *usage = None; }
-			if !waited && !used { continue; }
-			if waiting.is_empty() && usage.is_none() { entry.requesters.remove(&requester); }
-			if entry.requesters.is_empty() {
-				let fulfillers = std::mem::take(&mut entry.fulfillers);
-				cancel_grouped.extend(
-					fulfillers.into_iter()
-						.map(|(fulfiller, _)| (fulfiller, param_id, CancelRange::ALL)),
-				);
-				self.diffs.clear_param(param_id);
-				self.params.remove(param_id);
-				self.entries.remove(param_id);
-				continue;
-			}
-			let Entry { requesters, fulfillers, stored_data, .. } = entry;
-			let source = stored_data.as_ref().map(|&(_, dirty_state, source)| (dirty_state, source));
-			fulfillers.retain(|&fulfiller, passed_on| {
-				let keep = source.filter(|&(_, s)| s == fulfiller).map(|(d, _)| d);
-				cancel_sorted(
-					passed_on,
-					range,
-					keep,
-					|dirty_state| !requesters.iter().any(|(_, (waiting, _))| waiting.contains(&dirty_state)),
-					|sub| cancel_grouped.push((fulfiller, param_id, sub)),
-				);
-				!passed_on.is_empty() || keep.is_some()
-			});
-			// The result of the diffs is also passed to requesters that wait for older data
-			self.diffs.cancel(param_id, |wanted| range.contains(*wanted) && !requesters.iter().any(|(_, (waiting, _))| waiting.iter().any(|w| w <= wanted)));
+		let (id, _) = self.params.allocate(request.params);
+		let entry = self.entries.get_or_default(id);
+		if entry.requesters.get(&entity).is_none() {
+			entry.requesters.insert(entity, Interest { local, ..default() });
 		}
-		if !cancel_grouped.is_empty() {
-			cancel_grouped.sort_by_key(|(entity, ..)| *entity);
-			let mut fulfiller_set = storage_params.get::<StorageRequesterSystemParams<DT>>();
-			let (mut fulfillers, mut fulfiller_params) = fulfiller_set.p0();
-			let mut args: SmallVec<[CancelArgs; 8]> = SmallVec::new();
-			for chunk in cancel_grouped.chunk_by(|a, b| a.0 == b.0) {
-				let entity = chunk[0].0;
-				if let Ok((_, mut found)) = fulfillers.get_mut(entity) {
-					args.clear();
-					args.extend(chunk.iter().map(|&(_, param_id, range)| CancelArgs {
-						param_id,
-						range,
-					}));
-					found.cancel(&mut fulfiller_params, &args);
-				}
-			}
+		let interest = entry.requesters.get_mut(&entity).unwrap();
+		interest.local = local;
+		let tick = request.allowed_tick;
+		if let Err(pos) = interest.waiting.binary_search(&tick) {
+			interest.waiting.insert(pos, tick);
 		}
-	}
-}
-
-impl<DT: DataType> StorageFulfillerAPI<DT> for Storage<DT> {
-	fn pass_data(
-		&mut self,
-		storage_params: &mut DynStorageFulfillerParams<DT>,
-		fulfiller: Entity,
-		passes: &mut Vec<StoragePassDataArgs<DT>>,
-	) {
-		let _zone = span!("simple::Storage::pass_data");
-		let mut deliveries: SmallVec<[(Entity, ParamId); 8]> = SmallVec::new();
-		for StoragePassDataArgs::<DT> { param_id, dirty_state, data } in passes.drain(..) {
-			let Some(entry) = self.entries.get_mut(param_id) else {
-				continue;
-			};
-			let Some(passed_on) = entry.fulfillers.get_mut(&fulfiller) else {
-				continue;
-			};
-			let count = passed_on.partition_point(|&w| w <= dirty_state);
-			if count > 0 {
-				passed_on.drain(..count);
-			}
-			let empty = passed_on.is_empty();
-			if entry.stored_data.as_ref().is_some_and(|&(_, stored, _)| stored >= dirty_state) {
-				if empty && entry.stored_data.as_ref().is_some_and(|&(_, _, source)| source != fulfiller) {
-					entry.fulfillers.remove(&fulfiller);
-				}
-				continue;
-			}
-			if let Some((_, _, old_source)) = entry.stored_data.replace((data, dirty_state, fulfiller))
-				&& old_source != fulfiller
-				&& entry.fulfillers.get(&old_source).is_some_and(SmallVec::is_empty)
+		if let Some(stored) = &entry.stored
+			&& interest.answer(stored.dirty_state)
+		{
+			if let Some(param_id) = local
+				&& let Ok(mut replies) = io.replies.get_mut(entity)
 			{
-				entry.fulfillers.remove(&old_source);
+				replies.passed.push(PassDataArgs { param_id, dirty_state: stored.dirty_state, data: entry.data(read).unwrap() });
 			}
-			self.diffs.rebase(param_id, dirty_state);
-			entry.requesters.retain(|&requester, (waiting, usage)| {
-				let count = waiting.partition_point(|&w| w <= dirty_state);
-				if count > 0 {
-					*usage = Some(usage.map_or(waiting[count - 1], |u| u.max(waiting[count - 1])));
-					waiting.drain(..count);
-					deliveries.push((requester, param_id));
+		} else if !entry.in_flight(tick) {
+			self.queue(&mut io.costs, id, tick);
+		}
+	}
+
+	fn queue(&self, costs: &mut Costs<DT>, id: ParamId, tick: DirtyState) {
+		if !costs.queued.insert((id, tick)) {
+			return;
+		}
+		let arg = CostArgs { param_id: id, params: self.params.get(id).unwrap().clone(), allowed_tick: tick };
+		if self.entries[id].stored.is_some()
+			&& let Some(candidate) = self.diffs.candidate(costs.requests.len(), &arg)
+		{
+			costs.diffs.push(candidate);
+		}
+		costs.requests.push(arg);
+	}
+
+	pub fn cancel(&mut self, io: &mut StorageIo<DT>, entity: Entity, cancel: CancelArgs) { self.cancel_requests(io, entity, cancel, false); }
+
+	fn cancel_requests(&mut self, io: &mut StorageIo<DT>, entity: Entity, cancel: CancelArgs, keep_used: bool) {
+		let CancelArgs { param_id, range } = cancel;
+		let Some(entry) = self.entries.get_mut(param_id) else { return };
+		if let Some(interest) = entry.requesters.get_mut(&entity) {
+			interest.waiting.retain(|tick| !range.contains(*tick));
+			if !keep_used && interest.used.is_some_and(|tick| range.contains(tick)) {
+				interest.used = None;
+			}
+			if interest.waiting.is_empty() && interest.used.is_none() {
+				entry.requesters.remove(&entity);
+			}
+		} else if !entry.requesters.is_empty() {
+			return;
+		}
+		let send = |entity, range, io: &mut StorageIo<DT>| {
+			if let Ok((_, mut inbox)) = io.fulfillers.get_mut(entity) {
+				inbox.cancels.push(CancelArgs { param_id, range });
+			}
+		};
+		if entry.requesters.is_empty() {
+			for (&source, _) in entry.fulfillers.iter() {
+				send(source, CancelRange::ALL, io);
+			}
+			self.diffs.clear_param(param_id);
+			if entry.pinned {
+				entry.fulfillers = default();
+				return;
+			}
+			self.entries.remove(param_id);
+			self.params.remove(param_id);
+			return;
+		}
+		entry.fulfillers.retain(|&source, ticks| {
+			let keep = entry.stored.as_ref().filter(|s| s.source == source).map(|s| s.dirty_state);
+			cancel_sorted(ticks, range, keep, |tick| !entry.requesters.iter().any(|(_, r)| r.waiting.contains(&tick)), |sub| send(source, sub, io));
+			!ticks.is_empty() || keep.is_some()
+		});
+		self.diffs.cancel(param_id, |wanted| range.contains(*wanted) && !entry.requesters.iter().any(|(_, r)| r.waiting.iter().any(|w| w <= wanted)));
+	}
+
+	/// Read node outputs before issuing new requests. Changes include passes, invalidations
+	/// and failures so world-backed storages can schedule their own updates.
+	pub fn receive(
+		&mut self, io: &mut StorageIo<DT>, read: impl Fn(&E) -> DT::Data, apply: Option<fn(&mut DT::Data, &DT::Diff) -> bool>,
+		mut changed: impl FnMut(ParamId),
+	) {
+		io.pending.wake();
+		for entity in io.removed.read().collect::<Vec<_>>() {
+			let ids: Vec<_> = self.entries.iter().filter(|(_, entry)| entry.requested_by(entity)).map(|(id, _)| id).collect();
+			for param_id in ids {
+				self.cancel(io, entity, CancelArgs { param_id, range: CancelRange::ALL });
+			}
+		}
+
+		let mut delivered = Vec::new();
+		for (source, mut output) in &mut io.fulfillers {
+			for PassDataArgs { param_id, dirty_state, data } in output.passes.drain(..) {
+				let Some(entry) = self.entries.get_mut(param_id) else { continue };
+				let Some(ticks) = entry.fulfillers.get_mut(&source) else { continue };
+				ticks.drain(..ticks.partition_point(|&w| w <= dirty_state));
+				if let Some(stored) = &entry.stored
+					&& stored.dirty_state >= dirty_state
+				{
+					if ticks.is_empty() && stored.source != source {
+						entry.fulfillers.remove(&source);
+					}
+					continue;
+				}
+				if let Some(old) = entry.stored.replace(Stored { data: Some(data), dirty_state, source })
+					&& old.source != source
+					&& entry.fulfillers.get(&old.source).is_some_and(SmallVec::is_empty)
+				{
+					entry.fulfillers.remove(&old.source);
+				}
+				self.diffs.rebase(param_id, dirty_state);
+				delivered.push(param_id);
+			}
+		}
+		for (source, mut applier) in &mut io.appliers {
+			for pass in applier.passes.drain(..) {
+				let Some(stored) = self.entries.get_mut(pass.param_id).and_then(|e| e.stored.as_mut()) else { continue };
+				if let Some(state) = self.diffs.accept_pass(source, pass.param_id, pass.last_applied_tick, stored.dirty_state) {
+					stored.data = Some(pass.data);
+					stored.dirty_state = state;
+					delivered.push(pass.param_id);
+				}
+			}
+		}
+		delivered.sort_unstable();
+		delivered.dedup();
+		for id in delivered {
+			changed(id);
+			let entry = &mut self.entries[id];
+			let stored = entry.stored.as_ref().unwrap();
+			// SmallMap exposes mutable values through retain. Keep every subscription.
+			entry.requesters.retain(|&entity, interest| {
+				if interest.answer(stored.dirty_state)
+					&& let Some(param_id) = interest.local
+					&& let Ok(mut replies) = io.replies.get_mut(entity)
+				{
+					replies.passed.push(PassDataArgs { param_id, dirty_state: stored.dirty_state, data: stored.data.as_ref().unwrap().clone() });
 				}
 				true
 			});
 		}
-		if !deliveries.is_empty() {
-			let (mut requesters, mut requester_params) = storage_params.get::<StorageFulfillerSystemParams<DT>>();
-			deliveries.sort_unstable();
-			deliveries.dedup();
-			let mut args: SmallVec<[PassDataArgs<'_, DT>; 8]> = SmallVec::new();
-			for chunk in deliveries.chunk_by(|a, b| a.0 == b.0) {
-				let Ok(mut requester) = requesters.get_mut(chunk[0].0) else { continue; };
-				args.clear();
-				for &(_, param_id) in chunk {
-					let (data, dirty_state, _) = self.entries.get(param_id).expect("accepted entry must exist").stored_data.as_ref().expect("accepted entry must have data");
-					args.push(PassDataArgs { param_id, dirty_state: *dirty_state, data });
+
+		let mut retries = Vec::new();
+		for (source, mut output) in &mut io.fulfillers {
+			let output = &mut *output;
+			output.fails.sort_by_key(|args| (args.param_id, args.oldest));
+			output.fails.dedup_by_key(|args| args.param_id);
+			for args in output.fails.drain(..) {
+				let id = args.param_id;
+				let Some(entry) = self.entries.get_mut(id) else { continue };
+				let Some(ticks) = entry.fulfillers.get_mut(&source) else { continue };
+				ticks.retain(|tick| !args.fails(*tick));
+				if ticks.is_empty() {
+					entry.fulfillers.remove(&source);
 				}
-				requester.pass_data(&mut requester_params, &args);
+				if entry.stored.as_ref().is_some_and(|stored| stored.source == source) {
+					output.dirtied.push(DirtyDataArgs { param_id: id, dirtied_tick: args.oldest.unwrap_or(io.tick.dirtied_tick()), diff: None });
+				}
+				for &tick in entry.requesters.iter().flat_map(|(_, interest)| &interest.waiting) {
+					if args.fails(tick) && !entry.in_flight(tick) {
+						retries.push((source, args, tick));
+					}
+				}
+			}
+			for DirtyDataArgs { param_id: id, dirtied_tick, diff } in output.dirtied.drain(..) {
+				let Some(entry) = self.entries.get_mut(id) else { continue };
+				if let Some(stored) = &mut entry.stored {
+					let applied = stored.dirty_state == DirtyState::UpToDate
+						&& diff.as_ref().zip(apply).is_some_and(|(diff, apply)| {
+							let data = stored.data.get_or_insert_with(|| read(&entry.extra));
+							apply(data, diff)
+						});
+					if !applied {
+						stored.dirty_state = stored.dirty_state.min(DirtyState::Dirty(dirtied_tick));
+						self.diffs.record_dirty(id, dirtied_tick, diff.as_ref());
+					}
+					changed(id);
+				}
+				for (&entity, interest) in entry.requesters.iter() {
+					if let Some(param_id) = interest.local
+						&& let Ok(mut replies) = io.replies.get_mut(entity)
+					{
+						replies.dirtied.push(DirtyDataArgs { param_id, dirtied_tick, diff: diff.clone() });
+					}
+				}
 			}
 		}
+		for (source, args, tick) in retries {
+			if !self.diffs.is_in_flight(args.param_id, tick) {
+				self.queue(&mut io.costs, args.param_id, tick);
+				io.costs.retries.insert((args.param_id, tick), (source, args));
+			}
+		}
+		let mut commands = std::mem::take(&mut *io.commands);
+		for (entity, mut column) in &mut io.requests {
+			commands.extend(column.queue.drain(..).map(|command| (entity, command)));
+		}
+		for (entity, command) in commands.drain(..) {
+			match command {
+				Command::Request(arg, ()) => {
+					self.request(io, entity, Some(arg.param_id), StorageRequestArgs { params: &arg.params, allowed_tick: arg.allowed_tick }, &read)
+				}
+				Command::Cancel(params, range) => {
+					if let Some(param_id) = self.params.id(&params) {
+						self.cancel(io, entity, CancelArgs { param_id, range });
+					}
+				}
+			}
+		}
+		*io.commands = commands;
 	}
 
-	fn dirty_data(
-		&mut self,
-		storage_params: &mut DynStorageFulfillerParams<DT>,
-		dirtied: &[DirtyDataArgs<'_, DT>],
-	) {
-		let _zone = span!("simple::Storage::dirty_data");
-		let mut deliveries: SmallVec<[(Entity, usize); 8]> = SmallVec::new();
-		for (idx, &DirtyDataArgs { param_id, dirtied_tick, diff }) in dirtied.iter().enumerate() {
-			let Some(entry) = self.entries.get_mut(param_id) else { continue; };
-			if let Some((_, stored, _)) = &mut entry.stored_data {
-				*stored = (*stored).min(DirtyState::Dirty(dirtied_tick));
-				self.diffs.record_dirty(param_id, dirtied_tick, diff);
-			}
-			for (&requester, _) in entry.requesters.iter() {
-				deliveries.push((requester, idx));
-			}
+	/// Assign the newest retries first. This makes dependencies on newer requests
+	/// visible when checking whether a cheaper source would wait for itself.
+	pub fn dispatch(&mut self, io: &mut StorageIo<DT>, read: impl Fn(&E) -> DT::Data, mut failed: impl FnMut(Entity, ParamId)) {
+		let mut costs = std::mem::take(&mut *io.costs);
+		let mut order: Vec<_> = (0..costs.requests.len()).collect();
+		if !costs.retries.is_empty() {
+			order.sort_by_key(|&i| Reverse(costs.requests[i].allowed_tick));
 		}
-		if !deliveries.is_empty() {
-			let (mut requesters, mut requester_params) = storage_params.get::<StorageFulfillerSystemParams<DT>>();
-			deliveries.sort_by_key(|(entity, ..)| *entity);
-			let mut args: SmallVec<[DirtyDataArgs<'_, DT>; 8]> = SmallVec::new();
-			for chunk in deliveries.chunk_by(|a, b| a.0 == b.0) {
-				let entity = chunk[0].0;
-				let Ok(mut requester) = requesters.get_mut(entity) else { continue; };
-				args.clear();
-				for &(_, idx) in chunk {
-					let dirty = &dirtied[idx];
-					args.push(DirtyDataArgs {
-						param_id: dirty.param_id,
-						dirtied_tick: dirty.dirtied_tick,
-						diff: dirty.diff,
-					});
+		for (_, node) in &io.fulfillers {
+			assert_eq!(node.costs.len(), costs.requests.len(), "expected one cost per request for {}", std::any::type_name::<DT>());
+		}
+		let mut diffs = vec![None; costs.requests.len()];
+		for (pos, arg) in costs.diffs.iter().enumerate() {
+			diffs[arg.index] = Some(pos);
+		}
+		for (_, node) in &io.appliers {
+			assert_eq!(node.costs.len(), costs.diffs.len(), "expected one cost per diff request");
+		}
+
+		let mut unfulfilled: FxHashMap<ParamId, (FailArgs, SmallVec<[DirtyState; 2]>)> = default();
+		for i in order {
+			let arg = &costs.requests[i];
+			let (id, tick) = (arg.param_id, arg.allowed_tick);
+			let Some(entry) = self.entries.get_mut(id) else { continue };
+			if !entry.requesters.iter().any(|(_, interest)| interest.waiting.contains(&tick)) {
+				continue;
+			}
+			let retry = costs.retries.get(&(id, tick));
+			let waiting = retry.map(|_| entry.waiting_for(tick)).unwrap_or_default();
+			let regular = io
+				.fulfillers
+				.iter()
+				.filter_map(|(entity, node)| {
+					if io.transfers.get(entity).is_ok_and(|t| t.taken.contains(&arg.params))
+						|| retry.is_some_and(|&(source, _)| source == entity)
+						|| waiting.contains(&entity)
+					{
+						return None;
+					}
+					Some((node.costs[i]?, entity))
+				})
+				.min_by(|a, b| a.0.total_cmp(&b.0));
+			if let Some(pos) = diffs[i]
+				&& let Some((cost, entity)) =
+					io.appliers.iter().filter_map(|(e, node)| Some((node.costs[pos]?, e))).min_by(|a, b| a.0.total_cmp(&b.0))
+				&& regular.is_none_or(|(best, _)| cost < best)
+			{
+				let data = entry.data(&read).expect("diff candidate has a base");
+				let request = self.diffs.start(entity, &mut costs.diffs[pos], data);
+				io.appliers.get_mut(entity).unwrap().1.requests.push(request);
+			} else if let Some((_, entity)) = regular {
+				if let Some(ticks) = entry.fulfillers.get_mut(&entity) {
+					if let Err(pos) = ticks.binary_search(&tick) {
+						ticks.insert(pos, tick);
+					}
+				} else {
+					entry.fulfillers.insert(entity, smallvec::smallvec![tick]);
 				}
-				requester.dirty_data(&mut requester_params, &args);
+				io.fulfillers.get_mut(entity).unwrap().1.requests.push(RequestArgs { param_id: id, allowed_tick: tick, params: arg.params.clone() });
+			} else if let Some(&(_, args)) = retry {
+				unfulfilled.entry(id).or_insert_with(|| (args, SmallVec::new())).1.push(tick);
+			} else {
+				panic!("No fulfiller of {} can fulfill the request", std::any::type_name::<DT>());
 			}
 		}
-	}
-
-	fn fail(&mut self, storage_params: &mut StorageFailParams<DT>, fulfiller: Entity, fails: &[FailArgs]) {
-		let _zone = span!("simple::Storage::fail");
-		let current_tick = storage_params.p2().dirtied_tick();
-		let mut dirtied: SmallVec<[DirtyDataArgs<'_, DT>; 8]> = SmallVec::new();
-		let mut waited: SmallVec<[(FailArgs, DT::Params, DirtyState); 8]> = SmallVec::new();
-		for &args in fails {
-			let FailArgs { param_id, oldest } = args;
-			let Some(entry) = self.entries.get_mut(param_id) else { continue; };
-			let Some(passed_on) = entry.fulfillers.get_mut(&fulfiller) else { continue; };
-			passed_on.retain(|dirty_state| !args.fails(*dirty_state));
-			if passed_on.is_empty() { entry.fulfillers.remove(&fulfiller); }
-			let is_source = entry.stored_data.as_ref().is_some_and(|&(_, _, source)| source == fulfiller);
-			let dirtied_tick = is_source.then_some(oldest.unwrap_or(current_tick));
-			dirtied.extend(dirtied_tick.map(|dirtied_tick| DirtyDataArgs { param_id, dirtied_tick, diff: None }));
-
-			let params = self.params.get(param_id).expect("param_id must be allocated");
-			let mut seen: FxSmallSet<2, DirtyState> = FxSmallSet::default();
-			for &allowed_tick in entry.requesters.iter().flat_map(|(_, (waiting, _))| waiting) {
-				// The data stays dirty from `dirtied_tick` on, so diffs that are being applied only help if that is fresh enough
-				let in_flight = entry.fulfillers.iter().any(|(_, passed_on)| passed_on.contains(&allowed_tick))
-					|| self.diffs.is_in_flight(param_id, allowed_tick) && dirtied_tick.is_none_or(|tick| DirtyState::Dirty(tick) >= allowed_tick);
-				if args.fails(allowed_tick) && !in_flight && seen.insert(allowed_tick) {
-					waited.push((args, params.clone(), allowed_tick));
-				}
-			}
-		}
-		if !dirtied.is_empty() { self.dirty_data(&mut storage_params.p1(), &dirtied); }
-		if waited.is_empty() { return; }
-
-		// Newest first, because `waiting_for` has to know who was asked for the newer data when the older data is requested
-		waited.sort_by_key(|(.., allowed_tick)| std::cmp::Reverse(*allowed_tick));
-		let mut unfulfilled: SmallVec<[(FailArgs, DirtyState); 8]> = SmallVec::new();
-		for chunk in waited.chunk_by(|a, b| a.2 == b.2) {
-			let cost_args: SmallVec<[CostArgs<'_, DT>; 8]> = chunk.iter()
-				.map(|(args, params, allowed_tick)| CostArgs { param_id: args.param_id, params, allowed_tick: *allowed_tick })
+		for (id, (args, ticks)) in unfulfilled {
+			let failures: SmallVec<[_; 2]> = self.entries[id]
+				.requesters
+				.iter()
+				.filter_map(|(&entity, interest)| Some((entity, interest.local, args.for_requester(&interest.waiting, &ticks)?)))
 				.collect();
-			let indices = self.pass_on(&mut storage_params.p0(), &cost_args, Some(fulfiller));
-			unfulfilled.extend(indices.into_iter().map(|idx| (chunk[idx].0, chunk[idx].2)));
+			for (entity, local, args) in failures {
+				self.cancel_requests(io, entity, CancelArgs { param_id: id, range: CancelRange::after(args.oldest) }, true);
+				if let Some(param_id) = local
+					&& let Ok(mut replies) = io.replies.get_mut(entity)
+				{
+					replies.failed.push(FailArgs { param_id, ..args });
+				}
+				failed(entity, id);
+			}
 		}
-		unfulfilled.sort_by_key(|(args, _)| args.param_id);
-		let mut failed: SmallVec<[(Entity, FailArgs); 8]> = SmallVec::new();
-		for chunk in unfulfilled.chunk_by(|a, b| a.0 == b.0) {
-			let args = chunk[0].0;
-			let ticks: SmallVec<[DirtyState; 2]> = chunk.iter().map(|&(_, allowed_tick)| allowed_tick).collect();
-			let entry = self.entries.get(args.param_id).expect("It is still waited for");
-			failed.extend(entry.requesters.iter().filter_map(|(&requester, (waiting, _))| Some((requester, args.for_requester(waiting, &ticks)?))));
+		for (_, mut node) in &mut io.fulfillers {
+			node.costs.clear();
 		}
-		for &(requester, args) in &failed {
-			self.cancel_requests(&mut storage_params.p0(), requester, &[CancelArgs { param_id: args.param_id, range: CancelRange::after(args.oldest) }], true);
+		for (_, mut node) in &mut io.appliers {
+			node.costs.clear();
 		}
-		failed.sort_by_key(|(requester, _)| *requester);
-		let mut fulfiller_params = storage_params.p1();
-		let (mut requesters, mut requester_params) = fulfiller_params.get::<StorageFulfillerSystemParams<DT>>();
-		for chunk in failed.chunk_by(|a, b| a.0 == b.0) {
-			let Ok(mut requester) = requesters.get_mut(chunk[0].0) else { continue };
-			let args: SmallVec<[FailArgs; 8]> = chunk.iter().map(|&(_, args)| args).collect();
-			requester.fail(&mut requester_params, &args);
-		}
+		costs.requests.clear();
+		costs.diffs.clear();
+		costs.queued.clear();
+		costs.retries.clear();
+		*io.costs = costs;
+		io.pending.wake();
 	}
 }
 
-impl<DT: DataType> diff_api::StorageDiffFulfillerAPI<DT> for Storage<DT> {
-	fn pass_diff_data(
-		&mut self,
-		storage_params: &mut DynStorageFulfillerParams<DT>,
-		fulfiller: Entity,
-		passes: &mut Vec<diff_api::StorageDiffPassDataArgs<DT>>,
-	) {
-		let _zone = span!("simple::Storage::pass_diff_data");
-		let mut deliveries: SmallVec<[(Entity, ParamId); 8]> = SmallVec::new();
-		for diff_api::StorageDiffPassDataArgs::<DT> { param_id, last_applied_tick, data } in passes.drain(..) {
-			let Some(entry) = self.entries.get_mut(param_id) else {
-				continue;
-			};
-			let Some((stored_data, stored_dirty_state, _)) = &mut entry.stored_data else {
-				continue;
-			};
-			let Some(dirty_state) = self.diffs.accept_pass(fulfiller, param_id, last_applied_tick, *stored_dirty_state) else {
-				continue;
-			};
-			*stored_data = data;
-			*stored_dirty_state = dirty_state;
-			entry.requesters.retain(|&requester, (waiting, usage)| {
-				let count = waiting.partition_point(|&w| w <= dirty_state);
-				if count > 0 {
-					*usage = Some(usage.map_or(waiting[count - 1], |u| u.max(waiting[count - 1])));
-					waiting.drain(..count);
-					deliveries.push((requester, param_id));
-				}
-				true
-			});
-		}
-		if !deliveries.is_empty() {
-			let (mut requesters, mut requester_params) = storage_params.get::<StorageFulfillerSystemParams<DT>>();
-			deliveries.sort_unstable();
-			deliveries.dedup();
-			let mut args: SmallVec<[PassDataArgs<'_, DT>; 8]> = SmallVec::new();
-			for chunk in deliveries.chunk_by(|a, b| a.0 == b.0) {
-				let Ok(mut requester) = requesters.get_mut(chunk[0].0) else { continue; };
-				args.clear();
-				for &(_, param_id) in chunk {
-					let (data, dirty_state, _) = self.entries.get(param_id).expect("accepted entry must exist").stored_data.as_ref().expect("accepted entry must have data");
-					args.push(PassDataArgs { param_id, dirty_state: *dirty_state, data });
-				}
-				requester.pass_data(&mut requester_params, &args);
-			}
-		}
-	}
-}
+fn receive<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut io: StorageIo<DT>) { storage.receive(&mut io, |_| unreachable!(), None, |_| {}); }
+
+fn dispatch<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut io: StorageIo<DT>) { storage.dispatch(&mut io, |_| unreachable!(), |_, _| {}); }
 
 pub trait BileAddSimpleStorage {
 	fn add_simple_storage<DT: DataType>(&mut self) -> &mut Self;
@@ -530,11 +475,12 @@ pub trait BileAddSimpleStorage {
 
 impl BileAddSimpleStorage for App {
 	fn add_simple_storage<DT: DataType>(&mut self) -> &mut Self {
-		self.init_resource::<Storage<DT>>()
-			.register_component_as::<dyn StorageRequesterAPI<DT>, Storage<DT>>()
-			.register_component_as::<dyn StorageFulfillerAPI<DT>, Storage<DT>>()
-			.register_component_as::<dyn diff_api::StorageDiffFulfillerAPI<DT>, Storage<DT>>()
-			.register_dyn_param::<StorageRequesterParams<DT>, StorageRequesterSystemParams<DT>>()
-			.register_dyn_param::<StorageFulfillerParams<DT>, StorageFulfillerSystemParams<DT>>()
+		self.init_resource::<Storage<DT>>().init_resource::<Costs<DT>>().add_systems(
+			Exchange,
+			(
+				receive::<DT>.in_set(ExchangeSet::Receive).run_if(has_input::<DT>),
+				dispatch::<DT>.in_set(ExchangeSet::Dispatch).run_if(Costs::<DT>::pending),
+			),
+		)
 	}
 }

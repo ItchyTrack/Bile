@@ -9,19 +9,9 @@
 //! [`SceneStore`]: bile_scene::store::SceneStore
 
 use bevy::prelude::*;
-use bevy_trait_query::RegisterExt;
 use bile_components::AddComponentData;
-use bile_data::{
-	BileDataSchedule, BileDataSystemSet,
-	async_compute::BileAddAsyncComputeSimple,
-	dyn_system_params::RegisterDynParam,
-	simple::{
-		api::{self as simple_api, RequesterAPI},
-		ownership::{BileRegisterOwnershipFulfiller, OwnershipFulfillerParams},
-	},
-	streaming::{api as streaming_api, gather::BileRegisterGather},
-};
-use bile_scene::{SceneChildrenData, SceneNodeData, SceneNodeId, SceneNodesData, store::SceneStorePlugin};
+use bile_data::{BileDataSchedule, BileDataSystemSet, async_compute::BileAddAsyncComputeSimple, simple::api as simple_api};
+use bile_scene::{SceneNodeId, store::SceneStorePlugin};
 
 mod camera;
 mod generation;
@@ -29,28 +19,22 @@ mod ground;
 mod rendering;
 mod source;
 
-use crate::heightmap::Heightmap;
 use self::{
 	camera::{edit_scenery, follow_camera, spawn_loader},
 	generation::SceneryIds,
 	ground::{cancel_ground, restart_stale_ground},
 	rendering::{SceneryMesh, add_materials, add_scenery_materials, build_scenery_mesh, draw_unloaded_nodes, want_meshes},
-	source::{SceneryChildrenParams, SceneryFulfillerParams, SceneryOwnershipParams, ScenerySource, dirty_lists, dirty_rocks, pass_children_lists, pass_lists, pass_nodes},
+	source::{ScenerySource, dirty_lists, dirty_rocks, pass_children_lists, pass_lists, pass_nodes},
 };
 
 pub struct SceneryPlugin;
 
 impl Plugin for SceneryPlugin {
 	fn build(&self, app: &mut App) {
-		app.add_plugins(SceneStorePlugin)
-			.register_producer_gather::<SceneNodesData, ScenerySource>()
-			.register_component_as::<dyn streaming_api::FulfillerAPI<SceneChildrenData>, ScenerySource>()
-			.register_dyn_param::<streaming_api::FulfillerParams<SceneChildrenData>, SceneryChildrenParams>()
-			.register_ownership_fulfiller::<SceneNodeData, ScenerySource>()
-			.register_component_as::<dyn RequesterAPI<Heightmap>, ScenerySource>()
-			.register_dyn_param::<simple_api::FulfillerParams<SceneNodeData>, SceneryFulfillerParams>()
-			.register_dyn_param::<OwnershipFulfillerParams<SceneNodeData>, SceneryOwnershipParams>()
-			.init_resource::<SceneryIds>()
+		app.add_plugins(SceneStorePlugin);
+		ScenerySource::register(app);
+		simple_api::add_requester(app, ScenerySource::receive);
+		app.init_resource::<SceneryIds>()
 			.register_required_components::<SceneNodeId, Visibility>()
 			.add_component_data::<SceneryMesh>()
 			.compute_simple::<SceneryMesh>()

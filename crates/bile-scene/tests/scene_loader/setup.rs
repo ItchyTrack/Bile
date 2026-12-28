@@ -1,16 +1,17 @@
 use std::{collections::HashSet, sync::LazyLock};
 
 use bevy::{ecs::system::RunSystemOnce, prelude::*};
-use bevy_trait_query::RegisterExt;
-use bile_data::{
-	ArenaId, BileDataSchedule, BileDataSystemSet, DirtyState,
-	simple::{api as simple_api, ownership::BileRegisterOwnershipFulfiller},
-	streaming::{api as streaming_api, gather::BileRegisterGather},
-};
+use bile_data::{ArenaId, BileDataSchedule, BileDataSystemSet, DirtyState, simple::api as simple_api, streaming::api as streaming_api};
 use bile_math::NonZeroRegion;
 use bile_scene::{
-	NodeBounds, SceneChildrenData, SceneLoader, SceneNodeAllocator, SceneNodeData, SceneNodeEntry, SceneNodeId, SceneNodeIndex, SceneNodeRequest,
-	SceneNodes, SceneNodesData,
+	NodeBounds,
+	SceneLoader,
+	SceneNodeAllocator,
+	SceneNodeEntry,
+	SceneNodeId,
+	SceneNodeIndex,
+	SceneNodeRequest,
+	SceneNodes,
 	store::{SceneStore, SceneStorePlugin},
 };
 
@@ -80,17 +81,16 @@ pub fn entry(parent: Option<SceneNodeId>, x: f32, size: u32, unloaded: bool) -> 
 
 pub fn app() -> App {
 	let mut app = App::new();
-	app.add_plugins((MinimalPlugins, SceneStorePlugin))
-		.register_producer_gather::<SceneNodesData, TestSource>()
-		.register_component_as::<dyn streaming_api::FulfillerAPI<SceneChildrenData>, TestSource>()
-		.register_ownership_fulfiller::<SceneNodeData, TestSource>()
-		.register_component_as::<dyn simple_api::RequesterAPI<SceneNodeData>, Reader>()
-		.register_component_as::<dyn streaming_api::RequesterAPI<SceneNodesData>, ListReader>()
-		.register_component_as::<dyn streaming_api::RequesterAPI<SceneChildrenData>, ChildrenReader>()
-		.init_resource::<GivenBack>()
-		.add_systems(BileDataSchedule, (
+	app.add_plugins((MinimalPlugins, SceneStorePlugin));
+	TestSource::register(&mut app);
+	simple_api::add_requester(&mut app, Reader::receive);
+	streaming_api::add_requester(&mut app, ListReader::receive);
+	streaming_api::add_requester(&mut app, ChildrenReader::receive);
+	app.init_resource::<GivenBack>().add_systems(
+		BileDataSchedule,
+		(
 			(receive_taken, dirty_test_data).chain().in_set(BileDataSystemSet::PropagateDirty),
-			take_back.after(BileDataSystemSet::PropagateDirty).before(BileDataSystemSet::Cancel),
+			take_back.in_set(BileDataSystemSet::TakeOwnership),
 			cancel_received.in_set(BileDataSystemSet::Cancel),
 			pass_test_data.in_set(BileDataSystemSet::PassData),
 		));

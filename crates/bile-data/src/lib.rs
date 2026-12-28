@@ -1,27 +1,22 @@
-//! Dynamic data loader for Bevy
+//! Data loading pipelines for Bevy.
 //!
-//! The goal is to create a way for data loading pipelines to be built and extended without coupling code.
+//! A requester queues work in a `Requests` component and drains its `Replies`.
+//! Parameter and stream IDs in those columns are local to the requester. Storage
+//! maps them to shared work and sends the original IDs back with each reply.
 //!
-//! This is a good fit if:
-//! - You have mutiple diffrent ways of getting, proccessing, or useing data.
-//! - Need to be able extend data loading without touching old code.
-//! - Loaded data is non static, i.g., modifying terrain or building vehicles
+//! Sources read a shared cost batch in [`ExchangeSet::Cost`] and submit one
+//! bid per request in order. In [`ExchangeSet::Handle`] they drain requests
+//! and cancellations from their own fulfiller component. See [`simple::api`]
+//! for single values and [`streaming::api`] for streams.
 //!
-//! This is a bad fit if:
-//! - You only load pre-processed assets.
-//! - Data pipelines have only one way of doing things.
-//! - Data is not modifyed after its loaded.
-//!
-//! This create defines a pattern of implementing interfaces that allow requesting and producing data.
-//! It defines a few APIs ([`simple::api`], [`streaming::api`], [`streaming::gather`]) and implemntations for them that work in most cases but defining more APIs is totally possible.
-//!
-
-#![allow(type_alias_bounds)]
+//! [`flush`] repeats [`Exchange`] until queued work settles. Background tasks
+//! can finish on later frames. [`StateTick`] advances once per [`BileDataSchedule`].
 
 pub mod async_compute;
 pub mod setup;
 pub mod btree_drain;
 pub mod cancel_range;
+mod columns;
 pub mod id;
 pub mod params;
 pub mod simple;
@@ -29,17 +24,15 @@ pub mod streaming;
 
 use bevy::prelude::*;
 
-use crate::{setup::BileDataDefaultPlugin};
+use crate::setup::BileDataDefaultPlugin;
 
 pub use id::{ArenaId, IdAllocator, IdMap};
 pub use params::{ParamId, ParamIdAllocator};
-pub use setup::{StateTick, DirtyState, DataType, BileDataSchedule, BileDataSystemSet};
+pub use setup::{BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Exchange, ExchangeSet, Pending, StateTick, flush};
 
 #[derive(Default)]
 pub struct BileDataPlugin;
 
 impl Plugin for BileDataPlugin {
-	fn build(&self, app: &mut App) {
-		app.add_plugins(BileDataDefaultPlugin);
-	}
+	fn build(&self, app: &mut App) { app.add_plugins(BileDataDefaultPlugin); }
 }

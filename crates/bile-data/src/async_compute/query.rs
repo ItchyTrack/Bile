@@ -7,19 +7,23 @@ use std::{
 	task::{Context, Poll, Waker},
 };
 
-use bevy::prelude::*;
+use bevy::{
+	ecs::system::{SystemParam, SystemParamItem},
+	prelude::*,
+};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use variadics_please::all_tuples_enumerated;
 
-use crate::{DirtyState, ParamId, dyn_system_params::DynSystemParams, id::IdMap, setup::DirtiedTick};
 use super::query_source::{CompletedBatch, QuerySource, SingleDepTracker};
+use crate::{DirtyState, ParamId, id::IdMap, setup::DirtiedTick};
 
 // ============================ QueryBatch (for Before<B>) ============================
 
 /// A composable query batch resolved *before* compute starts, via [`Before<B>`].
 pub trait QueryBatch: Send + Sync + 'static {
 	const SLOT_COUNT: usize;
+	type Access: SystemParam + 'static;
 	type Params: Clone + Send + Sync + 'static;
 	type Output: Send + Sync + 'static;
 	type State: Send + Sync + 'static;
@@ -28,27 +32,14 @@ pub trait QueryBatch: Send + Sync + 'static {
 	type Dirtied: Default + Send + 'static;
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static>: Default + Send + Sync + 'static;
 
-	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>);
+	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>);
 
-	fn drain_dirtied<K: ?Sized + 'static>(
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-		out: &mut Self::Dirtied,
-	);
+	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Dirtied);
 
-	fn drain_completed<K: ?Sized + 'static>(
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-		out: &mut Self::Completed,
-	);
+	fn drain_completed(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Completed);
 
-	fn begin<K: ?Sized + 'static>(
-		requests: &[(&Self::Params, DirtyState)],
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
+	fn begin(
+		requests: &[(&Self::Params, DirtyState)], slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>,
 		out: &mut Vec<(Self::State, Self::HeldDeps)>,
 	);
 
@@ -108,12 +99,7 @@ pub trait QueryBatch: Send + Sync + 'static {
 		on_entry: &mut impl FnMut(&Out, DirtiedTick, bool, bool),
 	);
 
-	fn release<K: ?Sized + 'static>(
-		deps: Vec<Self::HeldDeps>,
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-	);
+	fn release(deps: Vec<Self::HeldDeps>, slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>);
 }
 
 pub struct SingleBatchState<S: QuerySource> {
@@ -123,6 +109,7 @@ pub struct SingleBatchState<S: QuerySource> {
 
 impl<S: QuerySource> QueryBatch for S {
 	const SLOT_COUNT: usize = 1;
+	type Access = S::Access;
 	type Params = S::Params;
 	type Output = S::Output;
 	type State = SingleBatchState<S>;
@@ -131,43 +118,28 @@ impl<S: QuerySource> QueryBatch for S {
 	type Dirtied = FxHashMap<ParamId, DirtiedTick>;
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = SingleDepTracker<ParamId, Out>;
 
-	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>) {
-		slots.push(S::register_and_spawn_slot::<K>(app));
-	}
+	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) { slots.push(S::register_and_spawn_slot(app)); }
 
-	fn drain_dirtied<K: ?Sized + 'static>(
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-		out: &mut Self::Dirtied,
-	) {
+	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Dirtied) {
 		let slot = slots[*cursor];
 		*cursor += 1;
-		S::drain_dirtied(dyn_params, slot, out);
+		S::drain_dirtied(access, slot, out);
 	}
 
-	fn drain_completed<K: ?Sized + 'static>(
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-		out: &mut Self::Completed,
-	) {
+	fn drain_completed(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Completed) {
 		let slot = slots[*cursor];
 		*cursor += 1;
-		S::drain_completed(dyn_params, slot, out);
+		S::drain_completed(access, slot, out);
 	}
 
-	fn begin<K: ?Sized + 'static>(
-		requests: &[(&Self::Params, DirtyState)],
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
+	fn begin(
+		requests: &[(&Self::Params, DirtyState)], slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>,
 		out: &mut Vec<(Self::State, Self::HeldDeps)>,
 	) {
 		let slot = slots[*cursor];
 		*cursor += 1;
 		if requests.is_empty() { return; }
-		let immediates = S::acquire(dyn_params, slot, requests);
+		let immediates = S::acquire(access, slot, requests);
 		out.reserve(requests.len());
 		for (&(_, allowed_tick), (param_id, immediate)) in requests.iter().zip(immediates) {
 			let result = immediate.filter(|(_, dirty_state)| dirty_state.satisfies(allowed_tick));
@@ -259,21 +231,17 @@ impl<S: QuerySource> QueryBatch for S {
 		tracker.for_each_held_dirtied(dirtied, on_entry);
 	}
 
-	fn release<K: ?Sized + 'static>(
-		deps: Vec<Self::HeldDeps>,
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-	) {
+	fn release(deps: Vec<Self::HeldDeps>, slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>) {
 		let slot = slots[*cursor];
 		*cursor += 1;
 		if deps.is_empty() { return; }
-		S::release(dyn_params, slot, &deps);
+		S::release(access, slot, &deps);
 	}
 }
 
 impl<B: QueryBatch> QueryBatch for Option<B> {
 	const SLOT_COUNT: usize = B::SLOT_COUNT;
+	type Access = B::Access;
 	type Params = Option<B::Params>;
 	type Output = Option<B::Output>;
 	type State = Option<B::State>;
@@ -282,33 +250,18 @@ impl<B: QueryBatch> QueryBatch for Option<B> {
 	type Dirtied = B::Dirtied;
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = B::Tracker<Out>;
 
-	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>) {
-		B::register_and_spawn_slots::<K>(app, slots);
+	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) { B::register_and_spawn_slots(app, slots); }
+
+	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Dirtied) {
+		B::drain_dirtied(slots, cursor, access, out);
 	}
 
-	fn drain_dirtied<K: ?Sized + 'static>(
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-		out: &mut Self::Dirtied,
-	) {
-		B::drain_dirtied(slots, cursor, dyn_params, out);
+	fn drain_completed(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Completed) {
+		B::drain_completed(slots, cursor, access, out);
 	}
 
-	fn drain_completed<K: ?Sized + 'static>(
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-		out: &mut Self::Completed,
-	) {
-		B::drain_completed(slots, cursor, dyn_params, out);
-	}
-
-	fn begin<K: ?Sized + 'static>(
-		requests: &[(&Self::Params, DirtyState)],
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
+	fn begin(
+		requests: &[(&Self::Params, DirtyState)], slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>,
 		out: &mut Vec<(Self::State, Self::HeldDeps)>,
 	) {
 		let start = *cursor;
@@ -327,7 +280,7 @@ impl<B: QueryBatch> QueryBatch for Option<B> {
 		let mut inner_out = Vec::with_capacity(inner.len());
 		if !inner.is_empty() {
 			let mut c = start;
-			B::begin(&inner, slots, &mut c, dyn_params, &mut inner_out);
+			B::begin(&inner, slots, &mut c, access, &mut inner_out);
 		}
 		let mut results = inner_out.into_iter();
 		out.reserve(flags.len());
@@ -435,24 +388,20 @@ impl<B: QueryBatch> QueryBatch for Option<B> {
 		B::collect_dirtied(dirtied, tracker, on_entry);
 	}
 
-	fn release<K: ?Sized + 'static>(
-		deps: Vec<Self::HeldDeps>,
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-	) {
+	fn release(deps: Vec<Self::HeldDeps>, slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>) {
 		let start = *cursor;
 		*cursor = start + B::SLOT_COUNT;
 		let flat: Vec<_> = deps.into_iter().flatten().collect();
 		if !flat.is_empty() {
 			let mut c = start;
-			B::release(flat, slots, &mut c, dyn_params);
+			B::release(flat, slots, &mut c, access);
 		}
 	}
 }
 
 impl<B: QueryBatch> QueryBatch for Vec<B> {
 	const SLOT_COUNT: usize = B::SLOT_COUNT;
+	type Access = B::Access;
 	type Params = Vec<B::Params>;
 	type Output = Vec<B::Output>;
 	type State = Vec<B::State>;
@@ -461,33 +410,18 @@ impl<B: QueryBatch> QueryBatch for Vec<B> {
 	type Dirtied = B::Dirtied;
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = B::Tracker<Out>;
 
-	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>) {
-		B::register_and_spawn_slots::<K>(app, slots);
+	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) { B::register_and_spawn_slots(app, slots); }
+
+	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Dirtied) {
+		B::drain_dirtied(slots, cursor, access, out);
 	}
 
-	fn drain_dirtied<K: ?Sized + 'static>(
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-		out: &mut Self::Dirtied,
-	) {
-		B::drain_dirtied(slots, cursor, dyn_params, out);
+	fn drain_completed(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Completed) {
+		B::drain_completed(slots, cursor, access, out);
 	}
 
-	fn drain_completed<K: ?Sized + 'static>(
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-		out: &mut Self::Completed,
-	) {
-		B::drain_completed(slots, cursor, dyn_params, out);
-	}
-
-	fn begin<K: ?Sized + 'static>(
-		requests: &[(&Self::Params, DirtyState)],
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
+	fn begin(
+		requests: &[(&Self::Params, DirtyState)], slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>,
 		out: &mut Vec<(Self::State, Self::HeldDeps)>,
 	) {
 		let start = *cursor;
@@ -502,7 +436,7 @@ impl<B: QueryBatch> QueryBatch for Vec<B> {
 		let mut flat_out = Vec::with_capacity(flat.len());
 		if !flat.is_empty() {
 			let mut c = start;
-			B::begin(&flat, slots, &mut c, dyn_params, &mut flat_out);
+			B::begin(&flat, slots, &mut c, access, &mut flat_out);
 		}
 		let mut flat_res = flat_out.into_iter();
 		out.reserve(counts.len());
@@ -613,18 +547,13 @@ impl<B: QueryBatch> QueryBatch for Vec<B> {
 		B::collect_dirtied(dirtied, tracker, on_entry);
 	}
 
-	fn release<K: ?Sized + 'static>(
-		deps: Vec<Self::HeldDeps>,
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-	) {
+	fn release(deps: Vec<Self::HeldDeps>, slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>) {
 		let start = *cursor;
 		*cursor = start + B::SLOT_COUNT;
 		let flat: Vec<_> = deps.into_iter().flatten().collect();
 		if !flat.is_empty() {
 			let mut c = start;
-			B::release(flat, slots, &mut c, dyn_params);
+			B::release(flat, slots, &mut c, access);
 		}
 	}
 }
@@ -871,6 +800,7 @@ pub struct During<S: QuerySource>(PhantomData<fn() -> S>);
 /// Open trait implemented for `()`, [`Before<B>`], [`During<S>`], and tuples thereof.
 pub trait NodeQuery: Send + Sync + 'static {
 	const SLOT_COUNT: usize;
+	type Access: SystemParam + 'static;
 	type Params: Clone + Send + Sync + 'static;
 	type Output: Send + Sync + 'static;
 	type State: Send + Sync + 'static;
@@ -879,29 +809,15 @@ pub trait NodeQuery: Send + Sync + 'static {
 	type Dirtied: Default + Send + 'static;
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static>: Default + Send + Sync + 'static;
 
-	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>);
+	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>);
 
-	fn drain_dirtied<K: ?Sized + 'static>(
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-		out: &mut Self::Dirtied,
-	);
+	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Dirtied);
 
-	fn drain_completed<K: ?Sized + 'static>(
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-		out: &mut Self::Completed,
-	);
+	fn drain_completed(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Completed);
 
-	fn begin_runs<K: ?Sized + 'static>(
-		requests: &[(&Self::Params, DirtyState, u64)],
-		wake_inbox: &Arc<Mutex<Vec<u64>>>,
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-		out: &mut Vec<(Self::State, Self::HeldDeps)>,
+	fn begin_runs(
+		requests: &[(&Self::Params, DirtyState, u64)], wake_inbox: &Arc<Mutex<Vec<u64>>>, slots: &[Entity], cursor: &mut usize,
+		access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Vec<(Self::State, Self::HeldDeps)>,
 	);
 
 	fn advance<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -919,16 +835,9 @@ pub trait NodeQuery: Send + Sync + 'static {
 		allowed_tick: DirtyState,
 	) -> (Self::Output, DirtyState);
 
-	fn pump<K: ?Sized + 'static, Out: Eq + Hash + Clone + Send + Sync + 'static>(
-		state: &mut Self::State,
-		deps: &mut Self::HeldDeps,
-		completed: &Self::Completed,
-		out_params: &Out,
-		tracker: &mut Self::Tracker<Out>,
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-		run_dirty: &mut DirtyState,
+	fn pump<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		state: &mut Self::State, deps: &mut Self::HeldDeps, completed: &Self::Completed, out_params: &Out, tracker: &mut Self::Tracker<Out>,
+		slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, run_dirty: &mut DirtyState,
 	);
 
 	fn track_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -975,16 +884,12 @@ pub trait NodeQuery: Send + Sync + 'static {
 		on_entry: &mut impl FnMut(&Out, DirtiedTick, bool, bool),
 	);
 
-	fn release_deps<K: ?Sized + 'static>(
-		deps: Vec<Self::HeldDeps>,
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-	);
+	fn release_deps(deps: Vec<Self::HeldDeps>, slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>);
 }
 
 impl<B: QueryBatch> NodeQuery for Before<B> {
 	const SLOT_COUNT: usize = B::SLOT_COUNT;
+	type Access = B::Access;
 	type Params = B::Params;
 	type Output = B::Output;
 	type State = Option<B::State>;
@@ -993,35 +898,19 @@ impl<B: QueryBatch> NodeQuery for Before<B> {
 	type Dirtied = B::Dirtied;
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = B::Tracker<Out>;
 
-	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>) {
-		B::register_and_spawn_slots::<K>(app, slots);
+	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) { B::register_and_spawn_slots(app, slots); }
+
+	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Dirtied) {
+		B::drain_dirtied(slots, cursor, access, out);
 	}
 
-	fn drain_dirtied<K: ?Sized + 'static>(
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-		out: &mut Self::Dirtied,
-	) {
-		B::drain_dirtied(slots, cursor, dyn_params, out);
+	fn drain_completed(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Completed) {
+		B::drain_completed(slots, cursor, access, out);
 	}
 
-	fn drain_completed<K: ?Sized + 'static>(
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-		out: &mut Self::Completed,
-	) {
-		B::drain_completed(slots, cursor, dyn_params, out);
-	}
-
-	fn begin_runs<K: ?Sized + 'static>(
-		requests: &[(&Self::Params, DirtyState, u64)],
-		_: &Arc<Mutex<Vec<u64>>>,
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-		out: &mut Vec<(Self::State, Self::HeldDeps)>,
+	fn begin_runs(
+		requests: &[(&Self::Params, DirtyState, u64)], _: &Arc<Mutex<Vec<u64>>>, slots: &[Entity], cursor: &mut usize,
+		access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Vec<(Self::State, Self::HeldDeps)>,
 	) {
 		if requests.is_empty() {
 			*cursor += B::SLOT_COUNT;
@@ -1031,7 +920,7 @@ impl<B: QueryBatch> NodeQuery for Before<B> {
 			.map(|&(params, allowed_tick, _)| (params, allowed_tick))
 			.collect();
 		let mut begun = Vec::with_capacity(batch.len());
-		B::begin(&batch, slots, cursor, dyn_params, &mut begun);
+		B::begin(&batch, slots, cursor, access, &mut begun);
 		out.reserve(begun.len());
 		for (state, deps) in begun {
 			out.push((Some(state), deps));
@@ -1061,16 +950,9 @@ impl<B: QueryBatch> NodeQuery for Before<B> {
 		B::take_output(state.take().expect("Before::take_output called after output taken"))
 	}
 
-	fn pump<K: ?Sized + 'static, Out: Eq + Hash + Clone + Send + Sync + 'static>(
-		_: &mut Self::State,
-		_: &mut Self::HeldDeps,
-		_: &Self::Completed,
-		_: &Out,
-		_: &mut Self::Tracker<Out>,
-		slots: &[Entity],
-		cursor: &mut usize,
-		_: &mut DynSystemParams<K>,
-		_: &mut DirtyState,
+	fn pump<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		_: &mut Self::State, _: &mut Self::HeldDeps, _: &Self::Completed, _: &Out, _: &mut Self::Tracker<Out>, slots: &[Entity], cursor: &mut usize,
+		_: &mut SystemParamItem<'_, '_, Self::Access>, _: &mut DirtyState,
 	) {
 		let _ = slots;
 		*cursor += B::SLOT_COUNT;
@@ -1138,18 +1020,14 @@ impl<B: QueryBatch> NodeQuery for Before<B> {
 		B::collect_dirtied(dirtied, tracker, on_entry);
 	}
 
-	fn release_deps<K: ?Sized + 'static>(
-		deps: Vec<Self::HeldDeps>,
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-	) {
-		B::release(deps, slots, cursor, dyn_params);
+	fn release_deps(deps: Vec<Self::HeldDeps>, slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>) {
+		B::release(deps, slots, cursor, access);
 	}
 }
 
 impl<S: QuerySource> NodeQuery for During<S> {
 	const SLOT_COUNT: usize = 1;
+	type Access = S::Access;
 	type Params = ();
 	type Output = DuringQuery<S>;
 	type State = DuringRunState<S>;
@@ -1158,39 +1036,23 @@ impl<S: QuerySource> NodeQuery for During<S> {
 	type Dirtied = FxHashMap<ParamId, DirtiedTick>;
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = SingleDepTracker<ParamId, Out>;
 
-	fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>) {
-		slots.push(S::register_and_spawn_slot::<K>(app));
-	}
+	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) { slots.push(S::register_and_spawn_slot(app)); }
 
-	fn drain_dirtied<K: ?Sized + 'static>(
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-		out: &mut Self::Dirtied,
-	) {
+	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Dirtied) {
 		let slot = slots[*cursor];
 		*cursor += 1;
-		S::drain_dirtied(dyn_params, slot, out);
+		S::drain_dirtied(access, slot, out);
 	}
 
-	fn drain_completed<K: ?Sized + 'static>(
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-		out: &mut Self::Completed,
-	) {
+	fn drain_completed(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Completed) {
 		let slot = slots[*cursor];
 		*cursor += 1;
-		S::drain_completed(dyn_params, slot, out);
+		S::drain_completed(access, slot, out);
 	}
 
-	fn begin_runs<K: ?Sized + 'static>(
-		requests: &[(&Self::Params, DirtyState, u64)],
-		wake_inbox: &Arc<Mutex<Vec<u64>>>,
-		slots: &[Entity],
-		cursor: &mut usize,
-		_: &mut DynSystemParams<K>,
-		out: &mut Vec<(Self::State, Self::HeldDeps)>,
+	fn begin_runs(
+		requests: &[(&Self::Params, DirtyState, u64)], wake_inbox: &Arc<Mutex<Vec<u64>>>, slots: &[Entity], cursor: &mut usize,
+		_: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Vec<(Self::State, Self::HeldDeps)>,
 	) {
 		let _ = slots[*cursor];
 		*cursor += 1;
@@ -1211,16 +1073,9 @@ impl<S: QuerySource> NodeQuery for During<S> {
 		(DuringQuery { shared: state.shared.clone(), default_allowed_tick: allowed_tick }, DirtyState::UpToDate)
 	}
 
-	fn pump<K: ?Sized + 'static, Out: Eq + Hash + Clone + Send + Sync + 'static>(
-		state: &mut Self::State,
-		deps: &mut Self::HeldDeps,
-		completed: &Self::Completed,
-		out_params: &Out,
-		tracker: &mut Self::Tracker<Out>,
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-		run_dirty: &mut DirtyState,
+	fn pump<Out: Eq + Hash + Clone + Send + Sync + 'static>(
+		state: &mut Self::State, deps: &mut Self::HeldDeps, completed: &Self::Completed, out_params: &Out, tracker: &mut Self::Tracker<Out>,
+		slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, run_dirty: &mut DirtyState,
 	) {
 		let slot = slots[*cursor];
 		*cursor += 1;
@@ -1256,7 +1111,7 @@ impl<S: QuerySource> NodeQuery for During<S> {
 			let reqs: SmallVec<[(&S::Params, DirtyState); 8]> = outgoing_buf.iter()
 				.map(|call| (&call.params, call.allowed_tick))
 				.collect();
-			let immediates = S::acquire(dyn_params, slot, &reqs);
+			let immediates = S::acquire(access, slot, &reqs);
 			drop(reqs);
 			for (call, (param_id, immediate)) in outgoing_buf.drain(..).zip(immediates) {
 				deps.push((param_id, call.allowed_tick));
@@ -1378,12 +1233,7 @@ impl<S: QuerySource> NodeQuery for During<S> {
 		tracker.for_each_held_dirtied(dirtied, on_entry);
 	}
 
-	fn release_deps<K: ?Sized + 'static>(
-		deps: Vec<Self::HeldDeps>,
-		slots: &[Entity],
-		cursor: &mut usize,
-		dyn_params: &mut DynSystemParams<K>,
-	) {
+	fn release_deps(deps: Vec<Self::HeldDeps>, slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>) {
 		let slot = slots[*cursor];
 		*cursor += 1;
 		let total: usize = deps.iter().map(|d| d.len()).sum();
@@ -1392,8 +1242,54 @@ impl<S: QuerySource> NodeQuery for During<S> {
 		for vec in &deps {
 			releases.extend_from_slice(vec);
 		}
-		S::release(dyn_params, slot, &releases);
+		S::release(access, slot, &releases);
 	}
+}
+
+// ParamSet permits repeated sources in one query. Nest pairs so the tuple
+// supports all twelve slots even though Bevy has eight ParamSet accessors.
+macro_rules! slot_params {
+	() => { () };
+	($first:ident $(, $rest:ident)*) => { ParamSet<'static, 'static, ($first::Access, slot_params!($($rest),*))> };
+}
+
+macro_rules! slot_access {
+	($set:expr, 0) => {
+		$set.p0()
+	};
+	($set:expr, 1) => {
+		slot_access!($set.p1(), 0)
+	};
+	($set:expr, 2) => {
+		slot_access!($set.p1(), 1)
+	};
+	($set:expr, 3) => {
+		slot_access!($set.p1(), 2)
+	};
+	($set:expr, 4) => {
+		slot_access!($set.p1(), 3)
+	};
+	($set:expr, 5) => {
+		slot_access!($set.p1(), 4)
+	};
+	($set:expr, 6) => {
+		slot_access!($set.p1(), 5)
+	};
+	($set:expr, 7) => {
+		slot_access!($set.p1(), 6)
+	};
+	($set:expr, 8) => {
+		slot_access!($set.p1(), 7)
+	};
+	($set:expr, 9) => {
+		slot_access!($set.p1(), 8)
+	};
+	($set:expr, 10) => {
+		slot_access!($set.p1(), 9)
+	};
+	($set:expr, 11) => {
+		slot_access!($set.p1(), 10)
+	};
 }
 
 macro_rules! impl_node_query_tuple {
@@ -1401,6 +1297,7 @@ macro_rules! impl_node_query_tuple {
 		#[allow(unused_variables, unused_mut, non_snake_case, clippy::unused_unit)]
 		impl<$($query: NodeQuery,)*> NodeQuery for ($($query,)*) {
 			const SLOT_COUNT: usize = 0 $(+ $query::SLOT_COUNT)*;
+			type Access = slot_params!($($query),*);
 			type Params = ($($query::Params,)*);
 			type Output = ($($query::Output,)*);
 			type State = ($($query::State,)*);
@@ -1409,34 +1306,34 @@ macro_rules! impl_node_query_tuple {
 			type Dirtied = ($($query::Dirtied,)*);
 			type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = ($($query::Tracker<Out>,)*);
 
-			fn register_and_spawn_slots<K: ?Sized + 'static>(app: &mut App, slots: &mut Vec<Entity>) {
-				$($query::register_and_spawn_slots::<K>(app, slots);)*
+			fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) {
+				$($query::register_and_spawn_slots(app, slots);)*
 			}
 
-			fn drain_dirtied<K: ?Sized + 'static>(
+			fn drain_dirtied(
 				slots: &[Entity],
 				cursor: &mut usize,
-				dyn_params: &mut DynSystemParams<K>,
+				access: &mut SystemParamItem<'_, '_, Self::Access>,
 				out: &mut Self::Dirtied,
 			) {
-				$($query::drain_dirtied(slots, cursor, dyn_params, &mut out.$index);)*
+				$($query::drain_dirtied(slots, cursor, &mut slot_access!(access, $index), &mut out.$index);)*
 			}
 
-			fn drain_completed<K: ?Sized + 'static>(
+			fn drain_completed(
 				slots: &[Entity],
 				cursor: &mut usize,
-				dyn_params: &mut DynSystemParams<K>,
+				access: &mut SystemParamItem<'_, '_, Self::Access>,
 				out: &mut Self::Completed,
 			) {
-				$($query::drain_completed(slots, cursor, dyn_params, &mut out.$index);)*
+				$($query::drain_completed(slots, cursor, &mut slot_access!(access, $index), &mut out.$index);)*
 			}
 
-			fn begin_runs<K: ?Sized + 'static>(
+			fn begin_runs(
 				requests: &[(&Self::Params, DirtyState, u64)],
 				wake_inbox: &Arc<Mutex<Vec<u64>>>,
 				slots: &[Entity],
 				cursor: &mut usize,
-				dyn_params: &mut DynSystemParams<K>,
+				access: &mut SystemParamItem<'_, '_, Self::Access>,
 				out: &mut Vec<(Self::State, Self::HeldDeps)>,
 			) {
 				if requests.is_empty() {
@@ -1450,7 +1347,7 @@ macro_rules! impl_node_query_tuple {
 				}
 				let ($(mut $query,)*) = ($({
 					let mut tmp = Vec::with_capacity(count);
-					$query::begin_runs(&$query, wake_inbox, slots, cursor, dyn_params, &mut tmp);
+					$query::begin_runs(&$query, wake_inbox, slots, cursor, &mut slot_access!(access, $index), &mut tmp);
 					tmp.into_iter()
 				},)*);
 				out.reserve(count);
@@ -1487,7 +1384,7 @@ macro_rules! impl_node_query_tuple {
 				(output, min_dirty)
 			}
 
-			fn pump<K: ?Sized + 'static, Out: Eq + Hash + Clone + Send + Sync + 'static>(
+			fn pump<Out: Eq + Hash + Clone + Send + Sync + 'static>(
 				state: &mut Self::State,
 				deps: &mut Self::HeldDeps,
 				completed: &Self::Completed,
@@ -1495,10 +1392,10 @@ macro_rules! impl_node_query_tuple {
 				tracker: &mut Self::Tracker<Out>,
 				slots: &[Entity],
 				cursor: &mut usize,
-				dyn_params: &mut DynSystemParams<K>,
+				access: &mut SystemParamItem<'_, '_, Self::Access>,
 				run_dirty: &mut DirtyState,
 			) {
-				$($query::pump(&mut state.$index, &mut deps.$index, &completed.$index, out_params, &mut tracker.$index, slots, cursor, dyn_params, run_dirty);)*
+				$($query::pump(&mut state.$index, &mut deps.$index, &completed.$index, out_params, &mut tracker.$index, slots, cursor, &mut slot_access!(access, $index), run_dirty);)*
 			}
 
 			fn track_waiting<Out: Eq + Hash + Clone + Send + Sync + 'static>(
@@ -1559,11 +1456,11 @@ macro_rules! impl_node_query_tuple {
 				$($query::collect_dirtied(&dirtied.$index, &tracker.$index, on_entry);)*
 			}
 
-			fn release_deps<K: ?Sized + 'static>(
+			fn release_deps(
 				deps: Vec<Self::HeldDeps>,
 				slots: &[Entity],
 				cursor: &mut usize,
-				dyn_params: &mut DynSystemParams<K>,
+				access: &mut SystemParamItem<'_, '_, Self::Access>,
 			) {
 				if deps.is_empty() {
 					*cursor += Self::SLOT_COUNT;
@@ -1573,7 +1470,7 @@ macro_rules! impl_node_query_tuple {
 				for d in deps {
 					$($query.push(d.$index);)*
 				}
-				$($query::release_deps($query, slots, cursor, dyn_params);)*
+				$($query::release_deps($query, slots, cursor, &mut slot_access!(access, $index));)*
 			}
 		}
 	};

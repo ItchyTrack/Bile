@@ -1,38 +1,42 @@
+use crate::{SceneCosts, register_scene_source};
 use bevy::prelude::*;
 use bile_data::{
-	DirtyState, ParamId,
-	simple::api::{self as simple_api, SimpleFulfillerAPI},
-	streaming::{
-		api as streaming_api,
-		gather::{self, ProducingNodeAPI},
-	},
+	DirtyState,
+	ParamId,
+	simple::{api as simple_api, ownership::Transfers},
+	streaming::{api as streaming_api, gather},
 };
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
-use crate::{SceneChildrenData, SceneNodeData, SceneNodeId, SceneNodeRequest, SceneNodes, SceneNodesData, SceneNodesDiff};
 use super::{
 	ChildrenList, LostNode, NodesList, Reader, SceneStore,
 	foreign::{ForeignChildren, ForeignNodes},
 	groups::GroupKey,
 	search::{ListedNodes, Search},
 };
+use crate::{SceneChildrenData, SceneNodeData, SceneNodeId, SceneNodeRequest, SceneNodes, SceneNodesData, SceneNodesDiff};
 
 // ============================ Requests ============================
 
-impl ProducingNodeAPI<SceneNodesData> for SceneStore {
-	fn request(&mut self, requests: &[streaming_api::RequestArgs<SceneNodesData>]) {
+impl SceneStore {
+	fn request_lists(&mut self, requests: &[streaming_api::RequestArgs<SceneNodesData>]) {
 		self.requests_changed = true;
 		for &streaming_api::RequestArgs { stream_id, param_id, params: request, allowed_tick } in requests {
-			let list = self.lists.get_or_insert_with(param_id, || {
-				NodesList { request, allowed_ticks: SmallVec::new(), unanswered: SmallVec::new(), listed: None, must_dirty: false, lost: None }
+			let list = self.lists.get_or_insert_with(param_id, || NodesList {
+				request,
+				allowed_ticks: SmallVec::new(),
+				unanswered: SmallVec::new(),
+				listed: None,
+				must_dirty: false,
+				lost: None,
 			});
 			if !list.allowed_ticks.contains(&allowed_tick) { list.allowed_ticks.push(allowed_tick); }
 			list.unanswered.push(stream_id);
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
+	fn cancel_lists(&mut self, cancels: &[streaming_api::CancelArgs]) {
 		for &streaming_api::CancelArgs { param_id, range } in cancels {
 			let Some(list) = self.lists.get_mut(param_id) else { continue };
 			list.allowed_ticks.retain(|&mut allowed_tick| !range.contains(allowed_tick));
@@ -65,16 +69,8 @@ impl SceneStore {
 	}
 }
 
-impl streaming_api::FulfillerAPI<SceneChildrenData> for SceneStore {
-	fn cost(
-		&self,
-		_: &mut streaming_api::DynFulfillerParams<SceneChildrenData>,
-		requests: &[streaming_api::CostArgs<'_, SceneChildrenData>],
-	) -> SmallVec<[Option<f32>; 4]> {
-		requests.iter().map(|request| self.has(*request.params).then_some(1.0)).collect()
-	}
-
-	fn request(&mut self, _: &mut streaming_api::DynFulfillerParams<SceneChildrenData>, requests: &mut Vec<streaming_api::RequestArgs<SceneChildrenData>>) {
+impl SceneStore {
+	fn request_children(&mut self, requests: &mut Vec<streaming_api::RequestArgs<SceneChildrenData>>) {
 		for streaming_api::RequestArgs { stream_id, param_id, params: id, allowed_tick } in requests.drain(..) {
 			if !self.children_lists.contains(param_id) {
 				let listed = self.children(id);
@@ -88,7 +84,7 @@ impl streaming_api::FulfillerAPI<SceneChildrenData> for SceneStore {
 		}
 	}
 
-	fn cancel(&mut self, _: &mut streaming_api::DynFulfillerParams<SceneChildrenData>, cancels: &[streaming_api::CancelArgs]) {
+	fn cancel_children(&mut self, cancels: &[streaming_api::CancelArgs]) {
 		for &streaming_api::CancelArgs { param_id, range } in cancels {
 			let Some(list) = self.children_lists.get_mut(param_id) else { continue };
 			list.allowed_ticks.retain(|&mut allowed_tick| !range.contains(allowed_tick));
@@ -97,12 +93,8 @@ impl streaming_api::FulfillerAPI<SceneChildrenData> for SceneStore {
 	}
 }
 
-impl SimpleFulfillerAPI<SceneNodeData> for SceneStore {
-	fn cost(&self, requests: &[simple_api::CostArgs<'_, SceneNodeData>]) -> SmallVec<[Option<f32>; 4]> {
-		requests.iter().map(|request| self.has(*request.params).then_some(1.0)).collect()
-	}
-
-	fn request(&mut self, requests: &mut Vec<simple_api::RequestArgs<SceneNodeData>>) {
+impl SceneStore {
+	fn request_nodes(&mut self, requests: &mut Vec<simple_api::RequestArgs<SceneNodeData>>) {
 		for simple_api::RequestArgs { param_id, params: id, allowed_tick } in requests.drain(..) {
 			let reader = self.reader(id, param_id);
 			if !reader.waiting.contains(&allowed_tick) { reader.waiting.push(allowed_tick); }
@@ -110,7 +102,7 @@ impl SimpleFulfillerAPI<SceneNodeData> for SceneStore {
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[simple_api::CancelArgs]) {
+	fn cancel_nodes(&mut self, cancels: &[simple_api::CancelArgs]) {
 		for &simple_api::CancelArgs { param_id, range } in cancels {
 			let Some(&id) = self.readers_by_param.get(param_id) else { continue };
 			let Some(reader) = self.readers.get_mut(&id) else { continue };
@@ -130,7 +122,7 @@ impl SimpleFulfillerAPI<SceneNodeData> for SceneStore {
 pub(super) fn update_lists(
 	store: Single<(&mut SceneStore, &mut ForeignNodes, &mut ForeignChildren)>,
 	scene: SceneNodes,
-	mut dirtier: gather::DataDirtier<SceneNodesData>,
+	mut dirtier: Single<&mut gather::Producer<SceneNodesData>, With<SceneStore>>, tick: Res<bile_data::StateTick>,
 ) {
 	let (mut store, mut foreign, mut children) = store.into_inner();
 	let requests_changed = std::mem::take(&mut store.requests_changed);
@@ -169,15 +161,17 @@ pub(super) fn update_lists(
 	needed.children.extend(store.nodes.keys()); // keeps the requests that the children lists continue
 	(foreign.wanted, children.wanted) = (needed.nodes, needed.children);
 	if diffs.is_empty() { return; }
-	let dirtied_tick = dirtier.dirtied_tick();
-	let dirtied: Vec<_> = diffs.iter()
-		.map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id: *param_id, dirtied_tick, diff: diff.as_ref() })
-		.collect();
-	dirtier.mark_dirty(&dirtied);
+	let dirtied_tick = tick.dirtied_tick();
+	dirtier.dirtied.extend(diffs.into_iter().map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id, dirtied_tick, diff }));
 }
 
-pub(super) fn update_children_lists(mut store: Single<&mut SceneStore>, scene: SceneNodes, mut dirtier: streaming_api::DataDirtier<SceneChildrenData>) {
-	if !store.changed || store.children_lists.is_empty() { return; }
+pub(super) fn update_children_lists(
+	mut store: Single<&mut SceneStore>, scene: SceneNodes, mut dirtier: Single<&mut streaming_api::Fulfiller<SceneChildrenData>, With<SceneStore>>,
+	tick: Res<bile_data::StateTick>,
+) {
+	if !store.changed || store.children_lists.is_empty() {
+		return;
+	}
 	let mut lists = std::mem::take(&mut store.children_lists);
 	let mut diffs: Vec<(ParamId, SceneNodesDiff)> = Vec::new();
 	for (param_id, list) in lists.iter_mut() {
@@ -193,71 +187,103 @@ pub(super) fn update_children_lists(mut store: Single<&mut SceneStore>, scene: S
 	}
 	store.children_lists = lists;
 	if diffs.is_empty() { return; }
-	let dirtied_tick = dirtier.dirtied_tick();
-	let dirtied: Vec<_> = diffs.iter()
-		.map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id: *param_id, dirtied_tick, diff: Some(diff) })
-		.collect();
-	dirtier.mark_dirty(&dirtied);
+	let dirtied_tick = tick.dirtied_tick();
+	dirtier.dirtied.extend(diffs.into_iter().map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id, dirtied_tick, diff: Some(diff) }));
 }
 
-pub(super) fn dirty_nodes(mut store: Single<&mut SceneStore>, mut dirtier: simple_api::DataDirtier<SceneNodeData>) {
+pub(super) fn dirty_nodes(
+	mut store: Single<&mut SceneStore>, mut dirtier: Single<&mut simple_api::Fulfiller<SceneNodeData>, With<SceneStore>>,
+	tick: Res<bile_data::StateTick>,
+) {
 	store.changed = false;
 	if store.diffs.is_empty() { return; }
 	let diffs = std::mem::take(&mut store.diffs);
-	let dirtied_tick = dirtier.dirtied_tick();
-	let dirtied: Vec<_> = diffs.iter()
-		.filter_map(|(id, diff)| Some(simple_api::DirtyDataArgs { param_id: store.readers.get(id)?.param_id, dirtied_tick, diff: diff.as_ref() }))
-		.collect();
-	if !dirtied.is_empty() { dirtier.mark_dirty(&dirtied); }
+	let dirtied_tick = tick.dirtied_tick();
+	dirtier.dirtied.extend(diffs.iter()
+		.filter_map(|(id, diff)| Some(simple_api::DirtyDataArgs { param_id: store.readers.get(id)?.param_id, dirtied_tick, diff: *diff })));
 }
 
 // ============================ Passing ============================
 
-pub(super) fn pass_lists(store: Single<(Entity, &mut SceneStore)>, mut passer: gather::DataPasser<SceneNodesData>) {
-	let (entity, mut store) = store.into_inner();
-	let mut pushes = Vec::new();
-	let mut finishes = Vec::new();
+pub(super) fn pass_lists(mut store: Single<&mut SceneStore>, mut passer: Single<&mut gather::Producer<SceneNodesData>, With<SceneStore>>) {
+	let store = &mut **store;
 	for (_, NodesList { unanswered, listed, lost, .. }) in store.lists.iter_mut() {
 		let Some(listed) = listed else { continue };
 		let lost = lost.take();
 		for stream_id in unanswered.drain(..) {
-			pushes.extend(lost.map(|(data, dirty_state)| streaming_api::StoragePushArgs { stream_id, dirty_state, data }));
-			pushes.extend(listed.keys().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: DirtyState::UpToDate, data }));
-			finishes.push(stream_id);
+			passer.pushes.extend(lost.map(|(data, dirty_state)| streaming_api::StoragePushArgs { stream_id, dirty_state, data }));
+			passer.pushes.extend(listed.keys().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: DirtyState::UpToDate, data }));
+			passer.finishes.push(stream_id);
 		}
 	}
-	if finishes.is_empty() { return; }
-	passer.push(entity, &mut pushes);
-	passer.finish(entity, &finishes);
 }
 
-pub(super) fn pass_children_lists(mut store: Single<&mut SceneStore>, mut passer: streaming_api::DataPasser<SceneChildrenData>) {
-	let mut pushes = Vec::new();
-	let mut finishes = Vec::new();
+pub(super) fn pass_children_lists(
+	mut store: Single<&mut SceneStore>, mut passer: Single<&mut streaming_api::Fulfiller<SceneChildrenData>, With<SceneStore>>,
+) {
 	for (_, ChildrenList { unanswered, listed, dirty_state, .. }) in store.children_lists.iter_mut() {
 		for stream_id in unanswered.drain(..) {
-			pushes.extend(listed.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: *dirty_state, data }));
-			finishes.push(stream_id);
+			passer.pushes.extend(listed.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: *dirty_state, data }));
+			passer.finishes.push(stream_id);
 		}
 	}
-	if finishes.is_empty() { return; }
-	passer.push(&mut pushes);
-	passer.finish(&finishes);
 }
 
-pub(super) fn pass_nodes(store: Single<(Entity, &mut SceneStore)>, mut passer: simple_api::DataPasser<SceneNodeData>) {
-	let (entity, mut store) = store.into_inner();
+pub(super) fn pass_nodes(mut store: Single<&mut SceneStore>, mut passer: Single<&mut simple_api::Fulfiller<SceneNodeData>, With<SceneStore>>) {
+	let store = &mut **store;
 	let SceneStore { waiting, awaited, lost, .. } = &mut *store;
-	let mut passes: Vec<_> = lost.extract_if(.., |node| node.awaited.is_none())
-		.map(|LostNode { param_id, entry, dirty_state, .. }| simple_api::StoragePassDataArgs { param_id, dirty_state, data: entry })
-		.collect();
+	passer.passes.extend(
+		lost.extract_if(.., |node| node.awaited.is_none()).map(|LostNode { param_id, entry, dirty_state, .. }| simple_api::StoragePassDataArgs {
+			param_id,
+			dirty_state,
+			data: entry,
+		}),
+	);
 	let ready: Vec<SceneNodeId> = waiting.extract_if(|id| !awaited.contains_key(id)).collect();
 	for id in ready {
 		let data = store.entry(id);
 		let Some(reader) = store.readers.get_mut(&id) else { continue };
 		reader.waiting.clear();
 		reader.used = true;
-		passes.push(simple_api::StoragePassDataArgs { param_id: reader.param_id, dirty_state: DirtyState::UpToDate, data });
+		passer.passes.push(simple_api::StoragePassDataArgs { param_id: reader.param_id, dirty_state: DirtyState::UpToDate, data });
 	}
-	if !passes.is_empty() { passer.pass_data(entity, &mut passes); }
+}
+
+impl SceneStore {
+	pub(super) fn register(app: &mut App) { register_scene_source::<Self, _, _, _>(app, Self::cost, Self::handle, Self::transfer); }
+
+	fn cost(mut costs: SceneCosts<Self>) { costs.bid(Self::has); }
+
+	fn handle(
+		sources: Query<(
+			&mut Self,
+			&mut gather::Producer<SceneNodesData>,
+			&mut streaming_api::Fulfiller<SceneChildrenData>,
+			&mut simple_api::Fulfiller<SceneNodeData>,
+		)>,
+	) {
+		for (mut source, mut lists, mut children, mut nodes) in sources {
+			source.cancel_lists(&lists.cancels);
+			lists.cancels.clear();
+			if !lists.requests.is_empty() {
+				source.request_lists(&lists.requests);
+				lists.requests.clear();
+			}
+			source.cancel_children(&children.cancels);
+			children.cancels.clear();
+			source.request_children(&mut children.requests);
+			source.cancel_nodes(&nodes.cancels);
+			nodes.cancels.clear();
+			source.request_nodes(&mut nodes.requests);
+		}
+	}
+
+	fn transfer(
+		sources: Query<(&mut Self, &mut Transfers<SceneNodeData>, &mut simple_api::Fulfiller<SceneNodeData>)>, pending: Res<bile_data::Pending>,
+		mut allocator: ResMut<crate::SceneNodeAllocator>,
+	) {
+		for (mut source, mut changes, mut output) in sources {
+			changes.apply(&mut output, &pending, |lost, tick| source.lose_ownership(&mut allocator, lost, tick));
+		}
+	}
 }

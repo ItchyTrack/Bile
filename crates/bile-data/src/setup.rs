@@ -1,7 +1,9 @@
-use std::hash::Hash;
+use std::{
+	hash::Hash,
+	sync::atomic::{AtomicBool, Ordering},
+};
 
 use bevy::{app::MainScheduleOrder, ecs::schedule::ScheduleLabel, prelude::*};
-
 
 /// The [`Resource`] responsible for storing which tick Bile is currently at.
 ///
@@ -13,24 +15,16 @@ pub struct StateTick {
 
 impl StateTick {
 	/// Gets the current tick.
-	pub fn current_tick(&self) -> u64 {
-		self.current_tick
-	}
+	pub fn current_tick(&self) -> u64 { self.current_tick }
 
 	/// Gets the [`DirtiedTick`] for data that was dirtied this current tick.
-	pub fn dirtied_tick(&self) -> DirtiedTick {
-		DirtiedTick(self.current_tick)
-	}
+	pub fn dirtied_tick(&self) -> DirtiedTick { DirtiedTick(self.current_tick) }
 
 	/// Gets the [`DirtiedTick`] for data that was last clean this current tick.
-	pub fn currently_clean_dirtied_tick(&self) -> DirtiedTick {
-		DirtiedTick::from_last_clean_tick(self.current_tick)
-	}
+	pub fn currently_clean_dirtied_tick(&self) -> DirtiedTick { DirtiedTick::from_last_clean_tick(self.current_tick) }
 }
 
-fn update_state_tick(mut state_tick: ResMut<StateTick>) {
-	state_tick.current_tick += 1;
-}
+fn update_state_tick(mut state_tick: ResMut<StateTick>) { state_tick.current_tick += 1; }
 
 /// Stored on which tick data was changed/dirtied.
 ///
@@ -55,7 +49,7 @@ impl DirtiedTick {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum DirtyState {
 	UpToDate,
-	Dirty(DirtiedTick)
+	Dirty(DirtiedTick),
 }
 
 impl DirtyState {
@@ -98,9 +92,7 @@ impl PartialOrd<DirtiedTick> for DirtyState {
 }
 
 impl PartialOrd for DirtyState {
-	fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-		Some(self.cmp(other))
-	}
+	fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
 }
 
 impl Ord for DirtyState {
@@ -129,6 +121,7 @@ pub struct BileDataSchedule;
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BileDataSystemSet {
 	PropagateDirty,
+	TakeOwnership,
 	Cancel,
 	Request,
 	PassData,
@@ -136,28 +129,67 @@ pub enum BileDataSystemSet {
 	UpdateStateTick,
 }
 
+/// Systems that exchange queued work run until every storage is idle.
+/// Tasks that are still computing do not keep a tick open.
+#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Exchange;
+
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExchangeSet {
+	Receive,
+	Cost,
+	Dispatch,
+	Handle,
+	Transfer,
+	Propagate,
+	Compute,
+}
+
+#[derive(Resource, Default)]
+pub struct Pending(AtomicBool);
+
+impl Pending {
+	pub(crate) fn active(&self) -> bool { self.0.load(Ordering::Relaxed) }
+
+	/// Run another round after all systems in this round have finished.
+	pub fn wake(&self) { self.0.store(true, Ordering::Relaxed); }
+}
+
+/// Flush the columns without advancing the state tick.
+pub fn flush(world: &mut World) {
+	loop {
+		let _zone = tracy_client::span!("bile_data::exchange");
+		world.run_schedule(Exchange);
+		if !world.resource::<Pending>().0.swap(false, Ordering::Relaxed) {
+			break;
+		}
+	}
+}
+
 pub struct BileDataDefaultPlugin;
 
 impl Plugin for BileDataDefaultPlugin {
 	fn build(&self, app: &mut App) {
-		app.init_schedule(BileDataSchedule);
-		app.world_mut()
-			.resource_mut::<MainScheduleOrder>()
-			.insert_after(Update, BileDataSchedule);
-
-		app.configure_sets(
-			BileDataSchedule,
-			(
-				BileDataSystemSet::PropagateDirty,
-				BileDataSystemSet::Cancel,
-				BileDataSystemSet::Request,
-				BileDataSystemSet::PassData,
-				BileDataSystemSet::Store,
-				BileDataSystemSet::UpdateStateTick,
-			).chain(),
-		);
-
-		app.init_resource::<StateTick>();
-		app.add_systems(BileDataSchedule, update_state_tick.in_set(BileDataSystemSet::UpdateStateTick));
+		use BileDataSystemSet::*;
+		use ExchangeSet::*;
+		app.init_resource::<StateTick>()
+			.init_resource::<Pending>()
+			.init_schedule(Exchange)
+			.configure_sets(Exchange, (Receive, Cost, Dispatch, Handle, Transfer, Propagate, Compute).chain())
+			.init_schedule(BileDataSchedule)
+			.configure_sets(BileDataSchedule, (PropagateDirty, TakeOwnership, Cancel, Request, PassData, Store, UpdateStateTick).chain())
+			.add_systems(
+				BileDataSchedule,
+				(
+					flush.before(PropagateDirty),
+					flush.after(PropagateDirty).before(TakeOwnership),
+					flush.after(TakeOwnership).before(Cancel),
+					flush.after(Cancel).before(Request),
+					flush.after(Request).before(PassData),
+					flush.after(PassData).before(Store),
+					update_state_tick.in_set(UpdateStateTick),
+				),
+			);
+		app.world_mut().resource_mut::<MainScheduleOrder>().insert_after(Update, BileDataSchedule);
 	}
 }

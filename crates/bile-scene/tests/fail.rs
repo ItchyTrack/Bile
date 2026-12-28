@@ -1,20 +1,26 @@
 //! What happens when a fulfiller can not provide data anymore, in each of the storages.
 
-use bevy::{ecs::system::RunSystemOnce, prelude::*};
-use bevy_trait_query::RegisterExt;
+use bevy::prelude::*;
 use bile_components::{AddComponentData, ComponentData, WantCommands};
 use bile_data::{
-	ArenaId, BileDataPlugin, DataType, DirtyState, ParamId, StateTick, cancel_range::CancelRange, setup::DirtiedTick, simple::{
-		api::{
-			CancelArgs, CostArgs, DataDirtier, DataFailer, DataPasser, DirtyDataArgs, FailArgs, FulfillerAPI, PassDataArgs, RequestArgs, Requester,
-			RequesterAPI, SimpleFulfillerAPI, SimpleRequesterAPI, StoragePassDataArgs, StorageRequestArgs,
-		},
-		diff::{self, BileRegisterDiff, DiffApplyArgs, DiffApplyingNode, StorageDiffPassDataArgs},
-		storage::BileAddSimpleStorage,
+	ArenaId,
+	BileDataPlugin,
+	DataType,
+	DirtyState,
+	Exchange,
+	ExchangeSet,
+	ParamId,
+	StateTick,
+	cancel_range::CancelRange,
+	flush,
+	setup::DirtiedTick,
+	simple::{
+		api::{self, CancelArgs, DirtyDataArgs, FailArgs, Fulfiller, Requests, StoragePassDataArgs, StorageRequestArgs},
+		diff::{self, StorageDiffPassDataArgs},
+		storage::{BileAddSimpleStorage, Costs},
 	},
 };
 use bile_scene::{SceneLoaderPlugin, SceneNodeData, SceneNodeId};
-use smallvec::SmallVec;
 
 const UP_TO_DATE: DirtyState = DirtyState::UpToDate;
 const BEFORE: DirtyState = DirtyState::Dirty(DirtiedTick(5));
@@ -29,15 +35,28 @@ struct Source {
 	canceled: usize,
 }
 
-impl<DT: DataType> SimpleFulfillerAPI<DT> for Source {
-	fn cost(&self, requests: &[CostArgs<'_, DT>]) -> SmallVec<[Option<f32>; 4]> {
-		requests.iter().map(|request| self.cost.filter(|_| request.allowed_tick <= self.newest)).collect()
+// Each fixture uses a single parameter. Record the storage ID when it is priced.
+#[derive(Resource, Default)]
+struct Priced(Option<ParamId>);
+
+fn cost<DT: DataType>(costs: Res<Costs<DT>>, mut priced: ResMut<Priced>, nodes: Query<(&Source, &mut Fulfiller<DT>)>) {
+	if let Some(request) = costs.requests.last() {
+		priced.0 = Some(request.param_id);
 	}
-	fn request(&mut self, requests: &mut Vec<RequestArgs<DT>>) {
-		self.param_id = requests.last().map(|request| request.param_id);
-		self.requested.extend(requests.drain(..).map(|request| request.allowed_tick));
+	for (source, mut node) in nodes {
+		node.costs.extend(costs.requests.iter().map(|request| source.cost.filter(|_| request.allowed_tick <= source.newest)));
 	}
-	fn cancel(&mut self, cancels: &[CancelArgs]) { self.canceled += cancels.len(); }
+}
+
+fn handle<DT: DataType>(nodes: Query<(&mut Source, &mut Fulfiller<DT>)>) {
+	for (mut source, mut node) in nodes {
+		source.canceled += node.cancels.len();
+		node.cancels.clear();
+		for request in node.requests.drain(..) {
+			source.param_id = Some(request.param_id);
+			source.requested.push(request.allowed_tick);
+		}
+	}
 }
 
 #[derive(Component, Default)]
@@ -47,10 +66,10 @@ struct Reader {
 	failed: Vec<Option<DirtiedTick>>,
 }
 
-impl<DT: DataType> SimpleRequesterAPI<DT> for Reader {
-	fn pass_data(&mut self, passed: &[PassDataArgs<'_, DT>]) { self.passed.extend(passed.iter().map(|passed| passed.dirty_state)); }
-	fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<'_, DT>]) { self.dirtied.extend(dirtied.iter().map(|dirtied| dirtied.dirtied_tick)); }
-	fn fail(&mut self, fails: &[FailArgs]) { self.failed.extend(fails.iter().map(|fail| fail.oldest)); }
+fn receive<DT: DataType>(reader: &mut Reader, replies: &mut api::Replies<DT>) {
+	reader.passed.extend(replies.passed.drain(..).map(|passed| passed.dirty_state));
+	reader.dirtied.extend(replies.dirtied.drain(..).map(|dirtied| dirtied.dirtied_tick));
+	reader.failed.extend(replies.failed.drain(..).map(|fail| fail.oldest));
 }
 
 /// Applies diffs when nothing else provides the data.
@@ -60,10 +79,15 @@ struct Applier {
 	last_applied_ticks: Vec<DirtiedTick>,
 }
 
-impl<DT: DataType> DiffApplyingNode<DT> for Applier {
-	fn diff_cost(&self, requests: &[diff::CostArgs<'_, DT>]) -> SmallVec<[Option<f32>; 4]> { requests.iter().map(|_| (!self.busy).then_some(10.0)).collect() }
-	fn apply(&mut self, requests: &mut Vec<DiffApplyArgs<DT>>) {
-		self.last_applied_ticks.extend(requests.drain(..).map(|request| request.last_applied_tick));
+fn diff_cost<DT: DataType>(costs: Res<Costs<DT>>, nodes: Query<(&Applier, &mut diff::Applier<DT>)>) {
+	for (applier, mut node) in nodes {
+		node.costs.resize(costs.diffs.len(), (!applier.busy).then_some(10.0));
+	}
+}
+
+fn apply<DT: DataType>(nodes: Query<(&mut Applier, &mut diff::Applier<DT>)>) {
+	for (mut applier, mut node) in nodes {
+		applier.last_applied_ticks.extend(node.requests.drain(..).map(|request| request.last_applied_tick));
 	}
 }
 
@@ -80,46 +104,67 @@ impl<DT: DataType<Data: Default>> Test<DT> {
 		let mut app = App::new();
 		app.add_plugins(MinimalPlugins);
 		add_storage(&mut app);
-		app.register_component_as::<dyn FulfillerAPI<DT>, Source>().register_component_as::<dyn RequesterAPI<DT>, Reader>();
-		for _ in 0..10 { app.update(); }
-		let [first, second] = [1.0, 2.0].map(|cost| app.world_mut().spawn(Source { cost: Some(cost), newest: UP_TO_DATE, requested: Vec::new(), param_id: None, canceled: 0 }).id());
+		api::add_requester(&mut app, receive::<DT>);
+		app.init_resource::<Priced>()
+			.register_required_components::<Source, Fulfiller<DT>>()
+			.register_required_components::<Applier, diff::Applier<DT>>()
+			.add_systems(
+				Exchange,
+				(
+					cost::<DT>.in_set(ExchangeSet::Cost),
+					diff_cost::<DT>.in_set(ExchangeSet::Cost),
+					handle::<DT>.in_set(ExchangeSet::Handle),
+					apply::<DT>.in_set(ExchangeSet::Handle),
+				),
+			);
+		for _ in 0..10 {
+			app.update();
+		}
+		let [first, second] = [1.0, 2.0].map(|cost| {
+			app.world_mut().spawn(Source { cost: Some(cost), newest: UP_TO_DATE, requested: Vec::new(), param_id: None, canceled: 0 }).id()
+		});
 		Self { app, params, param_id: None, first, second }
 	}
 
 	fn request(&mut self, reader: Option<Entity>, allowed_tick: DirtyState) -> Entity {
 		let reader = reader.unwrap_or_else(|| self.app.world_mut().spawn(Reader::default()).id());
-		let params = self.params.clone();
-		let param_id = self.app.world_mut().run_system_once(move |mut requester: Requester<DT>| {
-			requester.request(reader, &[StorageRequestArgs { params: &params, allowed_tick }])[0].0
-		}).unwrap();
-		self.param_id = Some(param_id);
+		let world = self.app.world_mut();
+		world.get_mut::<Requests<DT>>(reader).unwrap().request(StorageRequestArgs { params: &self.params, allowed_tick });
+		flush(world);
+		self.param_id = world.resource::<Priced>().0;
 		reader
 	}
 
 	fn pass(&mut self, source: Entity, dirty_state: DirtyState) {
 		let param_id = self.param_id.unwrap();
-		self.app.world_mut().run_system_once(move |mut passer: DataPasser<DT>| {
-			passer.pass_data(source, &mut vec![StoragePassDataArgs { param_id, dirty_state, data: default() }]);
-		}).unwrap();
+		let world = self.app.world_mut();
+		world.get_mut::<Fulfiller<DT>>(source).unwrap().passes.push(StoragePassDataArgs { param_id, dirty_state, data: default() });
+		flush(world);
 	}
 
 	fn dirty(&mut self, dirtied_tick: DirtiedTick, diff: Option<DT::Diff>) {
 		let param_id = self.param_id.unwrap();
-		self.app.world_mut().run_system_once(move |mut dirtier: DataDirtier<DT>| {
-			dirtier.mark_dirty(&[DirtyDataArgs { param_id, dirtied_tick, diff: diff.as_ref() }]);
-		}).unwrap();
+		let world = self.app.world_mut();
+		world.get_mut::<Fulfiller<DT>>(self.first).unwrap().dirtied.push(DirtyDataArgs { param_id, dirtied_tick, diff });
+		flush(world);
 	}
 
 	fn pass_diffs(&mut self, last_applied_tick: DirtiedTick) {
 		let param_id = self.param_id.unwrap();
-		self.app.world_mut().run_system_once(move |mut passer: diff::DataPasser<DT>| {
-			passer.pass_data(&mut vec![StorageDiffPassDataArgs { param_id, last_applied_tick, data: default() }]);
-		}).unwrap();
+		let world = self.app.world_mut();
+		world.query::<&mut diff::Applier<DT>>().single_mut(world).unwrap().passes.push(StorageDiffPassDataArgs {
+			param_id,
+			last_applied_tick,
+			data: default(),
+		});
+		flush(world);
 	}
 
 	fn fail(&mut self, source: Entity, oldest: Option<DirtiedTick>) {
 		let param_id = self.param_id.unwrap();
-		self.app.world_mut().run_system_once(move |mut failer: DataFailer<DT>| failer.fail(source, &[FailArgs { param_id, oldest }])).unwrap();
+		let world = self.app.world_mut();
+		world.get_mut::<Fulfiller<DT>>(source).unwrap().fails.push(FailArgs { param_id, oldest });
+		flush(world);
 	}
 
 	fn set_cost(&mut self, source: Entity, cost: Option<f32>) { self.app.world_mut().get_mut::<Source>(source).unwrap().cost = cost; }
@@ -163,12 +208,13 @@ fn passed_data_gets_dirty<DT: DataType<Data: Default>>(mut test: Test<DT>) {
 	assert_eq!((&test.reader(reader).dirtied[..], test.source(second).requested.len()), (&[DirtiedTick(5)][..], 0));
 	test.set_cost(first, None);
 	test.request(Some(reader), BEFORE);
+	assert_eq!(test.reader(reader).passed, [UP_TO_DATE, BEFORE]); // cached data goes through the same reply column
 	assert_eq!(test.source(second).requested.len(), 0); // what was passed is still from before
 	test.request(Some(reader), UP_TO_DATE);
 	assert_eq!(test.source(second).requested, [UP_TO_DATE]);
 	test.pass(second, UP_TO_DATE);
 	test.fail(first, None); // is not where the data is from
-	assert_eq!((&test.reader(reader).dirtied[..], &test.reader(reader).passed[..]), (&[DirtiedTick(5)][..], &[UP_TO_DATE; 2][..]));
+	assert_eq!((&test.reader(reader).dirtied[..], &test.reader(reader).passed[..]), (&[DirtiedTick(5)][..], &[UP_TO_DATE, BEFORE, UP_TO_DATE][..]));
 	let tick = test.app.world().resource::<StateTick>().dirtied_tick();
 	test.fail(second, None);
 	assert_eq!(test.reader(reader).dirtied, [DirtiedTick(5), tick]);
@@ -255,9 +301,13 @@ fn the_earliest_failure_counts<DT: DataType<Data: Default>>(mut test: Test<DT>) 
 	test.request(Some(reader), UP_TO_DATE);
 	let param_id = test.param_id.unwrap();
 	let fail = |test: &mut Test<DT>| {
-		test.app.world_mut().run_system_once(move |mut failer: DataFailer<DT>| {
-			failer.fail(first, &[Some(DirtiedTick(8)), Some(DirtiedTick(5))].map(|oldest| FailArgs { param_id, oldest }));
-		}).unwrap();
+		let world = test.app.world_mut();
+		world
+			.get_mut::<Fulfiller<DT>>(first)
+			.unwrap()
+			.fails
+			.extend([Some(DirtiedTick(8)), Some(DirtiedTick(5))].map(|oldest| FailArgs { param_id, oldest }));
+		flush(world);
 	};
 	fail(&mut test);
 	assert_eq!(test.source(second).requested, [UP_TO_DATE]); // only once
@@ -325,7 +375,7 @@ fn data_stays_when_there_is_no_newer<DT: DataType<Data: Default>>(mut test: Test
 	test.set_cost(second, None);
 	let reader = test.request(None, UP_TO_DATE);
 	test.pass(first, UP_TO_DATE);
-	test.dirty(5, None);
+	test.dirty(DirtiedTick(5), None);
 	test.request(Some(reader), UP_TO_DATE);
 	test.fail(first, None);
 	assert_eq!(test.reader(reader).failed, [None]);
@@ -339,7 +389,7 @@ fn requesters_fail_when_nothing_else_has_the_data<DT: DataType<Data: Default>>(m
 	let reader = test.request(None, BEFORE);
 	test.request(Some(reader), UP_TO_DATE);
 	let older = test.request(None, BEFORE);
-	test.fail(first, Some(5));
+	test.fail(first, Some(DirtiedTick(5)));
 	assert_eq!((&test.reader(reader).failed[..], test.reader(older).failed.len()), (&[Some(DirtiedTick(5))][..], 0));
 	test.pass(first, BEFORE);
 	assert_eq!([reader, older].map(|reader| test.reader(reader).passed.len()), [1, 1]);
@@ -379,12 +429,12 @@ fn diffs_are_applied_after_the_source_failed<DT: DataType<Data: Default, Diff = 
 	test.set_cost(test.second, None);
 	test.request(None, UP_TO_DATE);
 	test.pass(test.first, UP_TO_DATE);
-	test.dirty(4, Some(()));
+	test.dirty(DirtiedTick(4), Some(()));
 	let [older, newer] = [BEFORE, UP_TO_DATE].map(|allowed_tick| test.request(None, allowed_tick));
 	test.fail(test.first, None);
 	assert_eq!((test.reader(older).failed.len(), &test.reader(newer).failed[..]), (0, &[None][..]));
 	assert_eq!(test.app.world().get::<Applier>(applier).unwrap().last_applied_ticks, [DirtiedTick(4)]);
-	test.pass_diffs(4);
+	test.pass_diffs(DirtiedTick(4));
 	assert_eq!([older, newer].map(|reader| test.reader(reader).passed.len()), [1, 0]);
 }
 
@@ -394,7 +444,6 @@ fn applied_diffs_do_not_fail<DT: DataType<Data: Default, Diff = ()>>(mut test: T
 	let applier = test.app.world_mut().spawn(Applier::default()).id();
 	test.request(None, UP_TO_DATE);
 	test.pass(first, UP_TO_DATE);
-	let param_id = test.param_id.unwrap();
 	test.dirty(DirtiedTick(4), Some(()));
 	test.set_cost(first, None);
 	let older = test.request(None, BEFORE);
@@ -403,10 +452,12 @@ fn applied_diffs_do_not_fail<DT: DataType<Data: Default, Diff = ()>>(mut test: T
 	test.app.world_mut().get_mut::<Applier>(applier).unwrap().busy = true;
 	test.fail(second, None);
 	assert_eq!([older, newer].map(|reader| test.reader(reader).failed.len()), [0, 0]);
-	test.app.world_mut().run_system_once(move |mut requester: Requester<DT>| {
-		requester.cancel(newer, &[CancelArgs { param_id, range: CancelRange::ALL }]);
-	}).unwrap();
-	test.pass_diffs(4);
+	let world = test.app.world_mut();
+	let mut requests = world.get_mut::<Requests<DT>>(newer).unwrap();
+	let param_id = requests.id(&test.params).unwrap();
+	requests.cancel(&[CancelArgs { param_id, range: CancelRange::ALL }]);
+	flush(world);
+	test.pass_diffs(DirtiedTick(4));
 	assert_eq!([older, newer].map(|reader| test.reader(reader).passed.len()), [1, 0]);
 }
 
@@ -416,14 +467,16 @@ fn applied_diffs_that_are_not_enough_fail<DT: DataType<Data: Default, Diff = ()>
 	let applier = test.app.world_mut().spawn(Applier::default()).id();
 	test.request(None, UP_TO_DATE);
 	test.pass(first, UP_TO_DATE);
-	test.dirty(4, Some(()));
+	test.dirty(DirtiedTick(4), Some(()));
 	test.set_cost(first, None);
 	test.set_cost(second, None);
 	test.request(None, applied_for);
-	assert_eq!(test.app.world().get::<Applier>(applier).unwrap().last_applied_ticks, [4]);
-	if let Some(dirtied_tick) = dirtied { test.dirty(dirtied_tick, None); }
+	assert_eq!(test.app.world().get::<Applier>(applier).unwrap().last_applied_ticks, [DirtiedTick(4)]);
+	if let Some(dirtied_tick) = dirtied {
+		test.dirty(DirtiedTick(dirtied_tick), None);
+	}
 	test.set_cost(second, Some(1.0));
-	let reader = test.request(None, DirtyState::Dirty { tick: 7 });
+	let reader = test.request(None, DirtyState::Dirty(DirtiedTick(7)));
 	test.app.world_mut().get_mut::<Applier>(applier).unwrap().busy = true;
 	test.fail(second, None);
 	assert_eq!(test.reader(reader).failed, [None]);
@@ -435,14 +488,14 @@ fn diffs_are_applied_to_data_that_failed<DT: DataType<Data: Default, Diff = ()>>
 	let applier = test.app.world_mut().spawn(Applier::default()).id();
 	test.request(None, UP_TO_DATE);
 	test.pass(first, UP_TO_DATE);
-	test.dirty(4, Some(()));
+	test.dirty(DirtiedTick(4), Some(()));
 	test.set_cost(first, None);
 	test.set_cost(second, None);
 	let [older, newer] = [BEFORE, UP_TO_DATE].map(|allowed_tick| test.request(None, allowed_tick));
 	test.app.world_mut().get_mut::<Applier>(applier).unwrap().busy = true;
 	test.fail(first, None);
 	assert_eq!((test.reader(older).failed.len(), &test.reader(newer).failed[..]), (0, &[None][..]));
-	test.pass_diffs(4);
+	test.pass_diffs(DirtiedTick(4));
 	assert_eq!([older, newer].map(|reader| test.reader(reader).passed.len()), [1, 0]);
 	assert!(test.reader(older).passed[0] >= BEFORE);
 }
@@ -454,14 +507,14 @@ fn applied_diffs_are_not_newer_than_the_failure<DT: DataType<Data: Default, Diff
 	test.set_cost(test.second, None);
 	let reader = test.request(None, UP_TO_DATE);
 	test.pass(first, UP_TO_DATE);
-	test.dirty(4, Some(()));
+	test.dirty(DirtiedTick(4), Some(()));
 	test.set_cost(first, None);
 	test.request(Some(reader), BEFORE);
-	test.dirty(8, later);
+	test.dirty(DirtiedTick(8), later);
 	test.set_cost(first, Some(1.0));
-	let newer = test.request(None, DirtyState::Dirty { tick: 7 });
-	test.fail(first, Some(5));
-	test.pass_diffs(4);
+	let newer = test.request(None, DirtyState::Dirty(DirtiedTick(7)));
+	test.fail(first, Some(DirtiedTick(5)));
+	test.pass_diffs(DirtiedTick(4));
 	assert_eq!((&test.reader(reader).passed[1..], test.reader(newer).passed.len()), (&[BEFORE][..], 0));
 }
 
@@ -471,11 +524,13 @@ fn diffs_do_not_hide_what_has_no_diff<DT: DataType<Data: Default, Diff = ()>>(mu
 	let applier = test.app.world_mut().spawn(Applier::default()).id();
 	test.request(None, UP_TO_DATE);
 	test.pass(first, UP_TO_DATE);
-	for dirtied_tick in dirtied { test.dirty(dirtied_tick, None); }
+	for dirtied_tick in dirtied {
+		test.dirty(DirtiedTick(dirtied_tick), None);
+	}
 	test.set_cost(first, None);
-	let newer = DirtyState::Dirty { tick: 8 };
+	let newer = DirtyState::Dirty(DirtiedTick(8));
 	test.request(None, newer);
-	test.dirty(8, Some(()));
+	test.dirty(DirtiedTick(8), Some(()));
 	test.pass(second, newer);
 	test.set_cost(second, Some(20.0)); // more than the diffs
 	test.request(None, UP_TO_DATE);
@@ -489,7 +544,7 @@ fn diffs_are_not_applied_to_data_that_was_passed_dirty<DT: DataType<Data: Defaul
 	let applier = test.app.world_mut().spawn(Applier::default()).id();
 	test.request(None, BEFORE);
 	test.pass(first, BEFORE);
-	test.dirty(8, Some(()));
+	test.dirty(DirtiedTick(8), Some(()));
 	test.set_cost(first, None);
 	test.set_cost(second, Some(20.0)); // more than the diffs
 	test.request(None, UP_TO_DATE);
@@ -503,8 +558,8 @@ fn data_can_be_passed_after_a_late_diff<DT: DataType<Data: Default, Diff = ()>>(
 	let reader = test.request(None, UP_TO_DATE);
 	test.pass(first, UP_TO_DATE);
 	test.set_cost(first, None);
-	test.fail(first, Some(5));
-	test.dirty(4, Some(()));
+	test.fail(first, Some(DirtiedTick(5)));
+	test.dirty(DirtiedTick(4), Some(()));
 	test.request(Some(reader), BEFORE);
 	test.pass(second, BEFORE);
 	assert_eq!(test.reader(reader).passed, [UP_TO_DATE, BEFORE]);
@@ -512,18 +567,24 @@ fn data_can_be_passed_after_a_late_diff<DT: DataType<Data: Default, Diff = ()>>(
 
 #[test]
 fn applied_diffs_do_not_fail_in_the_simple_storage() {
-	applied_diffs_do_not_fail(Test::<Number>::new(1, |app| { app.add_plugins(BileDataPlugin).add_simple_storage::<Number>().register_diff_applier::<Number, Applier>(); }));
+	applied_diffs_do_not_fail(Test::<Number>::new(1, |app| {
+		app.add_plugins(BileDataPlugin).add_simple_storage::<Number>();
+	}));
 }
 
 #[test]
 fn applied_diffs_do_not_fail_in_the_component_storage() {
-	applied_diffs_do_not_fail(Test::<Name>::new(1, |app| { app.add_plugins(BileDataPlugin).add_component_data::<Name>().register_diff_applier::<Name, Applier>(); }));
+	applied_diffs_do_not_fail(Test::<Name>::new(1, |app| {
+		app.add_plugins(BileDataPlugin).add_component_data::<Name>();
+	}));
 }
 
 #[test]
 fn applied_diffs_that_are_not_enough_fail_in_the_simple_storage() {
 	for (applied_for, dirtied) in [(BEFORE, None), (UP_TO_DATE, Some(6))] {
-		let test = Test::<Number>::new(1, |app| { app.add_plugins(BileDataPlugin).add_simple_storage::<Number>().register_diff_applier::<Number, Applier>(); });
+		let test = Test::<Number>::new(1, |app| {
+			app.add_plugins(BileDataPlugin).add_simple_storage::<Number>();
+		});
 		applied_diffs_that_are_not_enough_fail(test, applied_for, dirtied);
 	}
 }
@@ -531,7 +592,9 @@ fn applied_diffs_that_are_not_enough_fail_in_the_simple_storage() {
 #[test]
 fn applied_diffs_that_are_not_enough_fail_in_the_component_storage() {
 	for (applied_for, dirtied) in [(BEFORE, None), (UP_TO_DATE, Some(6))] {
-		let test = Test::<Name>::new(1, |app| { app.add_plugins(BileDataPlugin).add_component_data::<Name>().register_diff_applier::<Name, Applier>(); });
+		let test = Test::<Name>::new(1, |app| {
+			app.add_plugins(BileDataPlugin).add_component_data::<Name>();
+		});
 		applied_diffs_that_are_not_enough_fail(test, applied_for, dirtied);
 	}
 }
@@ -539,7 +602,9 @@ fn applied_diffs_that_are_not_enough_fail_in_the_component_storage() {
 #[test]
 fn applied_diffs_are_not_newer_than_the_failure_in_the_simple_storage() {
 	for later in [None, Some(())] {
-		let test = Test::<Number>::new(1, |app| { app.add_plugins(BileDataPlugin).add_simple_storage::<Number>().register_diff_applier::<Number, Applier>(); });
+		let test = Test::<Number>::new(1, |app| {
+			app.add_plugins(BileDataPlugin).add_simple_storage::<Number>();
+		});
 		applied_diffs_are_not_newer_than_the_failure(test, later);
 	}
 }
@@ -547,35 +612,47 @@ fn applied_diffs_are_not_newer_than_the_failure_in_the_simple_storage() {
 #[test]
 fn diffs_do_not_hide_what_has_no_diff_in_the_simple_storage() {
 	for dirtied in [[5, 8], [8, 5]] {
-		let test = Test::<Number>::new(1, |app| { app.add_plugins(BileDataPlugin).add_simple_storage::<Number>().register_diff_applier::<Number, Applier>(); });
+		let test = Test::<Number>::new(1, |app| {
+			app.add_plugins(BileDataPlugin).add_simple_storage::<Number>();
+		});
 		diffs_do_not_hide_what_has_no_diff(test, dirtied);
 	}
 }
 
 #[test]
 fn diffs_are_not_applied_to_data_that_was_passed_dirty_in_the_simple_storage() {
-	diffs_are_not_applied_to_data_that_was_passed_dirty(Test::<Number>::new(1, |app| { app.add_plugins(BileDataPlugin).add_simple_storage::<Number>().register_diff_applier::<Number, Applier>(); }));
+	diffs_are_not_applied_to_data_that_was_passed_dirty(Test::<Number>::new(1, |app| {
+		app.add_plugins(BileDataPlugin).add_simple_storage::<Number>();
+	}));
 }
 
 #[test]
 fn data_can_be_passed_after_a_late_diff_in_the_simple_storage() {
-	data_can_be_passed_after_a_late_diff(Test::<Number>::new(1, |app| { app.add_plugins(BileDataPlugin).add_simple_storage::<Number>().register_diff_applier::<Number, Applier>(); }));
+	data_can_be_passed_after_a_late_diff(Test::<Number>::new(1, |app| {
+		app.add_plugins(BileDataPlugin).add_simple_storage::<Number>();
+	}));
 }
 
 #[test]
 fn diffs_are_applied_to_data_that_failed_in_the_simple_storage() {
-	diffs_are_applied_to_data_that_failed(Test::<Number>::new(1, |app| { app.add_plugins(BileDataPlugin).add_simple_storage::<Number>().register_diff_applier::<Number, Applier>(); }));
+	diffs_are_applied_to_data_that_failed(Test::<Number>::new(1, |app| {
+		app.add_plugins(BileDataPlugin).add_simple_storage::<Number>();
+	}));
 }
 
 #[test]
 fn diffs_are_applied_after_the_source_failed_in_the_simple_storage() {
-	diffs_are_applied_after_the_source_failed(Test::<Number>::new(1, |app| { app.add_plugins(BileDataPlugin).add_simple_storage::<Number>().register_diff_applier::<Number, Applier>(); }));
+	diffs_are_applied_after_the_source_failed(Test::<Number>::new(1, |app| {
+		app.add_plugins(BileDataPlugin).add_simple_storage::<Number>();
+	}));
 }
 
 #[test]
 fn applied_diffs_are_not_newer_than_the_failure_in_the_component_storage() {
 	for later in [None, Some(())] {
-		let test = Test::<Name>::new(1, |app| { app.add_plugins(BileDataPlugin).add_component_data::<Name>().register_diff_applier::<Name, Applier>(); });
+		let test = Test::<Name>::new(1, |app| {
+			app.add_plugins(BileDataPlugin).add_component_data::<Name>();
+		});
 		applied_diffs_are_not_newer_than_the_failure(test, later);
 	}
 }
@@ -583,29 +660,39 @@ fn applied_diffs_are_not_newer_than_the_failure_in_the_component_storage() {
 #[test]
 fn diffs_do_not_hide_what_has_no_diff_in_the_component_storage() {
 	for dirtied in [[5, 8], [8, 5]] {
-		let test = Test::<Name>::new(1, |app| { app.add_plugins(BileDataPlugin).add_component_data::<Name>().register_diff_applier::<Name, Applier>(); });
+		let test = Test::<Name>::new(1, |app| {
+			app.add_plugins(BileDataPlugin).add_component_data::<Name>();
+		});
 		diffs_do_not_hide_what_has_no_diff(test, dirtied);
 	}
 }
 
 #[test]
 fn diffs_are_not_applied_to_data_that_was_passed_dirty_in_the_component_storage() {
-	diffs_are_not_applied_to_data_that_was_passed_dirty(Test::<Name>::new(1, |app| { app.add_plugins(BileDataPlugin).add_component_data::<Name>().register_diff_applier::<Name, Applier>(); }));
+	diffs_are_not_applied_to_data_that_was_passed_dirty(Test::<Name>::new(1, |app| {
+		app.add_plugins(BileDataPlugin).add_component_data::<Name>();
+	}));
 }
 
 #[test]
 fn data_can_be_passed_after_a_late_diff_in_the_component_storage() {
-	data_can_be_passed_after_a_late_diff(Test::<Name>::new(1, |app| { app.add_plugins(BileDataPlugin).add_component_data::<Name>().register_diff_applier::<Name, Applier>(); }));
+	data_can_be_passed_after_a_late_diff(Test::<Name>::new(1, |app| {
+		app.add_plugins(BileDataPlugin).add_component_data::<Name>();
+	}));
 }
 
 #[test]
 fn diffs_are_applied_to_data_that_failed_in_the_component_storage() {
-	diffs_are_applied_to_data_that_failed(Test::<Name>::new(1, |app| { app.add_plugins(BileDataPlugin).add_component_data::<Name>().register_diff_applier::<Name, Applier>(); }));
+	diffs_are_applied_to_data_that_failed(Test::<Name>::new(1, |app| {
+		app.add_plugins(BileDataPlugin).add_component_data::<Name>();
+	}));
 }
 
 #[test]
 fn diffs_are_applied_after_the_source_failed_in_the_component_storage() {
-	diffs_are_applied_after_the_source_failed(Test::<Name>::new(1, |app| { app.add_plugins(BileDataPlugin).add_component_data::<Name>().register_diff_applier::<Name, Applier>(); }));
+	diffs_are_applied_after_the_source_failed(Test::<Name>::new(1, |app| {
+		app.add_plugins(BileDataPlugin).add_component_data::<Name>();
+	}));
 }
 
 #[test]

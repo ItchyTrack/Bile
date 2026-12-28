@@ -9,18 +9,14 @@
 //! - `foreign` requests the nodes of other sources that the store has to know.
 
 use bevy::prelude::*;
-use bevy_trait_query::RegisterExt;
 use bile_data::{
-	BileDataSchedule, BileDataSystemSet, DirtyState, IdMap, ParamId,
-	dyn_system_params::RegisterDynParam,
-	simple::{
-		api as simple_api,
-		ownership::{BileRegisterOwnershipFulfiller, OwnershipFulfillerParams},
-	},
-	streaming::{
-		api::{self as streaming_api, StreamId},
-		gather::BileRegisterGather,
-	},
+	BileDataSchedule,
+	BileDataSystemSet,
+	DirtyState,
+	IdMap,
+	ParamId,
+	simple::api as simple_api,
+	streaming::api::{self as streaming_api, StreamId},
 };
 use bile_math::NonZeroRegion;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -34,15 +30,15 @@ mod ownership;
 mod search;
 mod source;
 
-use crate::{SceneChildrenData, SceneLoaderPlugin, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeId, SceneNodeRequest, SceneNodesData};
 use self::{
 	edits::apply_edits,
 	foreign::{ForeignChildren, ForeignNodes, cancel_foreign_children, cancel_foreign_nodes, request_foreign_children, request_foreign_nodes},
 	groups::NodeGroups,
-	ownership::{StoreOwnershipParams, take_nodes},
+	ownership::take_nodes,
 	search::{ListedNodes, Needed},
 	source::{dirty_nodes, pass_children_lists, pass_lists, pass_nodes, update_children_lists, update_lists},
 };
+use crate::{SceneLoaderPlugin, SceneNodeDiff, SceneNodeEntry, SceneNodeId, SceneNodeRequest};
 
 /// The source of the nodes that were edited. The nodes are only kept in memory.
 ///
@@ -153,15 +149,14 @@ impl Plugin for SceneStorePlugin {
 		if !app.is_plugin_added::<SceneLoaderPlugin>() {
 			app.add_plugins(SceneLoaderPlugin);
 		}
-		app.register_producer_gather::<SceneNodesData, SceneStore>()
-			.register_component_as::<dyn streaming_api::FulfillerAPI<SceneChildrenData>, SceneStore>()
-			.register_ownership_fulfiller::<SceneNodeData, SceneStore>()
-			.register_dyn_param::<OwnershipFulfillerParams<SceneNodeData>, StoreOwnershipParams>()
-			.register_component_as::<dyn streaming_api::RequesterAPI<SceneChildrenData>, ForeignChildren>()
-			.register_component_as::<dyn simple_api::RequesterAPI<SceneNodeData>, ForeignNodes>()
-			.add_systems(BileDataSchedule, (
+		SceneStore::register(app);
+		simple_api::add_requester(app, ForeignNodes::receive);
+		streaming_api::add_requester(app, ForeignChildren::receive);
+		app.add_systems(
+			BileDataSchedule,
+			(
 				(apply_edits, update_lists, update_children_lists, dirty_nodes).chain().in_set(BileDataSystemSet::PropagateDirty),
-				take_nodes.after(BileDataSystemSet::PropagateDirty).before(BileDataSystemSet::Cancel),
+				take_nodes.in_set(BileDataSystemSet::TakeOwnership),
 				(cancel_foreign_nodes, cancel_foreign_children).in_set(BileDataSystemSet::Cancel),
 				(request_foreign_nodes, request_foreign_children).chain().in_set(BileDataSystemSet::Request),
 				(pass_lists, pass_children_lists, pass_nodes).in_set(BileDataSystemSet::PassData),

@@ -3,14 +3,27 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use bevy::prelude::*;
 use bile_data::{
 	DirtyState, ParamId, StateTick, cancel_range::CancelRange, setup::DirtiedTick, simple::{
-		api::{self as simple_api, SimpleFulfillerAPI},
-		ownership::{OwnershipTaker, SimpleOwnershipFulfillerAPI},
-	}, streaming::{
+		api as simple_api,
+		ownership::{OwnershipTaker, Transfers},
+	},
+	streaming::{
 		api::{self as streaming_api, StreamId},
-		gather::{self, ProducingNodeAPI},
+		gather,
 	},
 };
-use bile_scene::{SceneChildrenData, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeId, SceneNodeRequest, SceneNodes, SceneNodesData, SceneNodesDiff};
+use bile_scene::{
+	SceneChildrenData,
+	SceneCosts,
+	SceneNodeData,
+	SceneNodeDiff,
+	SceneNodeEntry,
+	SceneNodeId,
+	SceneNodeRequest,
+	SceneNodes,
+	SceneNodesData,
+	SceneNodesDiff,
+	register_scene_source,
+};
 use smallvec::SmallVec;
 
 use crate::setup::{PLANET, WORLD};
@@ -108,49 +121,39 @@ impl TestSource {
 	}
 }
 
-impl ProducingNodeAPI<SceneNodesData> for TestSource {
-	fn request(&mut self, requests: &[streaming_api::RequestArgs<SceneNodesData>]) {
+impl TestSource {
+	fn request_lists(&mut self, requests: &[streaming_api::RequestArgs<SceneNodesData>]) {
 		for request in requests {
 			let list = self.lists.entry(request.param_id).or_insert_with(|| TestList { params: request.params, unanswered: Vec::new(), listed: None, must_dirty: false, lost: None });
 			list.unanswered.push(request.stream_id);
 		}
 	}
-	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
+	fn cancel_lists(&mut self, cancels: &[streaming_api::CancelArgs]) {
 		for cancel in cancels { self.lists.remove(&cancel.param_id); }
 	}
 }
 
-impl streaming_api::FulfillerAPI<SceneChildrenData> for TestSource {
-	fn cost(
-		&self,
-		_: &mut streaming_api::DynFulfillerParams<SceneChildrenData>,
-		requests: &[streaming_api::CostArgs<'_, SceneChildrenData>],
-	) -> SmallVec<[Option<f32>; 4]> {
-		requests.iter().map(|request| self.has(*request.params).then_some(1.0)).collect()
-	}
-	fn request(&mut self, _: &mut streaming_api::DynFulfillerParams<SceneChildrenData>, requests: &mut Vec<streaming_api::RequestArgs<SceneChildrenData>>) {
+impl TestSource {
+	fn request_children(&mut self, requests: &mut Vec<streaming_api::RequestArgs<SceneChildrenData>>) {
 		for request in requests.drain(..) {
 			let list = self.children_lists.entry(request.param_id).or_insert_with(|| TestList { params: request.params, unanswered: Vec::new(), listed: None, must_dirty: false, lost: None });
 			list.unanswered.push(request.stream_id);
 		}
 	}
-	fn cancel(&mut self, _: &mut streaming_api::DynFulfillerParams<SceneChildrenData>, cancels: &[streaming_api::CancelArgs]) {
+	fn cancel_children(&mut self, cancels: &[streaming_api::CancelArgs]) {
 		for cancel in cancels { self.children_lists.remove(&cancel.param_id); }
 	}
 }
 
-impl SimpleFulfillerAPI<SceneNodeData> for TestSource {
-	fn cost(&self, requests: &[simple_api::CostArgs<'_, SceneNodeData>]) -> SmallVec<[Option<f32>; 4]> {
-		requests.iter().map(|request| self.has(*request.params).then_some(1.0)).collect()
-	}
-	fn request(&mut self, requests: &mut Vec<simple_api::RequestArgs<SceneNodeData>>) {
+impl TestSource {
+	fn request_nodes(&mut self, requests: &mut Vec<simple_api::RequestArgs<SceneNodeData>>) {
 		for simple_api::RequestArgs { param_id, params: id, allowed_tick } in requests.drain(..) {
 			let reader = self.readers.entry(id).or_default();
 			reader.param_id = Some(param_id);
 			reader.waiting.insert(allowed_tick);
 		}
 	}
-	fn cancel(&mut self, cancels: &[simple_api::CancelArgs]) {
+	fn cancel_nodes(&mut self, cancels: &[simple_api::CancelArgs]) {
 		for &simple_api::CancelArgs { param_id, range } in cancels {
 			self.readers.retain(|_, reader| {
 				if reader.param_id != Some(param_id) { return true; }
@@ -162,7 +165,7 @@ impl SimpleFulfillerAPI<SceneNodeData> for TestSource {
 	}
 }
 
-impl SimpleOwnershipFulfillerAPI<SceneNodeData> for TestSource {
+impl TestSource {
 	fn lose_ownership(&mut self, params: &[SceneNodeId], tick: DirtiedTick) -> SmallVec<[ParamId; 4]> {
 		let dirty_state = DirtyState::Dirty(tick);
 		let mut requested = SmallVec::new();
@@ -209,15 +212,14 @@ fn list_diffs(param_id: ParamId, listed: &HashSet<SceneNodeId>, found: &HashSet<
 }
 
 pub fn dirty_test_data(
-	mut source: Single<&mut TestSource>,
-	mut lists: gather::DataDirtier<SceneNodesData>,
-	mut children: streaming_api::DataDirtier<SceneChildrenData>,
-	mut nodes: simple_api::DataDirtier<SceneNodeData>,
+	tick: Res<StateTick>, mut source: Single<&mut TestSource>, mut lists: Single<&mut gather::Producer<SceneNodesData>, With<TestSource>>,
+	mut children: Single<&mut streaming_api::Fulfiller<SceneChildrenData>, With<TestSource>>,
+	mut nodes: Single<&mut simple_api::Fulfiller<SceneNodeData>, With<TestSource>>,
 ) {
-	let dirtied_tick = nodes.dirtied_tick();
+	let dirtied_tick = tick.dirtied_tick();
 	for (id, diff) in std::mem::take(&mut source.diffs) {
 		let Some(param_id) = source.readers.get(&id).and_then(|reader| reader.param_id) else { continue };
-		nodes.mark_dirty(&[simple_api::DirtyDataArgs { param_id, dirtied_tick, diff: diff.as_ref() }]);
+		nodes.dirtied.push(simple_api::DirtyDataArgs { param_id, dirtied_tick, diff });
 	}
 
 	let mut diffs = Vec::new();
@@ -232,7 +234,7 @@ pub fn dirty_test_data(
 		list.listed = Some(found);
 		source.lists.insert(param_id, list);
 	}
-	lists.mark_dirty(&diffs.iter().map(|&(param_id, ref diff)| streaming_api::DirtyDataArgs { param_id, dirtied_tick, diff: diff.as_ref() }).collect::<Vec<_>>());
+	lists.dirtied.extend(diffs.iter().map(|&(param_id, ref diff)| streaming_api::DirtyDataArgs { param_id, dirtied_tick, diff: *diff }));
 
 	let mut diffs = Vec::new();
 	for (param_id, mut list) in std::mem::take(&mut source.children_lists) {
@@ -243,25 +245,24 @@ pub fn dirty_test_data(
 		}
 		source.children_lists.insert(param_id, list);
 	}
-	children.mark_dirty(&diffs.iter().map(|&(param_id, ref diff)| streaming_api::DirtyDataArgs { param_id, dirtied_tick, diff: diff.as_ref() }).collect::<Vec<_>>());
+	children.dirtied.extend(diffs.iter().map(|&(param_id, ref diff)| streaming_api::DirtyDataArgs { param_id, dirtied_tick, diff: *diff }));
 }
 
 pub fn pass_test_data(
-	source: Single<(Entity, &mut TestSource)>,
-	mut lists: gather::DataPasser<SceneNodesData>,
-	mut children: streaming_api::DataPasser<SceneChildrenData>,
-	mut nodes: simple_api::DataPasser<SceneNodeData>,
+	source: Single<&mut TestSource>, mut lists: Single<&mut gather::Producer<SceneNodesData>, With<TestSource>>,
+	mut children: Single<&mut streaming_api::Fulfiller<SceneChildrenData>, With<TestSource>>,
+	mut nodes: Single<&mut simple_api::Fulfiller<SceneNodeData>, With<TestSource>>,
 ) {
-	let (entity, mut source) = source.into_inner();
+	let mut source = source.into_inner();
 	let source = &mut *source;
 	for list in source.lists.values_mut().filter(|_| !source.slow_lists) {
 		let Some(listed) = &list.listed else { continue };
 		let lost = list.lost.take();
 		for stream_id in list.unanswered.drain(..) {
-			lists.push(entity, &mut lost.map(|(data, dirty_state)| streaming_api::StoragePushArgs { stream_id, dirty_state, data }).into_iter().collect());
+			lists.pushes.extend(lost.map(|(data, dirty_state)| streaming_api::StoragePushArgs { stream_id, dirty_state, data }));
 			let pushes = listed.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: DirtyState::UpToDate, data });
-			lists.push(entity, &mut pushes.collect());
-			lists.finish(entity, &[stream_id]);
+			lists.pushes.extend(pushes);
+			lists.finishes.push(stream_id);
 		}
 	}
 	for list in source.children_lists.values_mut().filter(|_| !source.slow_children) {
@@ -269,8 +270,8 @@ pub fn pass_test_data(
 		let dirty_state = source.lost.get(&list.params).copied().unwrap_or(DirtyState::UpToDate);
 		for stream_id in list.unanswered.drain(..) {
 			let pushes = listed.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state, data });
-			children.push(&mut pushes.collect());
-			children.finish(&[stream_id]);
+			children.pushes.extend(pushes);
+			children.finishes.push(stream_id);
 		}
 	}
 	let mut passes: Vec<_> = source.passing.extract_if(.., |lost| lost.awaited.is_none() && !source.slow.contains(&lost.id))
@@ -282,7 +283,9 @@ pub fn pass_test_data(
 		reader.used = true;
 		passes.push(simple_api::StoragePassDataArgs { param_id: reader.param_id.unwrap(), dirty_state: DirtyState::UpToDate, data: source.entries.get(id).copied() });
 	}
-	if !passes.is_empty() { nodes.pass_data(entity, &mut passes); }
+	if !passes.is_empty() {
+		nodes.passes.append(&mut passes);
+	}
 }
 
 // ============================ Taking back ============================
@@ -304,7 +307,7 @@ pub fn take_back(
 	let now = DirtyState::Dirty(tick.currently_clean_dirtied_tick());
 	for &id in &ids {
 		let entity = params.p0().0.0;
-		let (param_id, _) = params.p1().request(entity, &[simple_api::StorageRequestArgs { params: &id, allowed_tick: now }])[0];
+		let param_id = params.p1().request(entity, &[simple_api::StorageRequestArgs { params: &id, allowed_tick: now }])[0];
 		let (source, scene) = params.p0();
 		let (_, mut source) = source.into_inner();
 		let (_, entry) = scene.get(id).expect("What takes a node has to know it");
@@ -322,4 +325,45 @@ pub fn cancel_received(mut params: ParamSet<(Single<(Entity, &mut TestSource)>, 
 		.map(|(param_id, _)| simple_api::CancelArgs { param_id, range: CancelRange::ALL })
 		.collect();
 	params.p1().cancel(entity, &cancels);
+}
+
+impl TestSource {
+	pub(super) fn register(app: &mut App) {
+		app.register_required_components::<TestSource, simple_api::Requests<SceneNodeData>>();
+		register_scene_source::<Self, _, _, _>(app, Self::cost, Self::handle, Self::transfer);
+	}
+
+	fn cost(mut costs: SceneCosts<Self>) { costs.bid(Self::has); }
+
+	fn handle(
+		sources: Query<(
+			&mut Self,
+			&mut gather::Producer<SceneNodesData>,
+			&mut streaming_api::Fulfiller<SceneChildrenData>,
+			&mut simple_api::Fulfiller<SceneNodeData>,
+		)>,
+	) {
+		for (mut source, mut lists, mut children, mut nodes) in sources {
+			source.cancel_lists(&lists.cancels);
+			lists.cancels.clear();
+			if !lists.requests.is_empty() {
+				source.request_lists(&lists.requests);
+				lists.requests.clear();
+			}
+			source.cancel_children(&children.cancels);
+			children.cancels.clear();
+			source.request_children(&mut children.requests);
+			source.cancel_nodes(&nodes.cancels);
+			nodes.cancels.clear();
+			source.request_nodes(&mut nodes.requests);
+		}
+	}
+
+	fn transfer(
+		sources: Query<(&mut Self, &mut Transfers<SceneNodeData>, &mut simple_api::Fulfiller<SceneNodeData>)>, pending: Res<bile_data::Pending>,
+	) {
+		for (mut source, mut changes, mut output) in sources {
+			changes.apply(&mut output, &pending, |lost, tick| source.lose_ownership(lost, tick));
+		}
+	}
 }

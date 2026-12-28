@@ -2,12 +2,20 @@ use std::{collections::{HashMap, HashSet}, sync::Arc};
 
 use bevy::prelude::*;
 use bile_data::{
-	DirtyState, IdMap, ParamId, cancel_range::CancelRange, setup::DirtiedTick, simple::api::{self as simple_api, Requester, SimpleRequesterAPI},
+	DirtyState,
+	IdMap,
+	ParamId,
+	cancel_range::CancelRange,
+	setup::DirtiedTick,
+	simple::api::{self as simple_api, Requester},
 };
 use bile_tiles::TileKey;
 
+use super::{
+	generation::{SceneryNode, rock_tile},
+	source::ScenerySource,
+};
 use crate::heightmap::{Heightmap, Heights};
-use super::{generation::{SceneryNode, rock_tile}, source::ScenerySource};
 
 /// The [`Heightmap`] tiles under the requested rocks.
 #[derive(Default)]
@@ -23,16 +31,27 @@ struct GroundTile {
 	heights: Option<(Arc<Heights>, DirtyState)>,
 }
 
-impl SimpleRequesterAPI<Heightmap> for ScenerySource {
-	fn pass_data(&mut self, passed: &[simple_api::PassDataArgs<'_, Heightmap>]) {
-		for &simple_api::PassDataArgs { param_id, dirty_state, data } in passed {
+impl ScenerySource {
+	pub(super) fn receive(&mut self, replies: &mut bile_data::simple::api::Replies<Heightmap>) {
+		self.pass_data(&replies.passed);
+		replies.passed.clear();
+		if !replies.failed.is_empty() {
+			self.fail(&replies.failed);
+		}
+		replies.failed.clear();
+		self.dirty_data(&replies.dirtied);
+		replies.dirtied.clear();
+	}
+
+	fn pass_data(&mut self, passed: &[simple_api::PassDataArgs<Heightmap>]) {
+		for &simple_api::PassDataArgs { param_id, dirty_state, ref data } in passed {
 			let RockGround { tiles, by_param, .. } = &mut self.ground;
 			let Some(tile) = by_param.get(param_id).and_then(|tile_key| tiles.get_mut(tile_key)) else { continue };
 			tile.pass(data.clone(), dirty_state);
 		}
 	}
 
-	fn dirty_data(&mut self, dirtied: &[simple_api::DirtyDataArgs<'_, Heightmap>]) {
+	fn dirty_data(&mut self, dirtied: &[simple_api::DirtyDataArgs<Heightmap>]) {
 		for &simple_api::DirtyDataArgs { param_id, dirtied_tick, .. } in dirtied {
 			let RockGround { tiles, by_param, dirtied } = &mut self.ground;
 			let Some(&tile_key) = by_param.get(param_id) else { continue };
@@ -61,13 +80,16 @@ impl GroundTile {
 
 impl RockGround {
 	pub(super) fn request(&mut self, requester: &mut Requester<Heightmap>, source: Entity, tile_key: TileKey, allowed_tick: DirtyState) {
-		let has = |tile: &GroundTile| tile.requested >= Some(allowed_tick) || tile.heights.as_ref().is_some_and(|(_, dirty_state)| *dirty_state >= allowed_tick);
-		if self.tiles.get(&tile_key).is_some_and(has) { return; }
-		for (param_id, data) in requester.request(source, &[simple_api::StorageRequestArgs { params: &tile_key, allowed_tick }]) {
+		let has = |tile: &GroundTile| {
+			tile.requested >= Some(allowed_tick) || tile.heights.as_ref().is_some_and(|(_, dirty_state)| *dirty_state >= allowed_tick)
+		};
+		if self.tiles.get(&tile_key).is_some_and(has) {
+			return;
+		}
+		for param_id in requester.request(source, &[simple_api::StorageRequestArgs { params: &tile_key, allowed_tick }]) {
 			self.by_param.insert(param_id, tile_key);
 			let tile = self.tiles.entry(tile_key).or_insert(GroundTile { param_id, requested: None, heights: None });
 			(tile.param_id, tile.requested) = (param_id, Some(allowed_tick));
-			if let Some((heights, dirty_state)) = data { tile.pass(heights, dirty_state); }
 		}
 	}
 

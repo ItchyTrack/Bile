@@ -9,19 +9,27 @@ use bevy::{
 	prelude::*,
 	tasks::{AsyncComputeTaskPool, Task},
 };
-use bevy_trait_query::RegisterExt;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::{
-	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId, cancel_range::CancelRange, dyn_system_params::DynSystemParams, id::{EntryId, IdAllocator, IdMap}, setup::DirtiedTick, simple::api as simple_api,
-};
 use super::super::{
 	builder::{AsyncComputeBuilder, ComputeTarget, register_node_once},
 	main_thread::BatchParam,
 	param::{NodeCtx, NodeFunction, NodeParam},
 	query::{NodeQuery, QueryMapper},
-	query_source::NodeQueryParams,
+};
+use crate::{
+	BileDataSchedule,
+	BileDataSystemSet,
+	DataType,
+	DirtyState,
+	Exchange,
+	ExchangeSet,
+	ParamId,
+	cancel_range::CancelRange,
+	id::{EntryId, IdAllocator, IdMap},
+	setup::DirtiedTick,
+	simple::api as simple_api,
 };
 
 enum SimpleOutputMsg<DT: DataType> {
@@ -280,6 +288,18 @@ pub struct SimpleAsyncNode<DT: DataType, Q: NodeQuery, Map, Func, Marker> {
 	_marker: PhantomData<fn() -> Marker>,
 }
 
+impl<DT: DataType, Q: NodeQuery, Map, Func, Marker> SimpleAsyncNode<DT, Q, Map, Func, Marker> {
+	pub(super) fn needs_update(&self) -> bool {
+		!self.events.is_empty()
+			|| !self.to_release.is_empty()
+			|| !self.to_evaluate.is_empty()
+			|| !self.to_pump.is_empty()
+			|| !self.wake_inbox.lock().unwrap().is_empty()
+	}
+
+	pub(super) fn has_output(&self) -> bool { !self.output_inbox.lock().unwrap().is_empty() }
+}
+
 #[inline]
 fn queue_evaluate<Q: NodeQuery, DT: DataType>(
 	entry_id: EntryId,
@@ -323,7 +343,7 @@ fn discard_simple_run<DT: DataType, Q: NodeQuery>(
 	to_release.push(run.deps);
 }
 
-fn discard_simple_delivered<DT: DataType, Q: NodeQuery>(
+fn discard_simple_delivered<Q: NodeQuery>(
 	entry_id: EntryId,
 	deps: Q::HeldDeps,
 	dep_tracker: &mut Q::Tracker<EntryId>,
@@ -333,8 +353,21 @@ fn discard_simple_delivered<DT: DataType, Q: NodeQuery>(
 	to_release.push(deps);
 }
 
-impl<DT, Q, Map, Func, Marker> simple_api::SimpleFulfillerAPI<DT>
-	for SimpleAsyncNode<DT, Q, Map, Func, Marker>
+fn cost<DT, Q, Map, Func, Marker>(
+	costs: Res<crate::simple::storage::Costs<DT>>, mut nodes: Query<&mut simple_api::Fulfiller<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>,
+) where
+	DT: DataType,
+	Q: NodeQuery,
+	Map: QueryMapper<DT::Params, Q>,
+	Func: Send + Sync + 'static,
+	Marker: 'static,
+{
+	for mut node in &mut nodes {
+		node.costs.resize(costs.requests.len(), Some(1.0));
+	}
+}
+
+fn handle<DT, Q, Map, Func, Marker>(mut nodes: Query<(&mut SimpleAsyncNode<DT, Q, Map, Func, Marker>, &mut simple_api::Fulfiller<DT>)>)
 where
 	DT: DataType,
 	Q: NodeQuery,
@@ -342,19 +375,12 @@ where
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	fn cost(&self, requests: &[simple_api::CostArgs<'_, DT>]) -> SmallVec<[Option<f32>; 4]> {
-		requests.iter().map(|_| Some(1.0)).collect()
-	}
-
-	fn request(&mut self, requests: &mut Vec<simple_api::RequestArgs<DT>>) {
-		for simple_api::RequestArgs { param_id, params, allowed_tick } in requests.drain(..) {
-			self.events.push(SimpleEvent::Request(param_id, params, allowed_tick));
+	for (mut node, mut input) in &mut nodes {
+		for cancel in input.cancels.drain(..) {
+			node.events.push(SimpleEvent::Cancel(cancel.param_id, cancel.range));
 		}
-	}
-
-	fn cancel(&mut self, cancels: &[simple_api::CancelArgs]) {
-		for cancel in cancels {
-			self.events.push(SimpleEvent::Cancel(cancel.param_id, cancel.range));
+		for request in input.requests.drain(..) {
+			node.events.push(SimpleEvent::Request(request.param_id, request.params, request.allowed_tick));
 		}
 	}
 }
@@ -363,7 +389,7 @@ struct SimplePropagateScratch<Q: NodeQuery> {
 	slot_batches: Vec<Vec<Entity>>,
 	dirtied_per_node: Vec<Q::Dirtied>,
 	affected: FxHashMap<EntryId, (Option<DirtiedTick>, Option<DirtiedTick>)>,
-	to_mark_dirty: Vec<(ParamId, DirtiedTick)>,
+	to_mark_dirty: Vec<(Entity, ParamId, DirtiedTick)>,
 }
 
 impl<Q: NodeQuery> Default for SimplePropagateScratch<Q> {
@@ -379,9 +405,9 @@ impl<Q: NodeQuery> Default for SimplePropagateScratch<Q> {
 
 fn propagate_dirty<DT, Q, Map, Func, Marker>(
 	mut params: ParamSet<(
-		Query<&mut SimpleAsyncNode<DT, Q, Map, Func, Marker>>,
-		DynSystemParams<NodeQueryParams<Q>>,
-		simple_api::DataDirtier<'static, 'static, DT>,
+		Query<(Entity, &mut SimpleAsyncNode<DT, Q, Map, Func, Marker>)>,
+		Q::Access,
+		Query<'static, 'static, &'static mut simple_api::Fulfiller<DT>>,
 	)>,
 	mut scratch: Local<SimplePropagateScratch<Q>>,
 ) where
@@ -401,7 +427,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 	} = &mut *scratch;
 
 	let mut node_count = 0;
-	for node in params.p0().iter() {
+	for (_, node) in params.p0().iter() {
 		if node_count == slot_batches.len() {
 			slot_batches.push(node.slots.clone());
 		} else {
@@ -415,16 +441,16 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 
 	dirtied_per_node.resize_with(node_count, Default::default);
 	{
-		let mut dyn_params = params.p1();
+		let mut access = params.p1();
 		for (slots, dirtied) in slot_batches.iter().zip(dirtied_per_node.iter_mut()) {
-			Q::drain_dirtied(slots, &mut 0, &mut dyn_params, dirtied);
+			Q::drain_dirtied(slots, &mut 0, &mut access, dirtied);
 		}
 	}
 
 	to_mark_dirty.clear();
 	{
 		let mut nodes = params.p0();
-		for (mut node, dirtied) in nodes.iter_mut().zip(dirtied_per_node.iter()) {
+		for ((entity, mut node), dirtied) in nodes.iter_mut().zip(dirtied_per_node.iter()) {
 			let node = &mut *node;
 			affected.clear();
 			Q::collect_dirtied(dirtied, &node.dep_tracker, &mut |&entry_id, tick, active, delivered| {
@@ -448,7 +474,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 					queue_evaluate(entry_id, entry, &mut node.to_evaluate);
 				}
 				if let Some(tick) = delivered_tick && entry.used.is_some() {
-					to_mark_dirty.push((entry.param_id, tick));
+					to_mark_dirty.push((entity, entry.param_id, tick));
 				}
 			}
 		}
@@ -456,12 +482,9 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 
 	if !to_mark_dirty.is_empty() {
 		let mut dirtier = params.p2();
-		let dirtied: SmallVec<[simple_api::DirtyDataArgs<'_, DT>; 8]> = to_mark_dirty.iter()
-			.map(|&(param_id, tick)| simple_api::DirtyDataArgs { param_id, dirtied_tick: tick, diff: None })
-			.collect();
-		dirtier.mark_dirty(&dirtied);
-		drop(dirtied);
-		to_mark_dirty.clear();
+		for (entity, param_id, dirtied_tick) in to_mark_dirty.drain(..) {
+			dirtier.get_mut(entity).unwrap().dirtied.push(simple_api::DirtyDataArgs { param_id, dirtied_tick, diff: None });
+		}
 	}
 }
 
@@ -526,10 +549,7 @@ impl<DT: DataType, Q: NodeQuery> Default for SimpleUpdateScratch<DT, Q> {
 }
 
 fn update_requests<DT, Q, Map, Func, Marker>(
-	mut params: ParamSet<(
-		Query<&mut SimpleAsyncNode<DT, Q, Map, Func, Marker>>,
-		DynSystemParams<NodeQueryParams<Q>>,
-	)>,
+	pending: Res<crate::Pending>, mut params: ParamSet<(Query<&mut SimpleAsyncNode<DT, Q, Map, Func, Marker>>, Q::Access)>,
 	mut scratch: Local<SimpleUpdateScratch<DT, Q>>,
 ) where
 	DT: DataType,
@@ -538,6 +558,8 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
+	// Starting or releasing a run can queue upstream requests and cancels.
+	pending.wake();
 	let SimpleUpdateScratch {
 		slot_batches,
 		initial_to_release,
@@ -575,14 +597,14 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 
 	completed_per_node.resize_with(node_count, Default::default);
 	{
-		let mut dyn_params = params.p1();
+		let mut access = params.p1();
 		for (slots, releases) in slot_batches.iter().zip(initial_to_release.iter_mut()) {
 			if !releases.is_empty() {
-				Q::release_deps(std::mem::take(releases), slots, &mut 0, &mut dyn_params);
+				Q::release_deps(std::mem::take(releases), slots, &mut 0, &mut access);
 			}
 		}
 		for (slots, completed) in slot_batches.iter().zip(completed_per_node.iter_mut()) {
-			Q::drain_completed(slots, &mut 0, &mut dyn_params, completed);
+			Q::drain_completed(slots, &mut 0, &mut access, completed);
 		}
 	}
 
@@ -610,20 +632,16 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 			}
 			{
 				let SimpleAsyncNode { entries, dep_tracker, to_evaluate: eval_q, to_pump: pump_q, .. } = node;
-				Q::collect_waiting_completed(
-					completed,
-					dep_tracker,
-					&mut |&entry_id| {
-						if let Some(entry) = entries.get_mut(entry_id)
-							&& let Some(run) = &entry.active_run
-						{
-							match &run.phase {
-								SimpleRunPhase::Waiting { .. } => queue_evaluate(entry_id, entry, eval_q),
-								SimpleRunPhase::Running { .. } => queue_pump(entry_id, entry, pump_q),
-							}
+				Q::collect_waiting_completed(completed, dep_tracker, &mut |&entry_id| {
+					if let Some(entry) = entries.get_mut(entry_id)
+						&& let Some(run) = &entry.active_run
+					{
+						match &run.phase {
+							SimpleRunPhase::Waiting { .. } => queue_evaluate(entry_id, entry, eval_q),
+							SimpleRunPhase::Running { .. } => queue_pump(entry_id, entry, pump_q),
 						}
-					},
-				);
+					}
+				});
 			}
 
 			events.clear();
@@ -652,7 +670,7 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 								discard_simple_run(entry_id, run, &mut node.dep_tracker, &mut node.to_release);
 							}
 							if let Some(deps) = entry.delivered_deps {
-								discard_simple_delivered::<DT, Q>(entry_id, deps, &mut node.dep_tracker, &mut node.to_release);
+								discard_simple_delivered::<Q>(entry_id, deps, &mut node.dep_tracker, &mut node.to_release);
 							}
 						} else if entry.target_tick().is_none()
 							&& let Some(run) = entry.active_run.take()
@@ -744,27 +762,17 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 		}
 	}
 
-	// Step 2: release dropped deps, pump woken running queries, and begin new runs via `dyn_params`.
+	// Step 2: release dropped deps, pump woken running queries, and begin new runs via `access`.
 	begun_per_node.resize_with(node_count, Vec::new);
 	{
-		let mut dyn_params = params.p1();
+		let mut access = params.p1();
 		for ((batch, completed), begun) in batches.iter_mut().zip(completed_per_node.iter()).zip(begun_per_node.iter_mut()) {
 			if !batch.to_release.is_empty() {
-				Q::release_deps(std::mem::take(&mut batch.to_release), &batch.slots, &mut 0, &mut dyn_params);
+				Q::release_deps(std::mem::take(&mut batch.to_release), &batch.slots, &mut 0, &mut access);
 			}
 			for (entry_id, run) in &mut batch.running {
 				if let SimpleRunPhase::Running { query, .. } = &mut run.phase {
-					Q::pump(
-						query,
-						&mut run.deps,
-						completed,
-						entry_id,
-						&mut batch.tracker,
-						&batch.slots,
-						&mut 0,
-						&mut dyn_params,
-						&mut run.dirty_state,
-					);
+					Q::pump(query, &mut run.deps, completed, entry_id, &mut batch.tracker, &batch.slots, &mut 0, &mut access, &mut run.dirty_state);
 				}
 			}
 			begun.clear();
@@ -774,7 +782,7 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 					.map(|(entry_id, target_tick, query_params, _)| (query_params, *target_tick, entry_id.to_raw()))
 					.collect();
 				started_buf.clear();
-				Q::begin_runs(&begin_reqs, wake_inbox, &batch.slots, &mut 0, &mut dyn_params, started_buf);
+				Q::begin_runs(&begin_reqs, wake_inbox, &batch.slots, &mut 0, &mut access, started_buf);
 				drop(begin_reqs);
 				for ((entry_id, target_tick, _, run_id), (query, deps)) in batch.to_begin.drain(..).zip(started_buf.drain(..)) {
 					begun.push(SimpleBegunRun { entry_id, run_id, target_tick, query, deps });
@@ -949,30 +957,8 @@ fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
 	}
 }
 
-struct SimplePassScratch<DT: DataType> {
-	messages: Vec<SimpleOutputMsg<DT>>,
-	passes: Vec<simple_api::StoragePassDataArgs<DT>>,
-	batch: Vec<simple_api::StoragePassDataArgs<DT>>,
-	batches: Vec<(Entity, std::ops::Range<usize>)>,
-}
-
-impl<DT: DataType> Default for SimplePassScratch<DT> {
-	fn default() -> Self {
-		Self {
-			messages: Vec::new(),
-			passes: Vec::new(),
-			batch: Vec::new(),
-			batches: Vec::new(),
-		}
-	}
-}
-
 fn pass_outputs<DT, Q, Map, Func, Marker>(
-	mut params: ParamSet<(
-		Query<(Entity, &mut SimpleAsyncNode<DT, Q, Map, Func, Marker>)>,
-		simple_api::DataPasser<'static, 'static, DT>,
-	)>,
-	mut scratch: Local<SimplePassScratch<DT>>,
+	mut nodes: Query<(&mut SimpleAsyncNode<DT, Q, Map, Func, Marker>, &mut simple_api::Fulfiller<DT>)>, mut messages: Local<Vec<SimpleOutputMsg<DT>>>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -980,78 +966,56 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	let SimplePassScratch { messages, passes, batch, batches } = &mut *scratch;
-	passes.clear();
-	batches.clear();
-	{
-		let mut nodes = params.p0();
-		for (node_entity, mut node) in &mut nodes {
-			let node = &mut *node;
-			messages.clear();
-			{
-				let mut inbox = node.output_inbox.lock().unwrap();
-				std::mem::swap(&mut *inbox, messages);
-			}
-			let start = passes.len();
-			for msg in messages.drain(..) {
-				match msg {
-					SimpleOutputMsg::Passed { entry_id, run_id, data } => {
-						let Some(entry) = node.entries.get_mut(entry_id) else { continue };
-						let Some(run) = entry.active_run.take() else { continue };
-						if run.run_id != run_id || !matches!(run.phase, SimpleRunPhase::Running { .. }) {
-							entry.active_run = Some(run);
-							continue;
-						}
-						if let SimpleRunPhase::Running { query, .. } = &run.phase {
-							Q::untrack_waiting(query, &entry_id, &mut node.dep_tracker);
-						}
-						if entry.finish(run.dirty_state) {
-							Q::promote_held(&run.deps, &entry_id, &mut node.dep_tracker);
-							if let Some(old_deps) = entry.delivered_deps.replace(run.deps) {
-								discard_simple_delivered::<DT, Q>(entry_id, old_deps, &mut node.dep_tracker, &mut node.to_release);
-							}
-							passes.push(simple_api::StoragePassDataArgs {
-								param_id: entry.param_id,
-								dirty_state: run.dirty_state,
-								data,
-							});
-						} else {
-							Q::untrack_held(&run.deps, &entry_id, false, &mut node.dep_tracker);
-							node.to_release.push(run.deps);
-							if entry.target_tick().is_some() {
-								queue_evaluate(entry_id, entry, &mut node.to_evaluate);
-							}
-						}
+	for (mut node, mut output) in &mut nodes {
+		let node = &mut *node;
+		messages.clear();
+		{
+			let mut inbox = node.output_inbox.lock().unwrap();
+			std::mem::swap(&mut *inbox, &mut *messages);
+		}
+
+		for msg in messages.drain(..) {
+			match msg {
+				SimpleOutputMsg::Passed { entry_id, run_id, data } => {
+					let Some(entry) = node.entries.get_mut(entry_id) else { continue };
+					let Some(run) = entry.active_run.take() else { continue };
+					if run.run_id != run_id || !matches!(run.phase, SimpleRunPhase::Running { .. }) {
+						entry.active_run = Some(run);
+						continue;
 					}
-					SimpleOutputMsg::DroppedWithoutPass { entry_id, run_id } => {
-						let Some(entry) = node.entries.get(entry_id) else { continue };
-						let Some(run) = &entry.active_run else { continue };
-						if run.run_id == run_id
-							&& let SimpleRunPhase::Running { context, .. } = &run.phase
-							&& !context.is_cancelled()
-						{
-							panic!(
-								"Async compute task for {} finished and dropped all SimpleSenders without calling pass()",
-								std::any::type_name::<DT>(),
-							);
+					if let SimpleRunPhase::Running { query, .. } = &run.phase {
+						Q::untrack_waiting(query, &entry_id, &mut node.dep_tracker);
+					}
+					if entry.finish(run.dirty_state) {
+						Q::promote_held(&run.deps, &entry_id, &mut node.dep_tracker);
+						if let Some(old_deps) = entry.delivered_deps.replace(run.deps) {
+							discard_simple_delivered::<Q>(entry_id, old_deps, &mut node.dep_tracker, &mut node.to_release);
+						}
+						output.passes.push(simple_api::StoragePassDataArgs { param_id: entry.param_id, dirty_state: run.dirty_state, data });
+					} else {
+						Q::untrack_held(&run.deps, &entry_id, false, &mut node.dep_tracker);
+						node.to_release.push(run.deps);
+						if entry.target_tick().is_some() {
+							queue_evaluate(entry_id, entry, &mut node.to_evaluate);
 						}
 					}
 				}
-			}
-			if passes.len() > start {
-				batches.push((node_entity, start..passes.len()));
+				SimpleOutputMsg::DroppedWithoutPass { entry_id, run_id } => {
+					let Some(entry) = node.entries.get(entry_id) else { continue };
+					let Some(run) = &entry.active_run else { continue };
+					if run.run_id == run_id
+						&& let SimpleRunPhase::Running { context, .. } = &run.phase
+						&& !context.is_cancelled()
+					{
+						panic!(
+							"Async compute task for {} finished and dropped all SimpleSenders without calling pass()",
+							std::any::type_name::<DT>(),
+						);
+					}
+				}
 			}
 		}
 	}
-	if batches.is_empty() { return; }
-
-	let mut passer = params.p1();
-	for (fulfiller, range) in batches.drain(..).rev() {
-		batch.extend(passes.drain(range));
-		passer.pass_data(fulfiller, batch);
-		batch.clear();
-	}
-	passes.clear();
 }
 
 /// [`ComputeTarget`] for `bile_data::simple` async compute nodes.
@@ -1072,10 +1036,11 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 		Func: NodeFunction<DT::Params, SimpleSender<DT>, Marker, Query = Q>,
 	{
 		let mut slots = Vec::new();
-		Q::register_and_spawn_slots::<NodeQueryParams<Q>>(app, &mut slots);
+		Q::register_and_spawn_slots(app, &mut slots);
 		let _ = Func::SysParam::init_state(app.world_mut());
 		app.world_mut().spawn((
 			Name::new(std::any::type_name::<DT>()),
+			simple_api::Fulfiller::<DT>::default(),
 			SimpleAsyncNode::<DT, Q, Map, Func, Marker> {
 				map,
 				func: Some(func),
@@ -1096,15 +1061,32 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 			},
 		));
 		register_node_once::<SimpleAsyncNode<DT, Q, Map, Func, Marker>>(app, |app| {
-			app.register_component_as::<dyn simple_api::FulfillerAPI<DT>, SimpleAsyncNode<DT, Q, Map, Func, Marker>>();
-			app.add_systems(BileDataSchedule, (
-				propagate_dirty::<DT, Q, Map, Func, Marker>.in_set(BileDataSystemSet::PropagateDirty),
+			app.add_systems(
+				Exchange,
 				(
-					update_requests::<DT, Q, Map, Func, Marker>,
-					spawn_ready_tasks::<DT, Q, Map, Func, Marker>,
-				).chain().in_set(BileDataSystemSet::Request),
-				pass_outputs::<DT, Q, Map, Func, Marker>.in_set(BileDataSystemSet::PassData),
-			));
+					cost::<DT, Q, Map, Func, Marker>.in_set(ExchangeSet::Cost).run_if(crate::simple::storage::Costs::<DT>::pending),
+					handle::<DT, Q, Map, Func, Marker>.in_set(ExchangeSet::Handle).run_if(
+						|nodes: Query<&simple_api::Fulfiller<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>| {
+							nodes.iter().any(|n| !n.requests.is_empty() || !n.cancels.is_empty())
+						},
+					),
+					propagate_dirty::<DT, Q, Map, Func, Marker>
+						.in_set(ExchangeSet::Propagate)
+						.run_if(|pending: Res<crate::Pending>| Q::SLOT_COUNT > 0 && pending.active()),
+					(update_requests::<DT, Q, Map, Func, Marker>, spawn_ready_tasks::<DT, Q, Map, Func, Marker>)
+						.chain()
+						.in_set(ExchangeSet::Compute)
+						.run_if(|nodes: Query<&SimpleAsyncNode<DT, Q, Map, Func, Marker>>, pending: Res<crate::Pending>| {
+							(Q::SLOT_COUNT > 0 && pending.active()) || nodes.iter().any(|node| node.needs_update())
+						}),
+				),
+			);
+			app.add_systems(
+				BileDataSchedule,
+				pass_outputs::<DT, Q, Map, Func, Marker>
+					.in_set(BileDataSystemSet::PassData)
+					.run_if(|nodes: Query<&SimpleAsyncNode<DT, Q, Map, Func, Marker>>| nodes.iter().any(|node| node.has_output())),
+			);
 		});
 	}
 }

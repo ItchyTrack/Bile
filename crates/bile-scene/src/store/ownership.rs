@@ -1,18 +1,23 @@
 use bevy::prelude::*;
 use bile_data::{
-	DirtyState, ParamId, StateTick,
-	dyn_system_params::DynParam,
-	simple::{
-		api as simple_api,
-		ownership::{DynOwnershipFulfillerParams, OwnershipFulfillerAPI, OwnershipFulfillerParams, OwnershipTaker},
-	},
+	DirtyState,
+	ParamId,
+	StateTick,
 	setup::DirtiedTick,
+	simple::{api as simple_api, ownership::OwnershipTaker},
 };
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
+use super::{
+	ChildrenList,
+	LostNode,
+	SceneStore,
+	foreign::{ForeignChildren, ForeignNodes},
+	nodes::all_have_parent,
+	search::{ListedNodes, Needed, Search},
+};
 use crate::{SceneNodeAllocator, SceneNodeData, SceneNodeEntry, SceneNodeId, SceneNodeRequest, SceneNodes};
-use super::{ChildrenList, LostNode, SceneStore, foreign::{ForeignChildren, ForeignNodes}, nodes::all_have_parent, search::{ListedNodes, Needed, Search}};
 
 // ============================ Taking ============================
 
@@ -24,7 +29,7 @@ pub(super) fn take_nodes(
 		simple_api::Requester<SceneNodeData>,
 		OwnershipTaker<SceneNodeData>,
 	)>,
-	tick: Res<StateTick>,
+	tick: Res<StateTick>, streams: Res<bile_data::streaming::storage::Storage<crate::SceneChildrenData>>,
 ) {
 	let (store, ..) = params.p0();
 	let (store_entity, store, ..) = store.into_inner();
@@ -50,7 +55,9 @@ pub(super) fn take_nodes(
 		let Some(entries) = entries else { continue }; // it changed after the edit was prepared, apply_edits prepares it again
 		store.continue_lists(&entries, &scene, foreign, children);
 		for (id, entry, node_children) in entries {
-			if let Some(param_id) = children.param_id(id) { store.continue_children_list(param_id, id, node_children); }
+			if let Some(param_id) = streams.param_id(&id) {
+				store.continue_children_list(param_id, id, node_children);
+			}
 			store.store(id, entry, node_children.iter().filter_map(|&child| Some((child, scene.data(child)??))), &mut allocator);
 			store.awaited.insert(id, now);
 			taken.push(id);
@@ -116,20 +123,8 @@ impl SceneStore {
 
 // ============================ Losing ============================
 
-pub(super) struct StoreOwnershipParams;
-
-impl DynParam<OwnershipFulfillerParams<SceneNodeData>> for StoreOwnershipParams {
-	type Param = ResMut<'static, SceneNodeAllocator>;
-}
-
-impl OwnershipFulfillerAPI<SceneNodeData> for SceneStore {
-	fn lose_ownership(
-		&mut self,
-		ownership_params: &mut DynOwnershipFulfillerParams<SceneNodeData>,
-		params: &[SceneNodeId],
-		tick: DirtiedTick,
-	) -> SmallVec<[ParamId; 4]> {
-		let mut allocator = ownership_params.get::<StoreOwnershipParams>();
+impl SceneStore {
+	pub(super) fn lose_ownership(&mut self, allocator: &mut SceneNodeAllocator, params: &[SceneNodeId], tick: DirtiedTick) -> SmallVec<[ParamId; 4]> {
 		let dirty_state = DirtyState::Dirty(tick);
 		let mut requested = SmallVec::new();
 		for &id in params {
@@ -154,8 +149,12 @@ impl OwnershipFulfillerAPI<SceneNodeData> for SceneStore {
 			}
 			// Without the node the store does not need the places of its children. A stored parent still needs the place of the node
 			// itself, and then the store still lists the node and its descendants. Without a parent the new source lists them.
-			for child in self.groups.children(id) { self.groups.remove(child, &mut self.diffs, &mut allocator); }
-			if self.groups.parent(id) == Some(None) { self.groups.remove(id, &mut self.diffs, &mut allocator); }
+			for child in self.groups.children(id) {
+				self.groups.remove(child, &mut self.diffs, allocator);
+			}
+			if self.groups.parent(id) == Some(None) {
+				self.groups.remove(id, &mut self.diffs, allocator);
+			}
 			self.changed = true;
 		}
 		requested
