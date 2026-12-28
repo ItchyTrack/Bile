@@ -16,7 +16,6 @@
 //! It defines a few APIs ([`simple::api`], [`streaming::api`], [`streaming::gather`]) and implemntations for them that work in most cases but defining more APIs is totally possible.
 //!
 
-
 #![allow(type_alias_bounds)]
 
 pub mod async_compute;
