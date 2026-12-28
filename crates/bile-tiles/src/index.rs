@@ -793,7 +793,9 @@ mod tests {
 		assert_eq!(overlapping(&index, world), [near, far, huge]);
 		let quadrant = NonZeroRegion::new(IVec3::splat(-(1 << 30)), UVec3::splat(1 << 30)).unwrap();
 		assert_eq!(overlapping(&index, quadrant), [near, huge]);
-		assert_eq!(index.keys_covering_point(IVec3::splat(-100)), [near, huge]);
+		let mut covering = index.keys_covering_point(IVec3::splat(-100));
+		covering.sort();
+		assert_eq!(covering, [near, huge]);
 
 		for key in [near, far, huge] {
 			index.remove(key);

@@ -314,15 +314,15 @@ impl<Index: Copy + std::fmt::Debug + PartialEq> BVH<Index> {
 	///
 	/// # Example
 	/// ```
-	/// # use bevy::math::Vec3;
-	/// # use crate::bile_math::bvh::BVH;
+	/// # use bevy_math::Vec3;
+	/// # use bile_math::bvh::BVH;
 	/// #
 	/// let item0 = (0u32, (Vec3::ZERO, Vec3::ONE));
 	/// let item1 = (1u32, (Vec3::splat(2.0), Vec3::splat(3.0)));
 	///
 	/// let bvh = BVH::new(vec![
-	/// 	item0,
-	/// 	item1,
+	///     item0,
+	///     item1,
 	/// ]);
 	///
 	/// let (_nodes, items) = bvh.internals();
