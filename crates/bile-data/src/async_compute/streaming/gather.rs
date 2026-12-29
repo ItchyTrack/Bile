@@ -43,7 +43,7 @@ pub struct GatherAsyncNode<DT: DataType, Q: NodeQuery, Map, Func, Marker> {
 	_marker: PhantomData<fn() -> Marker>,
 }
 
-fn cancel<DT, Q, Map, Func, Marker>(mut nodes: Query<(&mut GatherAsyncNode<DT, Q, Map, Func, Marker>, &mut gather::ProducerCancels<DT>)>)
+fn cancel<DT, Q, Map, Func, Marker>(mut nodes: Query<&mut GatherAsyncNode<DT, Q, Map, Func, Marker>>, shared: Res<gather::GatherCancels<DT>>)
 where
 	DT: DataType,
 	Q: NodeQuery,
@@ -51,14 +51,14 @@ where
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	for (mut node, mut input) in &mut nodes {
-		for cancel in input.cancels.drain(..) {
+	for mut node in &mut nodes {
+		for &cancel in &shared.cancels {
 			node.core.events.push(StreamEvent::Cancel(cancel.param_id, cancel.range));
 		}
 	}
 }
 
-fn handle<DT, Q, Map, Func, Marker>(mut nodes: Query<(&mut GatherAsyncNode<DT, Q, Map, Func, Marker>, &mut gather::ProducerRequests<DT>)>)
+fn handle<DT, Q, Map, Func, Marker>(mut nodes: Query<&mut GatherAsyncNode<DT, Q, Map, Func, Marker>>, shared: Res<gather::GatherRequests<DT>>)
 where
 	DT: DataType,
 	Q: NodeQuery,
@@ -66,9 +66,9 @@ where
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	for (mut node, mut input) in &mut nodes {
-		for request in input.requests.drain(..) {
-			node.core.events.push(StreamEvent::Request(request.stream_id, request.param_id, request.params, request.allowed_tick));
+	for mut node in &mut nodes {
+		for request in &shared.requests {
+			node.core.events.push(StreamEvent::Request(request.stream_id, request.param_id, request.params.clone(), request.allowed_tick));
 		}
 	}
 }
@@ -176,19 +176,15 @@ impl<DT: DataType> ComputeTarget for GatherTarget<DT> {
 			app.register_gather::<DT>();
 			app.add_systems(
 				crate::CancelSchedule,
-				cancel::<DT, Q, Map, Func, Marker>.after(gather::cancel::<DT>).run_if(
-					|nodes: Query<&gather::ProducerCancels<DT>, With<GatherAsyncNode<DT, Q, Map, Func, Marker>>>| {
-						nodes.iter().any(|n| !n.cancels.is_empty())
-					},
-				),
+				cancel::<DT, Q, Map, Func, Marker>
+					.after(gather::cancel::<DT>)
+					.run_if(|shared: Res<gather::GatherCancels<DT>>| !shared.cancels.is_empty()),
 			);
 			app.add_systems(
 				RequestSchedule,
-				handle::<DT, Q, Map, Func, Marker>.after(gather::distribute::<DT>).run_if(
-					|nodes: Query<&gather::ProducerRequests<DT>, With<GatherAsyncNode<DT, Q, Map, Func, Marker>>>| {
-						nodes.iter().any(|n| !n.requests.is_empty())
-					},
-				),
+				handle::<DT, Q, Map, Func, Marker>
+					.after(gather::distribute::<DT>)
+					.run_if(|shared: Res<gather::GatherRequests<DT>>| !shared.requests.is_empty()),
 			);
 			app.add_systems(
 				PropagateDirtySchedule,

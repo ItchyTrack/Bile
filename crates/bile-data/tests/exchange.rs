@@ -25,7 +25,7 @@ use bile_data::{
 	},
 	streaming::{
 		api as stream,
-		gather::{BileRegisterGather, Producer, ProducerCancels, ProducerDirties, ProducerFinishes, ProducerPushes, ProducerRequests},
+		gather::{BileRegisterGather, GatherCancels, GatherRequests, Producer, ProducerDirties, ProducerFinishes, ProducerPushes},
 		storage::BileAddStreamingStorage,
 	},
 };
@@ -128,10 +128,12 @@ fn gathered_streams_finish_after_all_producers_and_keep_local_ids() {
 	let a = app.world_mut().spawn(a).id();
 	let b = app.world_mut().spawn(b).id();
 	flush(app.world_mut());
+	let stream_id = {
+		let shared = app.world().resource::<GatherRequests<Number>>();
+		assert_eq!(shared.requests.len(), 2);
+		shared.requests.iter().find(|r| r.params == 20).unwrap().stream_id
+	};
 	for (i, entity) in producers.into_iter().enumerate() {
-		let producer = app.world().get::<ProducerRequests<Number>>(entity).unwrap();
-		assert_eq!(producer.requests.len(), 2);
-		let stream_id = producer.requests.iter().find(|r| r.params == 20).unwrap().stream_id;
 		app.world_mut().get_mut::<ProducerPushes<Number>>(entity).unwrap().pushes.push(stream::StoragePushArgs {
 			stream_id,
 			dirty_state: DirtyState::UpToDate,
@@ -248,17 +250,19 @@ fn only_the_last_subscriber_cancels_the_upstream_stream() {
 		app.world_mut().spawn(requests).id()
 	});
 	flush(app.world_mut());
-	let mut source = app.world_mut().get_mut::<ProducerRequests<Number>>(producer).unwrap();
-	assert_eq!(source.requests.len(), 1);
-	let upstream = source.requests.pop().unwrap();
+	let upstream = {
+		let mut source = app.world_mut().resource_mut::<GatherRequests<Number>>();
+		assert_eq!(source.requests.len(), 1);
+		source.requests.pop().unwrap()
+	};
 
 	app.world_mut().despawn(first);
 	flush(app.world_mut());
-	assert!(app.world().get::<ProducerCancels<Number>>(producer).unwrap().cancels.is_empty());
+	assert!(app.world().resource::<GatherCancels<Number>>().cancels.is_empty());
 
 	app.world_mut().despawn(second);
 	flush(app.world_mut());
-	let source = app.world().get::<ProducerCancels<Number>>(producer).unwrap();
+	let source = app.world().resource::<GatherCancels<Number>>();
 	assert_eq!(source.cancels, [stream::CancelArgs { param_id: upstream.param_id, range: CancelRange::ALL }]);
 }
 
@@ -291,10 +295,9 @@ fn a_stream_input_is_ready_only_after_the_final_part() {
 	requests.request(StorageRequestArgs { params: &1, allowed_tick: DirtyState::UpToDate });
 	let reader = app.world_mut().spawn(requests).id();
 	app.update();
-	assert!(app.world().get::<ProducerRequests<Number>>(source).unwrap().requests.is_empty());
+	assert!(app.world().resource::<GatherRequests<Number>>().requests.is_empty());
 	app.update();
-	let mut producer = app.world_mut().get_mut::<ProducerRequests<Number>>(source).unwrap();
-	let stream_id = producer.requests.pop().expect("upstream request in the next request stage").stream_id;
+	let stream_id = app.world_mut().resource_mut::<GatherRequests<Number>>().requests.pop().expect("upstream request in the next request stage").stream_id;
 	app.world_mut().get_mut::<ProducerPushes<Number>>(source).unwrap().pushes.push(stream::StoragePushArgs {
 		stream_id,
 		dirty_state: DirtyState::UpToDate,
@@ -391,8 +394,7 @@ fn a_late_subscriber_starts_a_new_stream_after_the_first_push() {
 	first.request(&request);
 	app.world_mut().spawn(first);
 	app.update();
-	let mut source = app.world_mut().get_mut::<ProducerRequests<Number>>(producer).unwrap();
-	let stream_id = source.requests.pop().unwrap().stream_id;
+	let stream_id = app.world_mut().resource_mut::<GatherRequests<Number>>().requests.pop().unwrap().stream_id;
 	app.world_mut().get_mut::<ProducerPushes<Number>>(producer).unwrap().pushes.push(stream::StoragePushArgs {
 		stream_id,
 		dirty_state: DirtyState::UpToDate,
@@ -403,7 +405,7 @@ fn a_late_subscriber_starts_a_new_stream_after_the_first_push() {
 	late.request(&request);
 	app.world_mut().spawn(late);
 	app.update();
-	let source = app.world().get::<ProducerRequests<Number>>(producer).unwrap();
+	let source = app.world().resource::<GatherRequests<Number>>();
 	assert_eq!(source.requests.len(), 1);
 	assert_ne!(source.requests[0].stream_id, stream_id);
 }
@@ -422,8 +424,7 @@ fn dirty_notifications_cross_simple_and_gather_in_one_tick() {
 	streams.request(&stream::StorageRequestArgs { params: &3, allowed_tick: DirtyState::UpToDate });
 	let producer = app.world_mut().spawn((Producer::<Number>::default(), streams)).id();
 	app.update();
-	let mut source = app.world_mut().get_mut::<ProducerRequests<Number>>(producer).unwrap();
-	let upstream = source.requests.pop().unwrap();
+	let upstream = app.world_mut().resource_mut::<GatherRequests<Number>>().requests.pop().unwrap();
 	app.world_mut().get_mut::<ProducerFinishes<Number>>(producer).unwrap().finishes.push(upstream.stream_id);
 	app.update();
 
@@ -669,7 +670,7 @@ fn cancelling_submitted_work_preserves_unrelated_queued_requests() {
 	let reader = app.world_mut().spawn((simple, streaming)).id();
 	app.update();
 	let world = app.world_mut();
-	let previous = world.get_mut::<ProducerRequests<Number>>(producer).unwrap().requests.pop().unwrap();
+	let previous = world.resource_mut::<GatherRequests<Number>>().requests.pop().unwrap();
 	let mut simple = world.get_mut::<Requests<Number>>(reader).unwrap();
 	let next = simple.request(request(&2));
 	cancel(world, reader, &[CancelArgs { param_id: old, range: CancelRange::ALL }]);
@@ -682,9 +683,9 @@ fn cancelling_submitted_work_preserves_unrelated_queued_requests() {
 	assert!(world.resource::<Storage<Number>>().get(&1).is_none());
 	let passed = world.get::<Passed<Number>>(reader).unwrap().passed.last().unwrap();
 	assert_eq!((passed.param_id, passed.data), (next, 2));
-	let source = world.get::<ProducerCancels<Number>>(producer).unwrap();
+	let source = world.resource::<GatherCancels<Number>>();
 	assert_eq!(source.cancels, [stream::CancelArgs { param_id: previous.param_id, range: CancelRange::ALL }]);
-	let source = world.get::<ProducerRequests<Number>>(producer).unwrap();
+	let source = world.resource::<GatherRequests<Number>>();
 	assert_eq!(source.requests.len(), 1);
 	assert_eq!(source.requests[0].params, 2);
 }

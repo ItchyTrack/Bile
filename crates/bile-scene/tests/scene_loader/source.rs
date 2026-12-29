@@ -337,16 +337,15 @@ impl TestSource {
 	fn cost(mut costs: SceneCosts<Self>) { costs.bid(Self::has); }
 
 	fn cancel(
+		lists: Res<gather::GatherCancels<SceneNodesData>>,
 		sources: Query<(
 			&mut Self,
-			&mut gather::ProducerCancels<SceneNodesData>,
 			&mut streaming_api::FulfillerCancels<SceneChildrenData>,
 			&mut simple_api::FulfillerCancels<SceneNodeData>,
 		)>,
 	) {
-		for (mut source, mut lists, mut children, mut nodes) in sources {
+		for (mut source, mut children, mut nodes) in sources {
 			source.cancel_lists(&lists.cancels);
-			lists.cancels.clear();
 			source.cancel_children(&children.cancels);
 			children.cancels.clear();
 			source.cancel_nodes(&nodes.cancels);
@@ -355,17 +354,16 @@ impl TestSource {
 	}
 
 	fn handle(
+		lists: Res<gather::GatherRequests<SceneNodesData>>,
 		sources: Query<(
 			&mut Self,
-			&mut gather::ProducerRequests<SceneNodesData>,
 			&mut streaming_api::FulfillerRequests<SceneChildrenData>,
 			&mut simple_api::FulfillerRequests<SceneNodeData>,
 		)>,
 	) {
-		for (mut source, mut lists, mut children, mut nodes) in sources {
+		for (mut source, mut children, mut nodes) in sources {
 			if !lists.requests.is_empty() {
 				source.request_lists(&lists.requests);
-				lists.requests.clear();
 			}
 			source.request_children(&mut children.requests);
 			source.request_nodes(&mut nodes.requests);

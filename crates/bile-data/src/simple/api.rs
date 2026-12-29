@@ -96,7 +96,7 @@ pub(super) fn remove<DT: DataType>(
 	let Ok((node, cancels)) = nodes.get_mut(event.entity) else { return };
 	removed.0.extend(node.mapped.iter().map(|(_, &param_id)| (event.entity, CancelArgs { param_id, range: CancelRange::ALL })));
 	if let Some(mut cancels) = cancels {
-		removed.0.extend(cancels.cancels.drain(..).map(|cancel| (event.entity, cancel)));
+		removed.0.extend(cancels.cancels.drain(..).filter(|cancel| cancel.range.is_all()).map(|cancel| (event.entity, cancel)));
 	}
 }
 

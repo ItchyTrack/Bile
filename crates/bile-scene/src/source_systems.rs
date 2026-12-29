@@ -14,7 +14,7 @@ use bile_data::{
 	streaming,
 	streaming::{
 		api as stream,
-		gather::{BileRegisterGather, Producer},
+		gather::{BileRegisterGather, GatherCancels, GatherRequests, Producer},
 		storage::Costs as StreamCosts,
 	},
 };
@@ -95,19 +95,15 @@ pub fn register_scene_source<C: Component, Cost, Cancel, Handle, Transfer>(
 }
 
 fn has_input<C: Component>(
-	sources: Query<
-		(&streaming::gather::ProducerRequests<SceneNodesData>, &stream::FulfillerRequests<SceneChildrenData>, &api::FulfillerRequests<SceneNodeData>),
-		With<C>,
-	>,
+	lists: Res<GatherRequests<SceneNodesData>>,
+	sources: Query<(&stream::FulfillerRequests<SceneChildrenData>, &api::FulfillerRequests<SceneNodeData>), With<C>>,
 ) -> bool {
-	sources.iter().any(|(lists, children, nodes)| !lists.requests.is_empty() || !children.requests.is_empty() || !nodes.requests.is_empty())
+	!lists.requests.is_empty() || sources.iter().any(|(children, nodes)| !children.requests.is_empty() || !nodes.requests.is_empty())
 }
 
 fn has_cancels<C: Component>(
-	sources: Query<
-		(&streaming::gather::ProducerCancels<SceneNodesData>, &stream::FulfillerCancels<SceneChildrenData>, &api::FulfillerCancels<SceneNodeData>),
-		With<C>,
-	>,
+	lists: Res<GatherCancels<SceneNodesData>>,
+	sources: Query<(&stream::FulfillerCancels<SceneChildrenData>, &api::FulfillerCancels<SceneNodeData>), With<C>>,
 ) -> bool {
-	sources.iter().any(|(lists, children, nodes)| !lists.cancels.is_empty() || !children.cancels.is_empty() || !nodes.cancels.is_empty())
+	!lists.cancels.is_empty() || sources.iter().any(|(children, nodes)| !children.cancels.is_empty() || !nodes.cancels.is_empty())
 }

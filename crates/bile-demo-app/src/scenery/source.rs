@@ -363,16 +363,15 @@ impl ScenerySource {
 	fn cost(mut costs: SceneCosts<Self>, ids: Res<SceneryIds>) { costs.bid(|source, id| ids.node(id).is_some() && !source.lost.contains_key(&id)); }
 
 	fn cancel(
+		lists: Res<gather::GatherCancels<SceneNodesData>>,
 		sources: Query<(
 			&mut Self,
-			&mut gather::ProducerCancels<SceneNodesData>,
 			&mut streaming_api::FulfillerCancels<SceneChildrenData>,
 			&mut simple_api::FulfillerCancels<SceneNodeData>,
 		)>,
 	) {
-		for (mut source, mut lists, mut children, mut nodes) in sources {
+		for (mut source, mut children, mut nodes) in sources {
 			source.cancel_lists(&lists.cancels);
-			lists.cancels.clear();
 			source.cancel_children(&children.cancels);
 			children.cancels.clear();
 			source.cancel_nodes(&nodes.cancels);
@@ -381,18 +380,17 @@ impl ScenerySource {
 	}
 
 	fn handle(
+		lists: Res<gather::GatherRequests<SceneNodesData>>,
 		sources: Query<(
 			&mut Self,
-			&mut gather::ProducerRequests<SceneNodesData>,
 			&mut streaming_api::FulfillerRequests<SceneChildrenData>,
 			&mut simple_api::FulfillerRequests<SceneNodeData>,
 		)>,
 		ids: Res<SceneryIds>, mut requester: simple_api::Requester<Heightmap>,
 	) {
-		for (mut source, mut lists, mut children, mut nodes) in sources {
+		for (mut source, mut children, mut nodes) in sources {
 			if !lists.requests.is_empty() {
 				source.request_lists(&lists.requests);
-				lists.requests.clear();
 			}
 			source.request_children(&ids, &mut children.requests);
 			source.request_nodes(&ids, &mut requester, &mut nodes.requests);
