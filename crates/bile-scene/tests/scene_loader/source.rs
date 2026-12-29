@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use bevy::prelude::*;
 use bile_data::{
-	DirtyState, ParamId, StateTick, cancel_range::CancelRange, setup::DirtiedTick, simple::{
+	DirtyState, IdAllocator, ParamId, StateTick, cancel_range::CancelRange, setup::DirtiedTick, simple::{
 		api as simple_api,
 		ownership::Take,
 	},
@@ -36,7 +36,8 @@ pub struct TestSource {
 	pub lost: HashMap<SceneNodeId, DirtyState>, // since when they belong to another source
 	pub passing: Vec<TestGiven>,
 	pub awaited: HashMap<SceneNodeId, DirtyState>, // taken, but the previous source did not pass them yet
-	pub own_requests: HashMap<ParamId, SceneNodeId>, // for what it takes
+	pub own_requests: HashMap<simple_api::RequesterParamId, SceneNodeId>, // for what it takes
+	own_ids: IdAllocator<simple_api::RequesterParamId>,
 	pub slow: HashSet<SceneNodeId>, // not passed yet
 	pub slow_lists: bool,
 	pub slow_children: bool,
@@ -318,7 +319,8 @@ pub fn take_back(
 	let dirtied_tick = tick.dirtied_tick();
 	let now = DirtyState::Dirty(dirtied_tick);
 	for &id in &ids {
-		let param_id = requests.request(simple_api::StorageRequestArgs { params: &id, allowed_tick: now });
+		let param_id = source.own_ids.alloc();
+		requests.requests.push(simple_api::StorageRequestArgs { param_id, params: id, allowed_tick: now });
 		let (_, entry) = scene.get(id).expect("What takes a node has to know it");
 		source.take(id, entry.unwrap(), now);
 		source.own_requests.insert(param_id, id);
@@ -330,21 +332,19 @@ pub fn take_back(
 	}
 }
 
-pub fn cancel_received(source: Single<(&mut TestSource, &mut simple_api::Requests<SceneNodeData>, &mut simple_api::Cancels<SceneNodeData>)>) {
-	let (mut source, mut requests, mut output) = source.into_inner();
-	let TestSource { own_requests, awaited, passing, .. } = &mut *source;
-	let cancels: Vec<_> = own_requests
-		.extract_if(|_, id| !awaited.contains_key(id) && !passing.iter().any(|lost| lost.id == *id && lost.awaited.is_some()))
-		.map(|(param_id, _)| simple_api::CancelArgs { param_id, range: CancelRange::ALL })
-		.collect();
-	if !cancels.is_empty() {
-		requests.cancel(&mut output, &cancels);
+pub fn cancel_received(source: Single<(&mut TestSource, &mut simple_api::Cancels<SceneNodeData>)>) {
+	let (mut source, mut output) = source.into_inner();
+	let TestSource { own_requests, own_ids, awaited, passing, .. } = &mut *source;
+	for (param_id, _) in own_requests.extract_if(|_, id| !awaited.contains_key(id) && !passing.iter().any(|lost| lost.id == *id && lost.awaited.is_some())) {
+		own_ids.free(param_id);
+		output.cancels.push(simple_api::RequesterCancelArgs { param_id, range: CancelRange::ALL });
 	}
 }
 
 impl TestSource {
 	pub(super) fn register(app: &mut App) {
-		app.register_required_components::<TestSource, simple_api::Requests<SceneNodeData>>();
+		app.register_required_components::<TestSource, simple_api::Requests<SceneNodeData>>()
+			.register_required_components::<TestSource, simple_api::Cancels<SceneNodeData>>();
 		register_scene_source::<Self, _, _, _, _>(app, Self::cost, Self::cancel, Self::handle, Self::transfer);
 	}
 

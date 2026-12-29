@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use bevy::prelude::*;
-use bile_data::{DirtyState, ParamId, cancel_range::CancelRange, simple::api as simple_api, streaming::api as streaming_api};
+use bile_data::{DirtyState, IdAllocator, cancel_range::CancelRange, simple::api as simple_api, streaming::api as streaming_api};
 use bile_scene::{SceneChildrenData, SceneNodeData, SceneNodeId, SceneNodesData, SceneNodesDiff};
 
 use crate::setup::{Request, scene_request};
@@ -11,26 +11,35 @@ use crate::setup::{Request, scene_request};
 /// Counts what it is told about the nodes it requested.
 #[derive(Component, Default)]
 pub struct Reader {
+	ids: IdAllocator<simple_api::RequesterParamId>,
 	pub dirtied: usize,
 }
 
 impl Reader {
 	pub(super) fn pass_data(&mut self, _: &[simple_api::PassDataArgs<SceneNodeData>]) {}
-	pub(super) fn dirty_data(&mut self, dirtied: &[simple_api::DirtyDataArgs<SceneNodeData>]) { self.dirtied += dirtied.len(); }
-	pub(super) fn fail(&mut self, _: &[simple_api::FailArgs]) {
+	pub(super) fn dirty_data(&mut self, dirtied: &[simple_api::RequesterDirtyDataArgs<SceneNodeData>]) { self.dirtied += dirtied.len(); }
+	pub(super) fn fail(&mut self, _: &[simple_api::RequesterFailArgs]) {
 		unreachable!("Every node has a source");
 	}
 }
 
-pub fn read(app: &mut App, reader: Entity, id: SceneNodeId, allowed_tick: DirtyState) -> ParamId {
-	let id = app.world_mut().get_mut::<simple_api::Requests<SceneNodeData>>(reader).unwrap().request(simple_api::StorageRequestArgs { params: &id, allowed_tick });
+pub fn read(app: &mut App, reader: Entity, id: SceneNodeId, allowed_tick: DirtyState) -> simple_api::RequesterParamId {
+	let param_id = app.world_mut().get_mut::<Reader>(reader).unwrap().ids.alloc();
+	app.world_mut().get_mut::<simple_api::Requests<SceneNodeData>>(reader).unwrap().requests.push(simple_api::StorageRequestArgs {
+		param_id,
+		params: id,
+		allowed_tick,
+	});
 	bile_data::flush(app.world_mut());
-	id
+	param_id
 }
 
-pub fn cancel_read(app: &mut App, reader: Entity, param_id: ParamId) {
-	let (mut requests, mut output) = app.world_mut().query::<(&mut simple_api::Requests<SceneNodeData>, &mut simple_api::Cancels<SceneNodeData>)>().get_mut(app.world_mut(), reader).unwrap();
-	requests.cancel(&mut output, &[simple_api::CancelArgs { param_id, range: CancelRange::ALL }]);
+pub fn cancel_read(app: &mut App, reader: Entity, param_id: simple_api::RequesterParamId) {
+	app.world_mut().get_mut::<Reader>(reader).unwrap().ids.free(param_id);
+	app.world_mut().get_mut::<simple_api::Cancels<SceneNodeData>>(reader).unwrap().cancels.push(simple_api::RequesterCancelArgs {
+		param_id,
+		range: CancelRange::ALL,
+	});
 	bile_data::flush(app.world_mut());
 }
 
@@ -38,6 +47,8 @@ pub fn cancel_read(app: &mut App, reader: Entity, param_id: ParamId) {
 
 #[derive(Component, Default)]
 pub struct ListReader {
+	ids: IdAllocator<streaming_api::RequesterParamId>,
+	stream_ids: IdAllocator<streaming_api::RequesterStreamId>,
 	listed: HashSet<SceneNodeId>,
 	pub ever_listed: HashSet<SceneNodeId>,
 	dirtied: usize,
@@ -53,7 +64,7 @@ impl ListReader {
 		}
 	}
 	pub(super) fn finish(&mut self, _: &[streaming_api::FinishArgs]) {}
-	pub(super) fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<SceneNodesData>]) {
+	pub(super) fn dirty_data(&mut self, dirtied: &[streaming_api::RequesterDirtyDataArgs<SceneNodesData>]) {
 		self.dirtied += dirtied.len();
 		for dirtied in dirtied {
 			match dirtied.diff {
@@ -71,9 +82,17 @@ impl ListReader {
 }
 
 pub fn read_list(app: &mut App, request: Request) -> Entity {
-	let reader = app.world_mut().spawn(ListReader::default()).id();
+	let mut list_reader = ListReader::default();
+	let param_id = list_reader.ids.alloc();
+	let stream_id = list_reader.stream_ids.alloc();
+	let reader = app.world_mut().spawn(list_reader).id();
 	let params = scene_request(request);
-	app.world_mut().get_mut::<streaming_api::Requests<SceneNodesData>>(reader).unwrap().request(&streaming_api::StorageRequestArgs { params: &params, allowed_tick: DirtyState::UpToDate });
+	app.world_mut().get_mut::<streaming_api::Requests<SceneNodesData>>(reader).unwrap().requests.push(streaming_api::StorageRequestArgs {
+		stream_id,
+		param_id,
+		params,
+		allowed_tick: DirtyState::UpToDate,
+	});
 	bile_data::flush(app.world_mut());
 	reader
 }
@@ -90,6 +109,8 @@ pub fn list_result(app: &App, reader: Entity) -> (Vec<SceneNodeId>, usize, bool)
 
 #[derive(Component, Default)]
 pub struct ChildrenReader {
+	ids: IdAllocator<streaming_api::RequesterParamId>,
+	stream_ids: IdAllocator<streaming_api::RequesterStreamId>,
 	children: HashSet<SceneNodeId>,
 	dirtied: usize,
 	stale: bool,
@@ -103,7 +124,7 @@ impl ChildrenReader {
 		}
 	}
 	pub(super) fn finish(&mut self, _: &[streaming_api::FinishArgs]) {}
-	pub(super) fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<SceneChildrenData>]) {
+	pub(super) fn dirty_data(&mut self, dirtied: &[streaming_api::RequesterDirtyDataArgs<SceneChildrenData>]) {
 		self.dirtied += dirtied.len();
 		for dirtied in dirtied {
 			match dirtied.diff {
@@ -120,15 +141,23 @@ impl ChildrenReader {
 }
 
 pub fn read_children(app: &mut App, id: SceneNodeId, allowed_tick: DirtyState) -> Entity {
-	let reader = app.world_mut().spawn(ChildrenReader::default()).id();
-	app.world_mut().get_mut::<streaming_api::Requests<SceneChildrenData>>(reader).unwrap().request(&streaming_api::StorageRequestArgs { params: &id, allowed_tick });
+	let mut children_reader = ChildrenReader::default();
+	let param_id = children_reader.ids.alloc();
+	let stream_id = children_reader.stream_ids.alloc();
+	let reader = app.world_mut().spawn(children_reader).id();
+	app.world_mut().get_mut::<streaming_api::Requests<SceneChildrenData>>(reader).unwrap().requests.push(streaming_api::StorageRequestArgs {
+		stream_id,
+		param_id,
+		params: id,
+		allowed_tick,
+	});
 	bile_data::flush(app.world_mut());
 	reader
 }
 
 /// The children, how often they were dirtied, and if they have to be requested again.
 pub fn children_result(app: &App, reader: Entity) -> (Vec<SceneNodeId>, usize, bool) {
-	let ChildrenReader { children, dirtied, stale } = app.world().get(reader).unwrap();
+	let ChildrenReader { children, dirtied, stale, .. } = app.world().get(reader).unwrap();
 	let mut children: Vec<_> = children.iter().copied().collect();
 	children.sort();
 	(children, *dirtied, *stale)

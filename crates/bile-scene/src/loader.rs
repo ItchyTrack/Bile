@@ -1,8 +1,8 @@
 use bevy::prelude::*;
 use bile_data::{
-	BileDataSchedule, BileDataSystemSet, DirtyState, IdMap, ParamId, cancel_range::CancelRange,
+	BileDataSchedule, BileDataSystemSet, DirtyState, IdAllocator, IdMap, cancel_range::CancelRange,
 	streaming::{
-		api::{self as streaming_api, CancelArgs, DirtyDataArgs, FinishArgs, PushArgs, StorageRequestArgs, StreamId},
+		api::{self as streaming_api, FinishArgs, PushArgs, RequesterCancelArgs, RequesterDirtyDataArgs, RequesterParamId, RequesterStreamId, StorageRequestArgs},
 		storage::BileAddStreamingStorage,
 	},
 };
@@ -59,14 +59,16 @@ impl LoaderWants {
 pub(crate) struct LoaderRequests {
 	used: Vec<SceneNodeRequest>,
 	next: Vec<SceneNodeRequest>, // replace `used` when they are answered, and the nodes for `used` can be loaded or the loader moved away from them
+	ids: IdAllocator<RequesterParamId>,
+	stream_ids: IdAllocator<RequesterStreamId>,
 	requested: FxHashMap<SceneNodeRequest, RequestedNodes>, // for `used` and `next`
-	by_param: IdMap<ParamId, SceneNodeRequest>,
+	by_param: IdMap<RequesterParamId, SceneNodeRequest>,
 	changed: bool, // if the listed nodes changed since the last update_wants
 }
 
 struct RequestedNodes {
-	param_id: ParamId,
-	stream_id: StreamId,
+	param_id: RequesterParamId,
+	stream_id: RequesterStreamId,
 	listed: Option<FxHashSet<SceneNodeId>>, // None if it is not known
 	incoming: FxHashSet<SceneNodeId>, // from the stream, replace `listed` when it is finished and not stale
 	streaming: bool,
@@ -74,7 +76,7 @@ struct RequestedNodes {
 }
 
 impl LoaderRequests {
-	fn streaming(&mut self, stream_id: StreamId, param_id: ParamId) -> Option<&mut RequestedNodes> {
+	fn streaming(&mut self, stream_id: RequesterStreamId, param_id: RequesterParamId) -> Option<&mut RequestedNodes> {
 		self.requested.get_mut(self.by_param.get(param_id)?).filter(|nodes| nodes.streaming && nodes.stream_id == stream_id)
 	}
 
@@ -103,6 +105,7 @@ impl LoaderRequests {
 
 	fn finish(&mut self, finishes: &[FinishArgs]) {
 		for &FinishArgs { stream_id, param_id } in finishes {
+			self.stream_ids.free(stream_id);
 			let Some(nodes) = self.streaming(stream_id, param_id) else { continue };
 			nodes.streaming = false;
 			let incoming = std::mem::take(&mut nodes.incoming);
@@ -112,8 +115,8 @@ impl LoaderRequests {
 		}
 	}
 
-	fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<SceneNodesData>]) {
-		for &DirtyDataArgs { param_id, diff, .. } in dirtied {
+	fn dirty_data(&mut self, dirtied: &[RequesterDirtyDataArgs<SceneNodesData>]) {
+		for &RequesterDirtyDataArgs { param_id, diff, .. } in dirtied {
 			let Some(nodes) = self.by_param.get(param_id).and_then(|request| self.requested.get_mut(request)) else { continue };
 			nodes.stale |= nodes.streaming || diff.is_none(); // it is not known if the stream already includes the diff
 			let Some(listed) = &mut nodes.listed else { continue };
@@ -165,32 +168,36 @@ pub(crate) fn update_wants(
 	}
 }
 
-fn cancel_lists(mut loaders: Query<(&mut LoaderRequests, &mut streaming_api::Requests<SceneNodesData>, &mut streaming_api::Cancels<SceneNodesData>)>) {
-	for (mut requests, mut column, mut output) in &mut loaders {
-		let LoaderRequests { used, next, requested, by_param, .. } = &mut *requests;
-		let mut cancels = Vec::new();
+fn cancel_lists(mut loaders: Query<(&mut LoaderRequests, &mut streaming_api::Cancels<SceneNodesData>)>) {
+	for (mut requests, mut output) in &mut loaders {
+		let LoaderRequests { used, next, ids, stream_ids, requested, by_param, .. } = &mut *requests;
 		requested.retain(|request, nodes| {
 			let is_wanted = used.contains(request) || next.contains(request);
 			// Stale ones are requested again in request_lists
 			if !is_wanted || (nodes.stale && !nodes.streaming) {
 				by_param.remove(nodes.param_id);
-				cancels.push(CancelArgs { param_id: nodes.param_id, range: CancelRange::ALL });
+				ids.free(nodes.param_id);
+				if nodes.streaming {
+					stream_ids.free(nodes.stream_id);
+				}
+				output.cancels.push(RequesterCancelArgs { param_id: nodes.param_id, range: CancelRange::ALL });
 			}
 			is_wanted
 		});
-		if !cancels.is_empty() { column.cancel(&mut output, &cancels); }
 	}
 }
 
 fn request_lists(mut loaders: Query<(&mut LoaderRequests, &mut streaming_api::Requests<SceneNodesData>)>) {
 	for (mut requests, mut column) in &mut loaders {
-		let LoaderRequests { used, next, requested, by_param, .. } = &mut *requests;
+		let LoaderRequests { used, next, ids, stream_ids, requested, by_param, .. } = &mut *requests;
 		let missing: FxHashSet<SceneNodeRequest> = used.iter().chain(&*next)
 			.filter(|request| requested.get(request).is_none_or(|nodes| nodes.stale && !nodes.streaming))
 			.copied().collect();
 		if missing.is_empty() { continue; }
 		for request in missing {
-			let (stream_id, param_id) = column.request(&StorageRequestArgs { params: &request, allowed_tick: DirtyState::UpToDate });
+			let param_id = ids.alloc();
+			let stream_id = stream_ids.alloc();
+			column.requests.push(StorageRequestArgs { stream_id, param_id, params: request, allowed_tick: DirtyState::UpToDate });
 			by_param.insert(param_id, request);
 			let listed = requested.remove(&request).and_then(|nodes| nodes.listed);
 			requested.insert(request, RequestedNodes { param_id, stream_id, listed, incoming: FxHashSet::default(), streaming: true, stale: false });
@@ -223,6 +230,10 @@ impl Plugin for SceneLoaderPlugin {
 			app.add_plugins(SceneNodePlugin);
 		}
 		app.register_required_components::<LoaderRequests, streaming_api::Requests<SceneNodesData>>()
+			.register_required_components::<LoaderRequests, streaming_api::Cancels<SceneNodesData>>()
+			.register_required_components::<LoaderRequests, streaming_api::Dirtied<SceneNodesData>>()
+			.register_required_components::<LoaderRequests, streaming_api::Pushed<SceneNodesData>>()
+			.register_required_components::<LoaderRequests, streaming_api::Finished<SceneNodesData>>()
 			.add_systems(
 				bile_data::PassDataSchedule,
 				(|mut nodes: Query<(&mut LoaderRequests, &mut streaming_api::Pushed<SceneNodesData>, &mut streaming_api::Finished<SceneNodesData>)>| {

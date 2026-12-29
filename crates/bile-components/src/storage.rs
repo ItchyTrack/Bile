@@ -21,7 +21,7 @@ use smallvec::SmallVec;
 
 #[derive(Default)]
 struct Interest {
-	local: Option<ParamId>, // internal requests don't need a reply
+	local: Option<RequesterParamId>, // internal requests don't need a reply
 	waiting: SmallVec<[DirtyState; 2]>,
 	used: SmallVec<[DirtyState; 1]>,
 }
@@ -100,11 +100,12 @@ impl<DT: DataType, E> Entry<DT, E> {
 pub struct Storage<DT: DataType, E: Send + Sync + 'static> {
 	pub params: ParamIdAllocator<DT::Params>,
 	pub entries: IdMap<ParamId, Entry<DT, E>>,
+	requester_params: FxHashMap<Entity, IdMap<RequesterParamId, ParamId>>,
 	diffs: diff::DiffManager<DT>,
 }
 
 impl<DT: DataType, E: Send + Sync + 'static> Default for Storage<DT, E> {
-	fn default() -> Self { Self { params: default(), entries: default(), diffs: default() } }
+	fn default() -> Self { Self { params: default(), entries: default(), requester_params: default(), diffs: default() } }
 }
 
 #[derive(SystemParam)]
@@ -151,7 +152,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 		self.request(costs, entity, None, id, tick);
 	}
 
-	fn request(&mut self, costs: &mut Costs<DT>, entity: Entity, local: Option<ParamId>, id: ParamId, tick: DirtyState) -> Option<DirtyState> {
+	fn request(&mut self, costs: &mut Costs<DT>, entity: Entity, local: Option<RequesterParamId>, id: ParamId, tick: DirtyState) -> Option<DirtyState> {
 		let entry = self.entries.get_or_default(id);
 		if entry.requesters.get(&entity).is_none() {
 			entry.requesters.insert(entity, Interest { local, ..default() });
@@ -226,29 +227,40 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 	}
 
 	pub fn receive_cancels(&mut self, io: &mut CancelIo<DT>, cancels: &mut Query<(Entity, &mut Cancels<DT>)>, removed: &mut Removed<DT>) {
-		for (entity, cancel) in removed.0.drain(..) {
-			self.cancel(io, entity, cancel);
+		for entity in removed.0.drain(..) {
+			let Some(mut mapped) = self.requester_params.remove(&entity) else { continue };
+			for (_, param_id) in mapped.drain() {
+				self.cancel(io, entity, CancelArgs { param_id, range: CancelRange::ALL });
+			}
 		}
 		for (entity, mut column) in cancels {
-			for cancel in column.cancels.drain(..) {
-				self.cancel(io, entity, cancel);
+			for RequesterCancelArgs { param_id: local, range } in column.cancels.drain(..) {
+				let param_id = {
+					let Some(mapped) = self.requester_params.get_mut(&entity) else { continue };
+					let param_id = if range.is_all() { mapped.remove(local) } else { mapped.get(local).copied() };
+					if mapped.is_empty() {
+						self.requester_params.remove(&entity);
+					}
+					param_id
+				};
+				if let Some(param_id) = param_id {
+					self.cancel(io, entity, CancelArgs { param_id, range });
+				}
 			}
 		}
 	}
 
 	pub fn receive_requests(&mut self, io: &mut RequestIo<DT>, requests: &mut Query<(Entity, &mut Requests<DT>)>, read: impl Fn(&E) -> DT::Data) {
 		for (entity, mut column) in requests {
-			let column = &mut *column;
-			for (local, allowed_tick) in column.requests.drain(..) {
-				let Some(params) = column.ids.get(local) else { continue };
-				let (id, _) = self.params.allocate(params);
+			for StorageRequestArgs { param_id: local, params, allowed_tick } in column.requests.drain(..) {
+				let (id, _) = self.params.allocate(&params);
+				self.requester_params.entry(entity).or_default().insert(local, id);
 				if let Some(dirty_state) = self.request(&mut io.costs, entity, Some(local), id, allowed_tick)
 					&& let Ok(mut replies) = io.replies.get_mut(entity)
 				{
 					let data = self.entries[id].data(&read).expect("cached answer");
 					replies.passed.push(PassDataArgs { param_id: local, dirty_state, data });
 				}
-				column.mapped.insert(local, id);
 			}
 		}
 	}
@@ -354,7 +366,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 				while let Some((entity, param_id)) = readers.next() {
 					if let Ok(mut replies) = io.replies.get_mut(entity) {
 						let diff = if readers.peek().is_none() { diff.take() } else { diff.clone() };
-						replies.dirtied.push(DirtyDataArgs { param_id, diff });
+						replies.dirtied.push(RequesterDirtyDataArgs { param_id, diff });
 						notified = true;
 					}
 				}
@@ -433,7 +445,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 				if let Some(param_id) = local
 					&& let Ok(mut replies) = io.replies.get_mut(entity)
 				{
-					replies.failed.push(FailArgs { param_id, ..args });
+					replies.failed.push(RequesterFailArgs { param_id, oldest: args.oldest });
 				}
 				failed(entity, id);
 			}

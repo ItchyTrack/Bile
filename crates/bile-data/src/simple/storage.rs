@@ -23,7 +23,7 @@ use crate::{
 };
 
 struct Interest {
-	local: ParamId,
+	local: RequesterParamId,
 	waiting: SmallVec<[DirtyState; 2]>,
 	used: SmallVec<[DirtyState; 1]>,
 }
@@ -84,11 +84,12 @@ impl<DT: DataType> Entry<DT> {
 pub struct Storage<DT: DataType> {
 	pub params: ParamIdAllocator<DT::Params>,
 	entries: IdMap<ParamId, Entry<DT>>,
+	requester_params: FxHashMap<Entity, IdMap<RequesterParamId, ParamId>>,
 	diffs: diff::DiffManager<DT>,
 }
 
 impl<DT: DataType> Default for Storage<DT> {
-	fn default() -> Self { Self { params: default(), entries: default(), diffs: default() } }
+	fn default() -> Self { Self { params: default(), entries: default(), requester_params: default(), diffs: default() } }
 }
 
 impl<DT: DataType> Storage<DT> {
@@ -146,12 +147,25 @@ fn cancels<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>, mut fulfillers: Query<&mut FulfillerCancels<DT>>, mut requests: Query<(Entity, &mut Cancels<DT>)>,
 	mut removed: ResMut<Removed<DT>>,
 ) {
-	for (entity, cancel) in removed.0.drain(..) {
-		storage.cancel(&mut fulfillers, entity, cancel, false);
+	for entity in removed.0.drain(..) {
+		let Some(mut mapped) = storage.requester_params.remove(&entity) else { continue };
+		for (_, param_id) in mapped.drain() {
+			storage.cancel(&mut fulfillers, entity, CancelArgs { param_id, range: CancelRange::ALL }, false);
+		}
 	}
 	for (entity, mut column) in &mut requests {
-		for cancel in column.cancels.drain(..) {
-			storage.cancel(&mut fulfillers, entity, cancel, false);
+		for RequesterCancelArgs { param_id: local, range } in column.cancels.drain(..) {
+			let param_id = {
+				let Some(mapped) = storage.requester_params.get_mut(&entity) else { continue };
+				let param_id = if range.is_all() { mapped.remove(local) } else { mapped.get(local).copied() };
+				if mapped.is_empty() {
+					storage.requester_params.remove(&entity);
+				}
+				param_id
+			};
+			if let Some(param_id) = param_id {
+				storage.cancel(&mut fulfillers, entity, CancelArgs { param_id, range }, false);
+			}
 		}
 	}
 }
@@ -161,10 +175,9 @@ fn requests<DT: DataType>(
 	mut requests: Query<(Entity, &mut Requests<DT>)>,
 ) {
 	for (entity, mut column) in &mut requests {
-		let column = &mut *column;
-		for (local, tick) in column.requests.drain(..) {
-			let Some(params) = column.ids.get(local) else { continue };
-			let (id, _) = storage.params.allocate(params);
+		for StorageRequestArgs { param_id: local, params, allowed_tick: tick } in column.requests.drain(..) {
+			let (id, _) = storage.params.allocate(&params);
+			storage.requester_params.entry(entity).or_default().insert(local, id);
 			let entry = storage.entries.get_or_default(id);
 			if entry.requesters.get(&entity).is_none() {
 				entry.requesters.insert(entity, Interest { local, waiting: default(), used: default() });
@@ -182,7 +195,6 @@ fn requests<DT: DataType>(
 			} else if !entry.in_flight(tick) {
 				storage.queue(&mut costs, id, tick);
 			}
-			column.mapped.insert(local, id);
 		}
 	}
 }
@@ -283,7 +295,7 @@ fn dirty<DT: DataType>(
 			while let Some((&entity, interest)) = readers.next() {
 				if let Ok(mut replies) = replies.get_mut(entity) {
 					let diff = if readers.peek().is_none() { diff.take() } else { diff.clone() };
-					replies.dirtied.push(DirtyDataArgs { param_id: interest.local, diff });
+					replies.dirtied.push(RequesterDirtyDataArgs { param_id: interest.local, diff });
 					notified = true;
 				}
 			}
@@ -362,7 +374,7 @@ fn dispatch<DT: DataType>(
 		for (entity, param_id, args) in failures {
 			storage.cancel(&mut cancels, entity, CancelArgs { param_id: id, range: CancelRange::after(args.oldest) }, true);
 			if let Ok(mut replies) = replies.get_mut(entity) {
-				replies.failed.push(FailArgs { param_id, ..args });
+				replies.failed.push(RequesterFailArgs { param_id, oldest: args.oldest });
 			}
 		}
 	}

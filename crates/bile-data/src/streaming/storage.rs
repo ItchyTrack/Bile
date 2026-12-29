@@ -22,8 +22,8 @@ use crate::{
 
 struct Subscriber {
 	entity: Entity,
-	stream_id: StreamId,
-	param_id: ParamId,
+	stream_id: RequesterStreamId,
+	param_id: RequesterParamId,
 }
 
 struct Stream {
@@ -40,12 +40,15 @@ pub struct Storage<DT: DataType> {
 	ids: IdAllocator<StreamId>,
 	streams: IdMap<StreamId, Stream>,
 	params: ParamIdAllocator<DT::Params>,
+	requester_params: FxHashMap<Entity, IdMap<RequesterParamId, ParamId>>,
 	open: FxHashMap<(ParamId, DirtyState), StreamId>,
 	by_param: IdMap<ParamId, SmallVec<[StreamId; 1]>>,
 }
 
 impl<DT: DataType> Default for Storage<DT> {
-	fn default() -> Self { Self { ids: default(), streams: default(), params: default(), by_param: default(), open: default() } }
+	fn default() -> Self {
+		Self { ids: default(), streams: default(), params: default(), requester_params: default(), by_param: default(), open: default() }
+	}
 }
 
 #[derive(Resource)]
@@ -65,9 +68,11 @@ impl<DT: DataType> Storage<DT> {
 	pub fn param_id(&self, params: &DT::Params) -> Option<ParamId> { self.params.id(params) }
 
 	fn request(
-		&mut self, entity: Entity, local: StreamId, local_param: ParamId, params: &DT::Params, allowed_tick: DirtyState, costs: &mut Costs<DT>,
+		&mut self, entity: Entity, local: RequesterStreamId, local_param: RequesterParamId, params: &DT::Params, allowed_tick: DirtyState,
+		costs: &mut Costs<DT>,
 	) -> ParamId {
 		let (param_id, _) = self.params.allocate(params);
+		self.requester_params.entry(entity).or_default().insert(local_param, param_id);
 		let stream_id = *self.open.entry((param_id, allowed_tick)).or_insert_with(|| {
 			let stream_id = self.ids.alloc();
 			self.streams.insert(stream_id, Stream { param_id, allowed_tick, subscribers: default(), started: false, finished: false });
@@ -134,23 +139,33 @@ fn cancel<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>, mut requests: Query<(Entity, &mut Cancels<DT>)>, mut removed: ResMut<Removed<DT>>,
 	mut nodes: Query<&mut FulfillerCancels<DT>>,
 ) {
-	for (entity, cancel) in removed.0.drain(..) {
-		storage.cancel(entity, cancel.param_id, cancel.range, &mut nodes);
+	for entity in removed.0.drain(..) {
+		let Some(mut mapped) = storage.requester_params.remove(&entity) else { continue };
+		for (_, param_id) in mapped.drain() {
+			storage.cancel(entity, param_id, CancelRange::ALL, &mut nodes);
+		}
 	}
 	for (entity, mut column) in &mut requests {
-		for cancel in column.cancels.drain(..) {
-			storage.cancel(entity, cancel.param_id, cancel.range, &mut nodes);
+		for RequesterCancelArgs { param_id: local, range } in column.cancels.drain(..) {
+			let param_id = {
+				let Some(mapped) = storage.requester_params.get_mut(&entity) else { continue };
+				let param_id = if range.is_all() { mapped.remove(local) } else { mapped.get(local).copied() };
+				if mapped.is_empty() {
+					storage.requester_params.remove(&entity);
+				}
+				param_id
+			};
+			if let Some(param_id) = param_id {
+				storage.cancel(entity, param_id, range, &mut nodes);
+			}
 		}
 	}
 }
 
 fn request<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut costs: ResMut<Costs<DT>>, mut requests: Query<(Entity, &mut Requests<DT>)>) {
 	for (entity, mut column) in &mut requests {
-		let column = &mut *column;
-		for (local, tick, stream) in column.requests.drain(..) {
-			let Some(params) = column.ids.get(local) else { continue };
-			let upstream = storage.request(entity, stream, local, params, tick, &mut costs);
-			column.mapped.insert(local, upstream);
+		for StorageRequestArgs { stream_id, param_id: local, params, allowed_tick } in column.requests.drain(..) {
+			storage.request(entity, stream_id, local, &params, allowed_tick, &mut costs);
 		}
 	}
 }
@@ -200,7 +215,7 @@ fn dirty<DT: DataType>(storage: Res<Storage<DT>>, mut nodes: Query<&mut Dirties<
 			while let Some(sub) = readers.next() {
 				if let Ok(mut reply) = replies.get_mut(sub.entity) {
 					let diff = if readers.peek().is_none() { diff.take() } else { diff.clone() };
-					reply.dirtied.push(DirtyDataArgs { param_id: sub.param_id, diff });
+					reply.dirtied.push(RequesterDirtyDataArgs { param_id: sub.param_id, diff });
 					notified = true;
 				}
 			}

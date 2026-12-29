@@ -6,19 +6,20 @@ use small_map::FxSmallMap;
 use smallvec::SmallVec;
 
 use super::super::query_source::{CompletedBatch, QuerySource, record_dirtied, release_hold_id};
-use crate::{DataType, DirtyState, ParamId, id::IdMap, setup::DirtiedTick, simple::api as simple_api};
+use crate::{DataType, DirtyState, ParamId, ParamIdAllocator, id::IdMap, setup::DirtiedTick, simple::api as simple_api};
 
 /// Queries a `bile_data::simple` [`DataType`].
 pub struct Simple<DT: DataType>(PhantomData<fn() -> DT>);
 
 #[derive(Component)]
 pub struct SimpleQuerySlot<DT: DataType> {
+	ids: ParamIdAllocator<DT::Params>,
 	active: IdMap<ParamId, FxSmallMap<2, DirtyState, usize>>,
 	marker: PhantomData<fn() -> DT>,
 }
 
 impl<DT: DataType> Default for SimpleQuerySlot<DT> {
-	fn default() -> Self { Self { active: default(), marker: PhantomData } }
+	fn default() -> Self { Self { ids: default(), active: default(), marker: PhantomData } }
 }
 
 impl<DT: DataType> QuerySource for Simple<DT> {
@@ -65,7 +66,16 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 			);
 		});
 		app.world_mut()
-			.spawn((SlotActivity::default(), Name::new("SimpleQuerySlot"), SimpleQuerySlot::<DT>::default(), simple_api::Requests::<DT>::default()))
+			.spawn((
+				SlotActivity::default(),
+				Name::new("SimpleQuerySlot"),
+				SimpleQuerySlot::<DT>::default(),
+				simple_api::Requests::<DT>::default(),
+				simple_api::Cancels::<DT>::default(),
+				simple_api::Dirtied::<DT>::default(),
+				simple_api::Passed::<DT>::default(),
+				simple_api::Failed::<DT>::default(),
+			))
 			.id()
 	}
 
@@ -76,7 +86,12 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 		let (mut slot_data, mut requester, ..) = access.get_mut(slot).expect("query slot missing");
 		let mut results = SmallVec::new();
 		for &(params, allowed_tick) in requests {
-			let param_id = requester.request(simple_api::StorageRequestArgs { params, allowed_tick });
+			let (param_id, _) = slot_data.ids.allocate(params);
+			requester.requests.push(simple_api::StorageRequestArgs {
+				param_id: simple_api::RequesterParamId(param_id),
+				params: params.clone(),
+				allowed_tick,
+			});
 			results.push((param_id, None));
 			let ticks = slot_data.active.get_or_default(param_id);
 			if let Some(count) = ticks.get_mut(&allowed_tick) {
@@ -92,15 +107,14 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 		if releases.is_empty() {
 			return;
 		}
-		let (mut slot_data, mut requester, mut output, ..) = access.get_mut(slot).expect("query slot missing");
-		let mut cancels: SmallVec<[simple_api::CancelArgs; 8]> = SmallVec::new();
+		let (mut slot_data, _, mut output, ..) = access.get_mut(slot).expect("query slot missing");
 		for &(param_id, allowed_tick) in releases {
 			release_hold_id(&mut slot_data.active, param_id, allowed_tick, |range| {
-				cancels.push(simple_api::CancelArgs { param_id, range });
+				if range.is_all() {
+					slot_data.ids.remove(param_id);
+				}
+				output.cancels.push(simple_api::RequesterCancelArgs { param_id: simple_api::RequesterParamId(param_id), range });
 			});
-		}
-		if !cancels.is_empty() {
-			requester.cancel(&mut output, &cancels);
 		}
 	}
 
@@ -108,7 +122,7 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 		out.clear();
 		let mut replies = access.1.get_mut(slot).expect("query slot missing");
 		for dirty in replies.dirtied.drain(..) {
-			record_dirtied(out, &dirty.param_id, access.0.dirtied_tick());
+			record_dirtied(out, &dirty.param_id.0, access.0.dirtied_tick());
 		}
 	}
 
@@ -117,7 +131,7 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 		let (.., mut replies, end) = access.get_mut(slot).expect("query slot missing");
 		assert!(end.failed.is_empty(), "No fulfiller of {} can fulfill the request", std::any::type_name::<DT>());
 		for pass in replies.passed.drain(..) {
-			out.push_ref(&pass.param_id, pass.dirty_state, pass.data);
+			out.push_ref(&pass.param_id.0, pass.dirty_state, pass.data);
 		}
 	}
 }

@@ -3,8 +3,8 @@ use std::{collections::{HashMap, HashSet}, sync::Arc};
 use bevy::prelude::*;
 use bile_data::{
 	DirtyState,
+	IdAllocator,
 	IdMap,
-	ParamId,
 	StateTick,
 	cancel_range::CancelRange,
 	simple::api as simple_api,
@@ -20,13 +20,14 @@ use crate::heightmap::{Heightmap, Heights};
 /// The [`Heightmap`] tiles under the requested rocks.
 #[derive(Default)]
 pub(super) struct RockGround {
+	ids: IdAllocator<simple_api::RequesterParamId>,
 	tiles: HashMap<TileKey, GroundTile>,
-	by_param: IdMap<ParamId, TileKey>,
+	by_param: IdMap<simple_api::RequesterParamId, TileKey>,
 	pub dirtied: HashSet<TileKey>,
 }
 
 struct GroundTile {
-	param_id: ParamId,
+	param_id: simple_api::RequesterParamId,
 	requested: Option<DirtyState>,
 	heights: Option<(Arc<Heights>, DirtyState)>,
 }
@@ -45,7 +46,7 @@ impl ScenerySource {
 	) {
 		let dirtied_tick = tick.dirtied_tick();
 		let dirtied = replies.dirtied.drain(..);
-		for simple_api::DirtyDataArgs { param_id, .. } in dirtied {
+		for simple_api::RequesterDirtyDataArgs { param_id, .. } in dirtied {
 			let RockGround { tiles, by_param, dirtied } = &mut source.ground;
 			let Some(&tile_key) = by_param.get(param_id) else { continue };
 			let Some(tile) = tiles.get_mut(&tile_key) else { continue };
@@ -55,8 +56,8 @@ impl ScenerySource {
 		}
 	}
 
-	pub(super) fn fail(&mut self, fails: &[simple_api::FailArgs]) {
-		for &simple_api::FailArgs { param_id, .. } in fails {
+	pub(super) fn fail(&mut self, fails: &[simple_api::RequesterFailArgs]) {
+		for &simple_api::RequesterFailArgs { param_id, .. } in fails {
 			let RockGround { tiles, by_param, .. } = &mut self.ground;
 			let Some(tile) = by_param.get(param_id).and_then(|tile_key| tiles.get_mut(tile_key)) else { continue };
 			tile.requested = None; // restart_stale_ground requests it again if a rock still waits for it
@@ -79,7 +80,8 @@ impl RockGround {
 		if self.tiles.get(&tile_key).is_some_and(has) {
 			return;
 		}
-		let param_id = requests.request(simple_api::StorageRequestArgs { params: &tile_key, allowed_tick });
+		let param_id = self.ids.alloc();
+		requests.requests.push(simple_api::StorageRequestArgs { param_id, params: tile_key, allowed_tick });
 		self.by_param.insert(param_id, tile_key);
 		let tile = self.tiles.entry(tile_key).or_insert(GroundTile { param_id, requested: None, heights: None });
 		(tile.param_id, tile.requested) = (param_id, Some(allowed_tick));
@@ -90,18 +92,17 @@ impl RockGround {
 	}
 }
 
-pub(super) fn cancel_ground(source: Single<(&mut ScenerySource, &mut simple_api::Requests<Heightmap>, &mut simple_api::Cancels<Heightmap>)>) {
-	let (mut source, mut requests, mut output) = source.into_inner();
+pub(super) fn cancel_ground(source: Single<(&mut ScenerySource, &mut simple_api::Cancels<Heightmap>)>) {
+	let (mut source, mut output) = source.into_inner();
 	let used: HashSet<TileKey> = source.read_rocks().map(|(_, tile_key)| tile_key).collect();
-	let ScenerySource { ground: RockGround { tiles, by_param, .. }, .. } = &mut *source;
-	let mut cancels = Vec::new();
+	let ScenerySource { ground: RockGround { ids, tiles, by_param, .. }, .. } = &mut *source;
 	tiles.retain(|tile_key, tile| {
 		if used.contains(tile_key) { return true; }
 		by_param.remove(tile.param_id);
-		cancels.push(simple_api::CancelArgs { param_id: tile.param_id, range: CancelRange::ALL });
+		ids.free(tile.param_id);
+		output.cancels.push(simple_api::RequesterCancelArgs { param_id: tile.param_id, range: CancelRange::ALL });
 		false
 	});
-	if !cancels.is_empty() { requests.cancel(&mut output, &cancels); }
 }
 
 /// Requests heights again that were dirtied or failed, if a waiting rock needs them.

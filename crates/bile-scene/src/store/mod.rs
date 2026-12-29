@@ -154,7 +154,15 @@ impl Plugin for SceneStorePlugin {
 		}
 		SceneStore::register(app);
 		app.register_required_components::<ForeignNodes, simple_api::Requests<crate::SceneNodeData>>()
+			.register_required_components::<ForeignNodes, simple_api::Cancels<crate::SceneNodeData>>()
+			.register_required_components::<ForeignNodes, simple_api::Dirtied<crate::SceneNodeData>>()
+			.register_required_components::<ForeignNodes, simple_api::Passed<crate::SceneNodeData>>()
+			.register_required_components::<ForeignNodes, simple_api::Failed<crate::SceneNodeData>>()
 			.register_required_components::<ForeignChildren, streaming_api::Requests<crate::SceneChildrenData>>()
+			.register_required_components::<ForeignChildren, streaming_api::Cancels<crate::SceneChildrenData>>()
+			.register_required_components::<ForeignChildren, streaming_api::Dirtied<crate::SceneChildrenData>>()
+			.register_required_components::<ForeignChildren, streaming_api::Pushed<crate::SceneChildrenData>>()
+			.register_required_components::<ForeignChildren, streaming_api::Finished<crate::SceneChildrenData>>()
 			.add_systems(
 				PassDataSchedule,
 				(

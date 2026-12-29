@@ -3,6 +3,7 @@ use bile_data::{
 	BileDataPlugin,
 	DataType,
 	DirtyState,
+	IdAllocator,
 	RequestSchedule,
 	StateTick,
 	async_compute::{
@@ -37,11 +38,30 @@ impl DataType for Number {
 	type Diff = ();
 }
 
-fn request(params: &u32) -> StorageRequestArgs<'_, Number> { StorageRequestArgs { params, allowed_tick: DirtyState::UpToDate } }
+fn request(param_id: RequesterParamId, params: u32) -> StorageRequestArgs<Number> {
+	StorageRequestArgs { param_id, params, allowed_tick: DirtyState::UpToDate }
+}
 
-fn cancel(world: &mut World, entity: Entity, args: &[CancelArgs]) {
-	let (mut requests, mut output) = world.query::<(&mut Requests<Number>, &mut Cancels<Number>)>().get_mut(world, entity).unwrap();
-	requests.cancel(&mut output, args);
+fn simple_reader<DT: DataType>(requests: Requests<DT>) -> impl Bundle {
+	(requests, Cancels::<DT>::default(), Dirtied::<DT>::default(), Passed::<DT>::default(), Failed::<DT>::default())
+}
+
+fn stream_reader<DT: DataType>(requests: stream::Requests<DT>) -> impl Bundle {
+	(
+		requests,
+		stream::Cancels::<DT>::default(),
+		stream::Dirtied::<DT>::default(),
+		stream::Pushed::<DT>::default(),
+		stream::Finished::<DT>::default(),
+	)
+}
+
+fn cancel(world: &mut World, entity: Entity, args: &[RequesterCancelArgs]) {
+	world.get_mut::<Cancels<Number>>(entity).unwrap().cancels.extend_from_slice(args);
+}
+
+fn stream_request(stream_id: stream::RequesterStreamId, param_id: stream::RequesterParamId, params: u32) -> stream::StorageRequestArgs<Number> {
+	stream::StorageRequestArgs { stream_id, param_id, params, allowed_tick: DirtyState::UpToDate }
 }
 
 fn numbers() -> App {
@@ -74,13 +94,18 @@ fn local_ids_are_remapped_and_shared_work_survives_one_requester_leaving() {
 	let mut app = numbers();
 	let mut a = Requests::<Number>::default();
 	let mut b = Requests::<Number>::default();
-	let other = a.request(request(&10));
-	let a_id = a.request(request(&20));
-	let b_id = b.request(request(&20));
+	let mut a_ids = IdAllocator::<RequesterParamId>::default();
+	let mut b_ids = IdAllocator::<RequesterParamId>::default();
+	let other = a_ids.alloc();
+	let a_id = a_ids.alloc();
+	let b_id = b_ids.alloc();
+	a.requests.push(request(other, 10));
+	a.requests.push(request(a_id, 20));
+	b.requests.push(request(b_id, 20));
 	assert_eq!(other, b_id);
 	assert_ne!(a_id, b_id);
-	let a = app.world_mut().spawn(a).id();
-	let b = app.world_mut().spawn(b).id();
+	let a = app.world_mut().spawn(simple_reader(a)).id();
+	let b = app.world_mut().spawn(simple_reader(b)).id();
 	app.update();
 	assert_eq!(app.world().resource::<StateTick>().current_tick(), 1);
 	for (entity, id) in [(a, a_id), (b, b_id)] {
@@ -92,7 +117,7 @@ fn local_ids_are_remapped_and_shared_work_survives_one_requester_leaving() {
 	let storage = app.world().resource::<Storage<Number>>();
 	assert_eq!(storage.get(&10), None);
 	assert_eq!(storage.get(&20), Some((DirtyState::UpToDate, 20)));
-	cancel(app.world_mut(), b, &[CancelArgs { param_id: b_id, range: CancelRange::ALL }]);
+	cancel(app.world_mut(), b, &[RequesterCancelArgs { param_id: b_id, range: CancelRange::ALL }]);
 	flush(app.world_mut());
 	assert!(app.world().resource::<Storage<Number>>().params.is_empty());
 	assert_eq!(app.world().resource::<StateTick>().current_tick(), 1);
@@ -101,13 +126,14 @@ fn local_ids_are_remapped_and_shared_work_survives_one_requester_leaving() {
 #[test]
 fn a_cancelled_local_id_cannot_deliver_to_its_replacement() {
 	let mut app = numbers();
+	let mut ids = IdAllocator::<RequesterParamId>::default();
 	let mut requests = Requests::<Number>::default();
-	let first = requests.request(request(&10));
-	requests.cancel(&mut Cancels::default(), &[CancelArgs { param_id: first, range: CancelRange::ALL }]);
-	assert_eq!(requests.id(&10), None);
-	let second = requests.request(request(&10));
+	let first = ids.alloc();
+	ids.free(first);
+	let second = ids.alloc();
 	assert_ne!(first, second);
-	let entity = app.world_mut().spawn(requests).id();
+	requests.requests.push(request(second, 10));
+	let entity = app.world_mut().spawn(simple_reader(requests)).id();
 	flush(app.world_mut());
 	let passed = &app.world().get::<Passed<Number>>(entity).unwrap().passed;
 	assert_eq!(passed.len(), 1);
@@ -121,12 +147,19 @@ fn gathered_streams_finish_after_all_producers_and_keep_local_ids() {
 	let producers = [0, 1].map(|_| app.world_mut().spawn(Producer::<Number>::default()).id());
 	let mut a = stream::Requests::<Number>::default();
 	let mut b = stream::Requests::<Number>::default();
-	a.request(&stream::StorageRequestArgs { params: &10, allowed_tick: DirtyState::UpToDate });
-	let a_ids = a.request(&stream::StorageRequestArgs { params: &20, allowed_tick: DirtyState::UpToDate });
-	let b_ids = b.request(&stream::StorageRequestArgs { params: &20, allowed_tick: DirtyState::UpToDate });
+	let mut a_pids = IdAllocator::<stream::RequesterParamId>::default();
+	let mut a_sids = IdAllocator::<stream::RequesterStreamId>::default();
+	let mut b_pids = IdAllocator::<stream::RequesterParamId>::default();
+	let mut b_sids = IdAllocator::<stream::RequesterStreamId>::default();
+	let a_other = (a_sids.alloc(), a_pids.alloc());
+	a.requests.push(stream_request(a_other.0, a_other.1, 10));
+	let a_ids = (a_sids.alloc(), a_pids.alloc());
+	a.requests.push(stream_request(a_ids.0, a_ids.1, 20));
+	let b_ids = (b_sids.alloc(), b_pids.alloc());
+	b.requests.push(stream_request(b_ids.0, b_ids.1, 20));
 	assert_ne!(a_ids, b_ids);
-	let a = app.world_mut().spawn(a).id();
-	let b = app.world_mut().spawn(b).id();
+	let a = app.world_mut().spawn(stream_reader(a)).id();
+	let b = app.world_mut().spawn(stream_reader(b)).id();
 	flush(app.world_mut());
 	let stream_id = {
 		let shared = app.world().resource::<GatherRequests<Number>>();
@@ -170,8 +203,10 @@ fn repeated_async_query_sources_have_independent_slots_and_propagate_dirties() {
 	let mut app = numbers();
 	app.add_simple_storage::<Sum>().compute_simple::<Sum>().before::<Simple<Number>>(|&n| n).before::<Simple<Number>>(|&n| n + 1).run(sum);
 	let mut requests = Requests::<Sum>::default();
-	let id = requests.request(StorageRequestArgs { params: &4, allowed_tick: DirtyState::UpToDate });
-	let entity = app.world_mut().spawn(requests).id();
+	let mut ids = IdAllocator::<RequesterParamId>::default();
+	let id = ids.alloc();
+	requests.requests.push(StorageRequestArgs { param_id: id, params: 4, allowed_tick: DirtyState::UpToDate });
+	let entity = app.world_mut().spawn(simple_reader(requests)).id();
 	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
 	loop {
 		app.update();
@@ -197,8 +232,11 @@ fn a_gather_without_producers_finishes_in_the_same_tick() {
 	let mut app = App::new();
 	app.add_plugins((MinimalPlugins, BileDataPlugin)).add_streaming_storage::<Number>().register_gather::<Number>();
 	let mut requests = stream::Requests::<Number>::default();
-	let (stream_id, param_id) = requests.request(&stream::StorageRequestArgs { params: &42, allowed_tick: DirtyState::UpToDate });
-	let entity = app.world_mut().spawn(requests).id();
+	let mut pids = IdAllocator::<stream::RequesterParamId>::default();
+	let mut sids = IdAllocator::<stream::RequesterStreamId>::default();
+	let (stream_id, param_id) = (sids.alloc(), pids.alloc());
+	requests.requests.push(stream_request(stream_id, param_id, 42));
+	let entity = app.world_mut().spawn(stream_reader(requests)).id();
 	app.update();
 	let replies = app.world().get::<stream::Pushed<Number>>(entity).unwrap();
 	let finished = app.world().get::<stream::Finished<Number>>(entity).unwrap();
@@ -223,8 +261,11 @@ fn async_streams_deliver_all_parts_and_finish_once() {
 			app.compute_stream::<Sum>().before::<Simple<Number>>(|&n| n).run(emit);
 		}
 		let mut requests = stream::Requests::<Sum>::default();
-		let (stream_id, _) = requests.request(&stream::StorageRequestArgs { params: &12, allowed_tick: DirtyState::UpToDate });
-		let reader = app.world_mut().spawn(requests).id();
+		let mut pids = IdAllocator::<stream::RequesterParamId>::default();
+		let mut sids = IdAllocator::<stream::RequesterStreamId>::default();
+		let stream_id = sids.alloc();
+		requests.requests.push(stream::StorageRequestArgs { stream_id, param_id: pids.alloc(), params: 12, allowed_tick: DirtyState::UpToDate });
+		let reader = app.world_mut().spawn(stream_reader(requests)).id();
 		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
 		while app.world().get::<stream::Finished<Sum>>(reader).unwrap().finishes.is_empty() {
 			app.update();
@@ -246,8 +287,10 @@ fn only_the_last_subscriber_cancels_the_upstream_stream() {
 	let producer = app.world_mut().spawn(Producer::<Number>::default()).id();
 	let [first, second] = [0, 1].map(|_| {
 		let mut requests = stream::Requests::<Number>::default();
-		requests.request(&stream::StorageRequestArgs { params: &10, allowed_tick: DirtyState::UpToDate });
-		app.world_mut().spawn(requests).id()
+		let mut pids = IdAllocator::<stream::RequesterParamId>::default();
+		let mut sids = IdAllocator::<stream::RequesterStreamId>::default();
+		requests.requests.push(stream_request(sids.alloc(), pids.alloc(), 10));
+		app.world_mut().spawn(stream_reader(requests)).id()
 	});
 	flush(app.world_mut());
 	let upstream = {
@@ -273,8 +316,9 @@ fn storage_rejects_an_incomplete_cost_batch() {
 	app.add_plugins((MinimalPlugins, BileDataPlugin)).add_simple_storage::<Number>();
 	app.world_mut().spawn(Fulfiller::<Number>::default());
 	let mut requests = Requests::<Number>::default();
-	requests.request(request(&10));
-	app.world_mut().spawn(requests);
+	let mut ids = IdAllocator::<RequesterParamId>::default();
+	requests.requests.push(request(ids.alloc(), 10));
+	app.world_mut().spawn(simple_reader(requests));
 	flush(app.world_mut());
 }
 
@@ -292,8 +336,9 @@ fn a_stream_input_is_ready_only_after_the_final_part() {
 		.run(collect);
 	let source = app.world_mut().spawn(Producer::<Number>::default()).id();
 	let mut requests = Requests::<Sum>::default();
-	requests.request(StorageRequestArgs { params: &1, allowed_tick: DirtyState::UpToDate });
-	let reader = app.world_mut().spawn(requests).id();
+	let mut ids = IdAllocator::<RequesterParamId>::default();
+	requests.requests.push(StorageRequestArgs { param_id: ids.alloc(), params: 1, allowed_tick: DirtyState::UpToDate });
+	let reader = app.world_mut().spawn(simple_reader(requests)).id();
 	app.update();
 	assert!(app.world().resource::<GatherRequests<Number>>().requests.is_empty());
 	app.update();
@@ -325,8 +370,9 @@ fn failures_preserve_past_snapshots_regardless_of_the_request_cutoff() {
 	for oldest in [None, Some(bile_data::setup::DirtiedTick(1)), Some(bile_data::setup::DirtiedTick(99))] {
 		let mut app = numbers();
 		let mut requests = Requests::<Number>::default();
-		requests.request(request(&42));
-		let reader = app.world_mut().spawn(requests).id();
+		let mut ids = IdAllocator::<RequesterParamId>::default();
+		requests.requests.push(request(ids.alloc(), 42));
+		let reader = app.world_mut().spawn(simple_reader(requests)).id();
 		for _ in 0..3 {
 			app.update();
 		}
@@ -369,11 +415,12 @@ fn only_dirty_propagation_repeats() {
 fn replacing_a_request_column_releases_the_previous_subscription() {
 	let mut app = numbers();
 	let mut requests = Requests::<Number>::default();
-	requests.request(request(&1));
-	let reader = app.world_mut().spawn(requests).id();
+	let mut ids = IdAllocator::<RequesterParamId>::default();
+	requests.requests.push(request(ids.alloc(), 1));
+	let reader = app.world_mut().spawn(simple_reader(requests)).id();
 	app.update();
 	let mut replacement = Requests::<Number>::default();
-	replacement.request(request(&2));
+	replacement.requests.push(request(ids.alloc(), 2));
 	app.world_mut().entity_mut(reader).insert(replacement);
 	app.update();
 	let storage = app.world().resource::<Storage<Number>>();
@@ -386,13 +433,13 @@ fn a_late_subscriber_starts_a_new_stream_after_the_first_push() {
 	let mut app = App::new();
 	app.add_plugins((MinimalPlugins, BileDataPlugin)).add_streaming_storage::<Number>().register_gather::<Number>();
 	let producer = app.world_mut().spawn(Producer::<Number>::default()).id();
-	let request = stream::StorageRequestArgs { params: &42, allowed_tick: DirtyState::UpToDate };
 	let mut first = stream::Requests::<Number>::default();
-	let (_, id) = first.request(&request);
-	first.cancel(&mut stream::Cancels::default(), &[stream::CancelArgs { param_id: id, range: CancelRange::ALL }]);
-	assert_eq!(first.id(&42), None);
-	first.request(&request);
-	app.world_mut().spawn(first);
+	let mut pids = IdAllocator::<stream::RequesterParamId>::default();
+	let mut sids = IdAllocator::<stream::RequesterStreamId>::default();
+	let id = pids.alloc();
+	pids.free(id);
+	first.requests.push(stream_request(sids.alloc(), pids.alloc(), 42));
+	app.world_mut().spawn(stream_reader(first));
 	app.update();
 	let stream_id = app.world_mut().resource_mut::<GatherRequests<Number>>().requests.pop().unwrap().stream_id;
 	app.world_mut().get_mut::<ProducerPushes<Number>>(producer).unwrap().pushes.push(stream::StoragePushArgs {
@@ -402,8 +449,10 @@ fn a_late_subscriber_starts_a_new_stream_after_the_first_push() {
 	});
 	app.update();
 	let mut late = stream::Requests::<Number>::default();
-	late.request(&request);
-	app.world_mut().spawn(late);
+	let mut late_pids = IdAllocator::<stream::RequesterParamId>::default();
+	let mut late_sids = IdAllocator::<stream::RequesterStreamId>::default();
+	late.requests.push(stream_request(late_sids.alloc(), late_pids.alloc(), 42));
+	app.world_mut().spawn(stream_reader(late));
 	app.update();
 	let source = app.world().resource::<GatherRequests<Number>>();
 	assert_eq!(source.requests.len(), 1);
@@ -417,12 +466,17 @@ fn dirty_notifications_cross_simple_and_gather_in_one_tick() {
 	let mut app = numbers();
 	app.add_streaming_storage::<Number>().register_gather::<Number>();
 	let mut requests = Requests::<Number>::default();
-	let first = requests.request(request(&1));
-	let last = requests.request(request(&2));
-	let reader = app.world_mut().spawn(requests).id();
+	let mut ids = IdAllocator::<RequesterParamId>::default();
+	let first = ids.alloc();
+	let last = ids.alloc();
+	requests.requests.push(request(first, 1));
+	requests.requests.push(request(last, 2));
+	let reader = app.world_mut().spawn(simple_reader(requests)).id();
 	let mut streams = stream::Requests::<Number>::default();
-	streams.request(&stream::StorageRequestArgs { params: &3, allowed_tick: DirtyState::UpToDate });
-	let producer = app.world_mut().spawn((Producer::<Number>::default(), streams)).id();
+	let mut pids = IdAllocator::<stream::RequesterParamId>::default();
+	let mut sids = IdAllocator::<stream::RequesterStreamId>::default();
+	streams.requests.push(stream_request(sids.alloc(), pids.alloc(), 3));
+	let producer = app.world_mut().spawn((Producer::<Number>::default(), stream_reader(streams))).id();
 	app.update();
 	let upstream = app.world_mut().resource_mut::<GatherRequests<Number>>().requests.pop().unwrap();
 	app.world_mut().get_mut::<ProducerFinishes<Number>>(producer).unwrap().finishes.push(upstream.stream_id);
@@ -471,18 +525,20 @@ fn cancelling_a_newer_request_keeps_older_subscriptions_alive() {
 
 	let mut app = numbers();
 	let mut requests = Requests::<Number>::default();
-	let id = requests.request(StorageRequestArgs { params: &1, allowed_tick: DirtyState::Dirty(DirtiedTick(1)) });
-	requests.request(request(&1));
-	let reader = app.world_mut().spawn(requests).id();
+	let mut ids = IdAllocator::<RequesterParamId>::default();
+	let id = ids.alloc();
+	requests.requests.push(StorageRequestArgs { param_id: id, params: 1, allowed_tick: DirtyState::Dirty(DirtiedTick(1)) });
+	requests.requests.push(request(id, 1));
+	let reader = app.world_mut().spawn(simple_reader(requests)).id();
 	app.update();
 	let upstream = app.world().resource::<Storage<Number>>().params.id(&1).unwrap();
-	cancel(app.world_mut(), reader, &[CancelArgs { param_id: id, range: CancelRange::after(Some(DirtiedTick(1))) }]);
+	cancel(app.world_mut(), reader, &[RequesterCancelArgs { param_id: id, range: CancelRange::after(Some(DirtiedTick(1))) }]);
 	app.update();
 	let world = app.world_mut();
 	world.query::<&mut Dirties<Number>>().single_mut(world).unwrap().dirtied.push(DirtyDataArgs { param_id: upstream, diff: None });
 	app.update();
 	assert_eq!(app.world().get::<Dirtied<Number>>(reader).unwrap().dirtied.len(), 1);
-	cancel(app.world_mut(), reader, &[CancelArgs { param_id: id, range: CancelRange::ALL }]);
+	cancel(app.world_mut(), reader, &[RequesterCancelArgs { param_id: id, range: CancelRange::ALL }]);
 	app.update();
 	assert!(app.world().resource::<Storage<Number>>().params.is_empty());
 }
@@ -504,8 +560,10 @@ fn a_late_async_stream_gets_a_complete_run() {
 		}
 		let subscribe = |app: &mut App| {
 			let mut requests = stream::Requests::<Number>::default();
-			requests.request(&stream::StorageRequestArgs { params: &42, allowed_tick: DirtyState::UpToDate });
-			app.world_mut().spawn(requests).id()
+			let mut pids = IdAllocator::<stream::RequesterParamId>::default();
+			let mut sids = IdAllocator::<stream::RequesterStreamId>::default();
+			requests.requests.push(stream_request(sids.alloc(), pids.alloc(), 42));
+			app.world_mut().spawn(stream_reader(requests)).id()
 		};
 		let first = subscribe(&mut app);
 		app.update();
@@ -549,8 +607,10 @@ fn a_partial_async_result_leaves_fresher_requests_runnable() {
 		},
 	);
 	let mut requests = Requests::<Sum>::default();
-	requests.request(StorageRequestArgs { params: &7, allowed_tick: DirtyState::Dirty(DirtiedTick(0)) });
-	let reader = app.world_mut().spawn(requests).id();
+	let mut ids = IdAllocator::<RequesterParamId>::default();
+	let id = ids.alloc();
+	requests.requests.push(StorageRequestArgs { param_id: id, params: 7, allowed_tick: DirtyState::Dirty(DirtiedTick(0)) });
+	let reader = app.world_mut().spawn(simple_reader(requests)).id();
 	for _ in 0..3 {
 		app.update();
 	}
@@ -558,7 +618,7 @@ fn a_partial_async_result_leaves_fresher_requests_runnable() {
 	let world = app.world_mut();
 	let param_id = world.resource::<Storage<Number>>().params.id(&7).unwrap();
 	world.query::<&mut Dirties<Number>>().single_mut(world).unwrap().dirtied.push(DirtyDataArgs { param_id, diff: None });
-	world.get_mut::<Requests<Sum>>(reader).unwrap().request(StorageRequestArgs { params: &7, allowed_tick: DirtyState::UpToDate });
+	world.get_mut::<Requests<Sum>>(reader).unwrap().requests.push(StorageRequestArgs { param_id: id, params: 7, allowed_tick: DirtyState::UpToDate });
 	sender.pass(1);
 	app.update();
 	assert_eq!(app.world().get::<Passed<Sum>>(reader).unwrap().passed[0].data, 1);
@@ -581,8 +641,11 @@ fn a_partially_delivered_stream_is_invalidated_before_it_finishes() {
 		},
 	);
 	let mut requests = stream::Requests::<Sum>::default();
-	let (stream_id, param_id) = requests.request(&stream::StorageRequestArgs { params: &7, allowed_tick: DirtyState::UpToDate });
-	let reader = app.world_mut().spawn(requests).id();
+	let mut pids = IdAllocator::<stream::RequesterParamId>::default();
+	let mut sids = IdAllocator::<stream::RequesterStreamId>::default();
+	let (stream_id, param_id) = (sids.alloc(), pids.alloc());
+	requests.requests.push(stream::StorageRequestArgs { stream_id, param_id, params: 7, allowed_tick: DirtyState::UpToDate });
+	let reader = app.world_mut().spawn(stream_reader(requests)).id();
 	for _ in 0..3 {
 		app.update();
 	}
@@ -651,8 +714,9 @@ fn a_custom_query_source_can_deliver_a_deferred_response() {
 		},
 	);
 	let mut requests = Requests::<Number>::default();
-	requests.request(request(&11));
-	let reader = app.world_mut().spawn(requests).id();
+	let mut ids = IdAllocator::<RequesterParamId>::default();
+	requests.requests.push(request(ids.alloc(), 11));
+	let reader = app.world_mut().spawn(simple_reader(requests)).id();
 	app.update();
 	app.update();
 	assert_eq!(app.world().get::<Passed<Number>>(reader).unwrap().passed.len(), 1);
@@ -664,19 +728,25 @@ fn cancelling_submitted_work_preserves_unrelated_queued_requests() {
 	app.add_streaming_storage::<Number>().register_gather::<Number>();
 	let producer = app.world_mut().spawn(Producer::<Number>::default()).id();
 	let mut simple = Requests::<Number>::default();
+	let mut simple_ids = IdAllocator::<RequesterParamId>::default();
 	let mut streaming = stream::Requests::<Number>::default();
-	let old = simple.request(request(&1));
-	let (_, old_stream_param) = streaming.request(&stream::StorageRequestArgs { params: &1, allowed_tick: DirtyState::UpToDate });
-	let reader = app.world_mut().spawn((simple, streaming)).id();
+	let mut stream_pids = IdAllocator::<stream::RequesterParamId>::default();
+	let mut stream_sids = IdAllocator::<stream::RequesterStreamId>::default();
+	let old = simple_ids.alloc();
+	simple.requests.push(request(old, 1));
+	let old_stream_param = stream_pids.alloc();
+	streaming.requests.push(stream_request(stream_sids.alloc(), old_stream_param, 1));
+	let reader = app.world_mut().spawn((simple_reader(simple), stream_reader(streaming))).id();
 	app.update();
 	let world = app.world_mut();
 	let previous = world.resource_mut::<GatherRequests<Number>>().requests.pop().unwrap();
 	let mut simple = world.get_mut::<Requests<Number>>(reader).unwrap();
-	let next = simple.request(request(&2));
-	cancel(world, reader, &[CancelArgs { param_id: old, range: CancelRange::ALL }]);
+	let next = simple_ids.alloc();
+	simple.requests.push(request(next, 2));
+	cancel(world, reader, &[RequesterCancelArgs { param_id: old, range: CancelRange::ALL }]);
 	let (mut streaming, mut output) = world.query::<(&mut stream::Requests<Number>, &mut stream::Cancels<Number>)>().get_mut(world, reader).unwrap();
-	streaming.request(&stream::StorageRequestArgs { params: &2, allowed_tick: DirtyState::UpToDate });
-	streaming.cancel(&mut output, &[stream::CancelArgs { param_id: old_stream_param, range: CancelRange::ALL }]);
+	streaming.requests.push(stream_request(stream_sids.alloc(), stream_pids.alloc(), 2));
+	output.cancels.push(stream::RequesterCancelArgs { param_id: old_stream_param, range: CancelRange::ALL });
 	app.update();
 
 	let world = app.world();

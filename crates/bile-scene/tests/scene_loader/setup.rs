@@ -84,8 +84,20 @@ pub fn app() -> App {
 	app.add_plugins((MinimalPlugins, SceneStorePlugin));
 	TestSource::register(&mut app);
 	app.register_required_components::<Reader, simple_api::Requests<bile_scene::SceneNodeData>>()
+		.register_required_components::<Reader, simple_api::Cancels<bile_scene::SceneNodeData>>()
+		.register_required_components::<Reader, simple_api::Dirtied<bile_scene::SceneNodeData>>()
+		.register_required_components::<Reader, simple_api::Passed<bile_scene::SceneNodeData>>()
+		.register_required_components::<Reader, simple_api::Failed<bile_scene::SceneNodeData>>()
 		.register_required_components::<ListReader, streaming_api::Requests<bile_scene::SceneNodesData>>()
+		.register_required_components::<ListReader, streaming_api::Cancels<bile_scene::SceneNodesData>>()
+		.register_required_components::<ListReader, streaming_api::Dirtied<bile_scene::SceneNodesData>>()
+		.register_required_components::<ListReader, streaming_api::Pushed<bile_scene::SceneNodesData>>()
+		.register_required_components::<ListReader, streaming_api::Finished<bile_scene::SceneNodesData>>()
 		.register_required_components::<ChildrenReader, streaming_api::Requests<bile_scene::SceneChildrenData>>()
+		.register_required_components::<ChildrenReader, streaming_api::Cancels<bile_scene::SceneChildrenData>>()
+		.register_required_components::<ChildrenReader, streaming_api::Dirtied<bile_scene::SceneChildrenData>>()
+		.register_required_components::<ChildrenReader, streaming_api::Pushed<bile_scene::SceneChildrenData>>()
+		.register_required_components::<ChildrenReader, streaming_api::Finished<bile_scene::SceneChildrenData>>()
 		.add_systems(
 			bile_data::PassDataSchedule,
 			(

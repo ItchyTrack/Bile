@@ -7,6 +7,7 @@ use bile_data::{
 	BileDataPlugin,
 	DataType,
 	DirtyState,
+	IdAllocator,
 	ParamId,
 	RequestSchedule,
 	StateTick,
@@ -15,7 +16,7 @@ use bile_data::{
 	setup::DirtiedTick,
 	simple::{
 		DataSet,
-		api::{self, CancelArgs, DirtyDataArgs, FailArgs, Fulfiller, Requests, StoragePassDataArgs, StorageRequestArgs},
+		api::{self, DirtyDataArgs, FailArgs, Fulfiller, Requests, StoragePassDataArgs, StorageRequestArgs},
 		cost::Costs,
 		diff::{self, StorageDiffPassDataArgs},
 		storage::BileAddSimpleStorage,
@@ -67,6 +68,8 @@ fn handle<DT: DataType>(nodes: Query<(&mut Source, &mut api::FulfillerRequests<D
 
 #[derive(Component, Default)]
 struct Reader {
+	ids: IdAllocator<api::RequesterParamId>,
+	param_id: Option<api::RequesterParamId>,
 	passed: Vec<DirtyState>,
 	dirtied: usize,
 	failed: Vec<Option<DirtiedTick>>,
@@ -105,6 +108,10 @@ impl<DT: DataType<Data: Default>> Test<DT> {
 		app.add_plugins(MinimalPlugins);
 		add_storage(&mut app);
 		app.register_required_components::<Reader, api::Requests<DT>>()
+			.register_required_components::<Reader, api::Cancels<DT>>()
+			.register_required_components::<Reader, api::Dirtied<DT>>()
+			.register_required_components::<Reader, api::Passed<DT>>()
+			.register_required_components::<Reader, api::Failed<DT>>()
 			.add_systems(
 				bile_data::PassDataSchedule,
 				(|mut nodes: Query<(&mut Reader, &mut api::Passed<DT>, &mut api::Failed<DT>)>| {
@@ -149,7 +156,13 @@ impl<DT: DataType<Data: Default>> Test<DT> {
 	fn request(&mut self, reader: Option<Entity>, allowed_tick: DirtyState) -> Entity {
 		let reader = reader.unwrap_or_else(|| self.app.world_mut().spawn(Reader::default()).id());
 		let world = self.app.world_mut();
-		world.get_mut::<Requests<DT>>(reader).unwrap().request(StorageRequestArgs { params: &self.params, allowed_tick });
+		let mut reader_comp = world.get_mut::<Reader>(reader).unwrap();
+		let param_id = *reader_comp.param_id.get_or_insert_with(|| reader_comp.ids.alloc());
+		world.get_mut::<Requests<DT>>(reader).unwrap().requests.push(StorageRequestArgs {
+			param_id,
+			params: self.params.clone(),
+			allowed_tick,
+		});
 		flush(world);
 		self.param_id = world.resource::<Priced>().0;
 		reader
@@ -482,9 +495,9 @@ fn applied_diffs_do_not_fail<DT: DataType<Data: Default, Diff = ()>>(mut test: T
 	test.fail(second, None);
 	assert_eq!([older, newer].map(|reader| test.reader(reader).failed.len()), [0, 0]);
 	let world = test.app.world_mut();
-	let (mut requests, mut cancels) = world.query::<(&mut Requests<DT>, &mut api::Cancels<DT>)>().get_mut(world, newer).unwrap();
-	let param_id = requests.id(&test.params).unwrap();
-	requests.cancel(&mut cancels, &[CancelArgs { param_id, range: CancelRange::ALL }]);
+	let param_id = world.get_mut::<Reader>(newer).unwrap().param_id.take().unwrap();
+	world.get_mut::<Reader>(newer).unwrap().ids.free(param_id);
+	world.get_mut::<api::Cancels<DT>>(newer).unwrap().cancels.push(api::RequesterCancelArgs { param_id, range: CancelRange::ALL });
 	flush(world);
 	test.pass_diffs(DirtiedTick(4));
 	assert_eq!([older, newer].map(|reader| test.reader(reader).passed.len()), [1, 0]);

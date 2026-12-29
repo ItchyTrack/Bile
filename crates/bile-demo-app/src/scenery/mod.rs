@@ -34,6 +34,10 @@ impl Plugin for SceneryPlugin {
 		app.add_plugins(SceneStorePlugin);
 		ScenerySource::register(app);
 		app.register_required_components::<ScenerySource, simple_api::Requests<crate::heightmap::Heightmap>>()
+			.register_required_components::<ScenerySource, simple_api::Cancels<crate::heightmap::Heightmap>>()
+			.register_required_components::<ScenerySource, simple_api::Dirtied<crate::heightmap::Heightmap>>()
+			.register_required_components::<ScenerySource, simple_api::Passed<crate::heightmap::Heightmap>>()
+			.register_required_components::<ScenerySource, simple_api::Failed<crate::heightmap::Heightmap>>()
 			.add_systems(
 				bile_data::PassDataSchedule,
 				(|mut nodes: Query<(&mut ScenerySource, &mut simple_api::Passed<crate::heightmap::Heightmap>, &mut simple_api::Failed<crate::heightmap::Heightmap>)>| {
