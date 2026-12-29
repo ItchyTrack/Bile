@@ -856,7 +856,7 @@ fn streaming_failures_respect_cutoffs_and_dirty_started_streams() {
 	let new_reader = app.world_mut().spawn(stream_reader(new_reqs)).id();
 	flush(app.world_mut());
 
-	let dispatched: Vec<_> = app.world_mut().get_mut::<stream::FulfillerRequests<Number>>(source).unwrap().requests.drain(..).collect();
+	let dispatched = std::mem::take(&mut app.world_mut().get_mut::<stream::FulfillerRequests<Number>>(source).unwrap().requests);
 	let old_stream = dispatched.iter().find(|r| r.allowed_tick == before).unwrap();
 	let new_stream = dispatched.iter().find(|r| r.allowed_tick == DirtyState::UpToDate).unwrap();
 	// Start the newer stream so failing it also sends a dirty notification.
@@ -907,9 +907,9 @@ fn gathered_stream_failure_drops_stream_and_ignores_late_producer_output() {
 	let reader = app.world_mut().spawn(stream_reader(reqs)).id();
 	flush(app.world_mut());
 
-	let upstream = app.world_mut().resource_mut::<GatherRequests<Number>>().requests.pop().unwrap();
+	let &stream::RequestArgs { stream_id, param_id: upstream_param, .. } = only_gather_request(app.world());
 	app.world_mut().get_mut::<ProducerFailures<Number>>(a).unwrap().fails.push(stream::FailArgs {
-		param_id: upstream.param_id,
+		param_id: upstream_param,
 		oldest: None,
 	});
 	flush(app.world_mut());
@@ -920,11 +920,11 @@ fn gathered_stream_failure_drops_stream_and_ignores_late_producer_output() {
 
 	// Late output from the other producer is dropped cleanly.
 	app.world_mut().get_mut::<ProducerPushes<Number>>(b).unwrap().pushes.push(stream::StoragePushArgs {
-		stream_id: upstream.stream_id,
+		stream_id,
 		dirty_state: DirtyState::UpToDate,
 		data: 123,
 	});
-	app.world_mut().get_mut::<ProducerFinishes<Number>>(b).unwrap().finishes.push(upstream.stream_id);
+	app.world_mut().get_mut::<ProducerFinishes<Number>>(b).unwrap().finishes.push(stream_id);
 	flush(app.world_mut());
 	assert!(app.world().get::<stream::Pushed<Number>>(reader).unwrap().pushes.is_empty());
 	assert!(app.world().get::<stream::Finished<Number>>(reader).unwrap().finishes.is_empty());
