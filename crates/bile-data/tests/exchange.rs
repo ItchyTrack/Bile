@@ -138,7 +138,11 @@ fn local_ids_are_remapped_and_shared_work_survives_one_requester_leaving() {
 		let passed = &app.world().get::<Passed<Number>>(entity).unwrap().passed;
 		assert_eq!(passed.iter().find(|p| p.param_id == id).unwrap().data, 20);
 	}
-	app.world_mut().despawn(a);
+	cancel(
+		app.world_mut(),
+		a,
+		&[RequesterCancelArgs { param_id: other, range: CancelRange::ALL }, RequesterCancelArgs { param_id: a_id, range: CancelRange::ALL }],
+	);
 	flush(app.world_mut());
 	let storage = app.world().resource::<Storage<Number>>();
 	assert_eq!(storage.get(&10), None);
@@ -311,22 +315,31 @@ fn only_the_last_subscriber_cancels_the_upstream_stream() {
 	let mut app = App::new();
 	app.add_plugins((MinimalPlugins, BileDataPlugin)).add_streaming_storage::<Number>().register_gather::<Number>();
 	app.world_mut().spawn(producer::<Number>());
-	let [first, second] = [0, 1].map(|_| {
+	let [(first, first_param), (second, second_param)] = [0, 1].map(|_| {
 		let mut requests = stream::Requests::<Number>::default();
 		let mut pids = IdAllocator::<stream::RequesterParamId>::default();
 		let mut sids = IdAllocator::<stream::RequesterStreamId>::default();
-		requests.requests.push(stream_request(sids.alloc(), pids.alloc(), 10));
-		app.world_mut().spawn(stream_reader(requests)).id()
+		let local = pids.alloc();
+		requests.requests.push(stream_request(sids.alloc(), local, 10));
+		(app.world_mut().spawn(stream_reader(requests)).id(), local)
 	});
 	flush(app.world_mut());
 	let param_id = only_gather_request(app.world()).param_id;
 
-	app.world_mut().despawn(first);
+	app.world_mut()
+		.get_mut::<stream::Cancels<Number>>(first)
+		.unwrap()
+		.cancels
+		.push(stream::RequesterCancelArgs { param_id: first_param, range: CancelRange::ALL });
 	flush(app.world_mut());
 	assert!(app.world().resource::<GatherRequests<Number>>().requests.is_empty());
 	assert!(app.world().resource::<GatherCancels<Number>>().cancels.is_empty());
 
-	app.world_mut().despawn(second);
+	app.world_mut()
+		.get_mut::<stream::Cancels<Number>>(second)
+		.unwrap()
+		.cancels
+		.push(stream::RequesterCancelArgs { param_id: second_param, range: CancelRange::ALL });
 	flush(app.world_mut());
 	let source = app.world().resource::<GatherCancels<Number>>();
 	assert_eq!(source.cancels, [stream::CancelArgs { param_id, range: CancelRange::ALL }]);
@@ -435,23 +448,6 @@ fn only_dirty_propagation_repeats() {
 	app.update();
 	assert_eq!(app.world().resource::<Runs>().0, [4, 2, 2, 2]);
 	assert_eq!(app.world().resource::<StateTick>().current_tick(), 2);
-}
-
-#[test]
-fn replacing_a_request_column_releases_the_previous_subscription() {
-	let mut app = numbers();
-	let mut requests = Requests::<Number>::default();
-	let mut ids = IdAllocator::<RequesterParamId>::default();
-	requests.requests.push(request(ids.alloc(), 1));
-	let reader = app.world_mut().spawn(simple_reader(requests)).id();
-	app.update();
-	let mut replacement = Requests::<Number>::default();
-	replacement.requests.push(request(ids.alloc(), 2));
-	app.world_mut().entity_mut(reader).insert(replacement);
-	app.update();
-	let storage = app.world().resource::<Storage<Number>>();
-	assert!(storage.get(&1).is_none());
-	assert!(storage.get(&2).is_some());
 }
 
 #[test]

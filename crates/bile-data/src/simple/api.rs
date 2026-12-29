@@ -61,16 +61,6 @@ column!(Dirtied<DT>, pub dirtied: RequesterDirtyDataArgs<DT>);
 column!(Passed<DT>, pub passed: PassDataArgs<DT>);
 column!(Failed<DT>, pub failed: RequesterFailArgs);
 
-/// Entities whose [`Requests<DT>`] component was despawned or replaced.
-#[derive(Resource)]
-pub struct Removed<DT: DataType>(pub Vec<Entity>, std::marker::PhantomData<fn() -> DT>);
-
-impl<DT: DataType> Default for Removed<DT> {
-	fn default() -> Self { Self(Vec::new(), default()) }
-}
-
-pub(super) fn remove<DT: DataType>(event: On<Discard<Requests<DT>>>, mut removed: ResMut<Removed<DT>>) { removed.0.push(event.entity); }
-
 // ============================ Fulfiller ============================
 
 pub struct CostArgs<DT: DataType> {
@@ -108,11 +98,6 @@ pub struct FailArgs {
 	/// The oldest tick that clean data can not be provided for, so data that is [`DirtyState::Dirty`]`{ tick: oldest }` still
 	/// can. None if no data can be provided.
 	pub oldest: Option<DirtiedTick>,
-}
-
-impl FailArgs {
-	/// Checks if a request for data with this dirty state fails.
-	pub fn fails(&self, dirty_state: DirtyState) -> bool { self.oldest.is_none_or(|tick| dirty_state > DirtyState::Dirty(tick)) }
 }
 
 column!(FulfillerCosts<DT>, pub costs: Option<f32>);

@@ -137,7 +137,7 @@ pub fn fail<DT: DataType>(
 			let mut failed = false;
 			ids.retain(|id| {
 				let stream = &gather.streams[id];
-				if !stream.remaining.contains(&entity) || !args.fails(stream.tick) {
+				if !stream.remaining.contains(&entity) || !args.oldest.is_none_or(|t| stream.tick > t) {
 					return true;
 				}
 				gather.streams.remove(id);

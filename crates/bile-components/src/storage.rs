@@ -232,13 +232,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 		self.diffs.cancel(param_id, |wanted| range.contains(*wanted) && !entry.requesters.iter().any(|(_, r)| r.waiting.iter().any(|w| w <= wanted)));
 	}
 
-	pub fn receive_cancels(&mut self, io: &mut CancelIo<DT>, cancels: &mut Query<(Entity, &mut Cancels<DT>)>, removed: &mut Removed<DT>) {
-		for entity in removed.0.drain(..) {
-			let Some(mut mapped) = self.requester_params.remove(&entity) else { continue };
-			for (_, param_id) in mapped.drain() {
-				self.cancel(io, entity, CancelArgs { param_id, range: CancelRange::ALL });
-			}
-		}
+	pub fn receive_cancels(&mut self, io: &mut CancelIo<DT>, cancels: &mut Query<(Entity, &mut Cancels<DT>)>) {
 		for (entity, mut column) in cancels {
 			for RequesterCancelArgs { param_id: local, range } in column.cancels.drain(..) {
 				let param_id = {
@@ -365,7 +359,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 				let id = args.param_id;
 				let Some(entry) = self.entries.get_mut(id) else { continue };
 				let Some(ticks) = entry.fulfillers.get_mut(&source) else { continue };
-				ticks.retain(|tick| !args.fails(*tick));
+				ticks.retain(|tick| !args.oldest.is_none_or(|t| *tick > t));
 				if ticks.is_empty() {
 					entry.fulfillers.remove(&source);
 				}
@@ -390,7 +384,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 					let mut first_failed: Option<DirtyState> = None;
 					interest.waiting.retain(|&mut w| {
 						let in_flight = fulfillers.iter().any(|(_, ticks)| ticks.binary_search(&w).is_ok()) || diffs.is_in_flight(id, w);
-						if args.fails(w) && !in_flight {
+						if args.oldest.is_none_or(|t| w > t) && !in_flight {
 							first_failed = Some(first_failed.map_or(w, |old| old.min(w)));
 							false
 						} else {

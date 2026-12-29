@@ -157,14 +157,7 @@ impl<DT: DataType> Storage<DT> {
 
 fn cancels<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>, mut fulfillers: Query<&mut FulfillerCancels<DT>>, mut requests: Query<(Entity, &mut Cancels<DT>)>,
-	mut removed: ResMut<Removed<DT>>,
 ) {
-	for entity in removed.0.drain(..) {
-		let Some(mut mapped) = storage.requester_params.remove(&entity) else { continue };
-		for (_, param_id) in mapped.drain() {
-			storage.cancel(&mut fulfillers, entity, CancelArgs { param_id, range: CancelRange::ALL });
-		}
-	}
 	for (entity, mut column) in &mut requests {
 		for RequesterCancelArgs { param_id: local, range } in column.cancels.drain(..) {
 			let param_id = {
@@ -300,7 +293,7 @@ fn dirty<DT: DataType>(
 			let id = args.param_id;
 			let Some(entry) = storage.entries.get_mut(id) else { continue };
 			let Some(ticks) = entry.fulfillers.get_mut(&source) else { continue };
-			ticks.retain(|tick| !args.fails(*tick));
+			ticks.retain(|tick| !args.oldest.is_none_or(|t| *tick > t));
 			if ticks.is_empty() {
 				entry.fulfillers.remove(&source);
 			}
@@ -322,7 +315,7 @@ fn dirty<DT: DataType>(
 				let mut first_failed: Option<DirtyState> = None;
 				interest.waiting.retain(|&mut w| {
 					let in_flight = fulfillers.iter().any(|(_, ticks)| ticks.binary_search(&w).is_ok()) || diffs.is_in_flight(id, w);
-					if args.fails(w) && !in_flight {
+					if args.oldest.is_none_or(|t| w > t) && !in_flight {
 						first_failed = Some(first_failed.map_or(w, |old| old.min(w)));
 						false
 					} else {
@@ -423,9 +416,9 @@ impl BileAddSimpleStorage for App {
 			)
 			.add_systems(
 				CancelSchedule,
-				cancels::<DT>.in_set(DataSet::<DT>::Cancel).run_if(|requests: Query<&Cancels<DT>>, removed: Res<Removed<DT>>| {
-					!removed.0.is_empty() || requests.iter().any(|r| !r.cancels.is_empty())
-				}),
+				cancels::<DT>
+					.in_set(DataSet::<DT>::Cancel)
+					.run_if(|requests: Query<&Cancels<DT>>| requests.iter().any(|r| !r.cancels.is_empty())),
 			)
 			.add_systems(
 				RequestSchedule,

@@ -15,7 +15,7 @@ use bile_data::{
 	cancel_range::CancelRange,
 	simple::{
 		DataSet,
-		api::{CancelArgs, Cancels, Dirties, Failures, Passes, Removed, Requests},
+		api::{CancelArgs, Cancels, Dirties, Failures, Passes, Requests},
 		diff,
 		storage::Costs,
 	},
@@ -178,9 +178,9 @@ fn passes<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: 
 }
 
 fn cancels<DT: ComponentData>(
-	mut storage: ResMut<ComponentStorage<DT>>, mut io: CancelIo<DT>, mut requests: Query<(Entity, &mut Cancels<DT>)>, mut removed: ResMut<Removed<DT>>,
+	mut storage: ResMut<ComponentStorage<DT>>, mut io: CancelIo<DT>, mut requests: Query<(Entity, &mut Cancels<DT>)>,
 ) {
-	storage.core.receive_cancels(&mut io, &mut requests, &mut removed);
+	storage.core.receive_cancels(&mut io, &mut requests);
 }
 
 fn requests<DT: ComponentData>(
@@ -332,9 +332,9 @@ impl AddComponentData for App {
 			)
 			.add_systems(
 				CancelSchedule,
-				cancels::<DT>.in_set(DataSet::<DT>::Cancel).run_if(|requests: Query<&Cancels<DT>>, removed: Res<Removed<DT>>| {
-					!removed.0.is_empty() || requests.iter().any(|r| !r.cancels.is_empty())
-				}),
+				cancels::<DT>
+					.in_set(DataSet::<DT>::Cancel)
+					.run_if(|requests: Query<&Cancels<DT>>| requests.iter().any(|r| !r.cancels.is_empty())),
 			)
 			.add_systems(
 				RequestSchedule,

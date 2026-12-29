@@ -9,6 +9,5 @@ use bevy::prelude::*;
 data_set!(DataSet { PropagateDirty, Cancel, RequestCosts, ReturnCosts, RequestData, PassData });
 
 pub fn configure<DT: DataType>(app: &mut App) {
-	app.init_resource::<api::Removed<DT>>().add_observer(api::remove::<DT>);
 	app.configure_sets(crate::RequestSchedule, (DataSet::<DT>::RequestCosts, DataSet::<DT>::ReturnCosts, DataSet::<DT>::RequestData).chain());
 }

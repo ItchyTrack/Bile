@@ -10,7 +10,7 @@ use bile_data::{
 	RequestSchedule,
 	simple::{
 		DataSet,
-		api::{Cancels, Dirties, Failures, Passes, Removed, Requests},
+		api::{Cancels, Dirties, Failures, Passes, Requests},
 		diff,
 		storage::Costs,
 	},
@@ -81,9 +81,8 @@ fn passes(mut storage: ResMut<SceneStorage>, mut io: PassIo<SceneNodeData>) {
 
 fn cancels(
 	mut storage: ResMut<SceneStorage>, mut io: CancelIo<SceneNodeData>, mut requests: Query<(Entity, &mut Cancels<SceneNodeData>)>,
-	mut removed: ResMut<Removed<SceneNodeData>>,
 ) {
-	storage.core.receive_cancels(&mut io, &mut requests, &mut removed);
+	storage.core.receive_cancels(&mut io, &mut requests);
 }
 
 fn requests(
@@ -165,9 +164,9 @@ impl AddSceneStorage for App {
 			)
 			.add_systems(
 				CancelSchedule,
-				cancels.in_set(DataSet::<SceneNodeData>::Cancel).run_if(|requests: Query<&Cancels<SceneNodeData>>, removed: Res<Removed<SceneNodeData>>| {
-					!removed.0.is_empty() || requests.iter().any(|r| !r.cancels.is_empty())
-				}),
+				cancels
+					.in_set(DataSet::<SceneNodeData>::Cancel)
+					.run_if(|requests: Query<&Cancels<SceneNodeData>>| requests.iter().any(|r| !r.cancels.is_empty())),
 			)
 			.add_systems(
 				RequestSchedule,

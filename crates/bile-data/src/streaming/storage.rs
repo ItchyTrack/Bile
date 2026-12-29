@@ -133,15 +133,8 @@ impl<DT: DataType> Storage<DT> {
 }
 
 fn cancel<DT: DataType>(
-	mut storage: ResMut<Storage<DT>>, mut requests: Query<(Entity, &mut Cancels<DT>)>, mut removed: ResMut<Removed<DT>>,
-	mut nodes: Query<&mut FulfillerCancels<DT>>,
+	mut storage: ResMut<Storage<DT>>, mut requests: Query<(Entity, &mut Cancels<DT>)>, mut nodes: Query<&mut FulfillerCancels<DT>>,
 ) {
-	for entity in removed.0.drain(..) {
-		let Some(mut mapped) = storage.requester_params.remove(&entity) else { continue };
-		for (_, param_id) in mapped.drain() {
-			storage.cancel(entity, param_id, CancelRange::ALL, &mut nodes);
-		}
-	}
 	for (entity, mut column) in &mut requests {
 		for RequesterCancelArgs { param_id: local, range } in column.cancels.drain(..) {
 			let param_id = {
@@ -231,7 +224,7 @@ fn dirty<DT: DataType>(
 			let mut failed_subs: FxHashMap<(Entity, RequesterParamId), DirtyState> = default();
 			ids.retain(|&mut id| {
 				let stream = &storage.streams[id];
-				if stream.source != Some(source) || !args.fails(stream.allowed_tick) {
+				if stream.source != Some(source) || !args.oldest.is_none_or(|t| stream.allowed_tick > t) {
 					return true;
 				}
 				if !stream.started {
@@ -310,9 +303,9 @@ impl BileAddStreamingStorage for App {
 			.init_resource::<Costs<DT>>()
 			.add_systems(
 				CancelSchedule,
-				cancel::<DT>.in_set(DataSet::<DT>::Cancel).run_if(|requests: Query<&Cancels<DT>>, removed: Res<Removed<DT>>| {
-					!removed.0.is_empty() || requests.iter().any(|r| !r.cancels.is_empty())
-				}),
+				cancel::<DT>
+					.in_set(DataSet::<DT>::Cancel)
+					.run_if(|requests: Query<&Cancels<DT>>| requests.iter().any(|r| !r.cancels.is_empty())),
 			)
 			.add_systems(
 				RequestSchedule,
