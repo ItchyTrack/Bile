@@ -3,7 +3,8 @@ use bevy::prelude::*;
 use bile_data::{
 	DirtyState,
 	ParamId,
-	simple::{api as simple_api, ownership::Transfers},
+	StateTick,
+	simple::{api as simple_api, ownership::Take},
 	streaming::{api as streaming_api, gather},
 };
 use rustc_hash::FxHashSet;
@@ -54,6 +55,19 @@ impl SceneStore {
 		self.nodes.contains_key(&id) || self.groups.key(id).is_some() || self.readers.contains_key(&id)
 	}
 
+	fn owns(&self, id: SceneNodeId, allowed_tick: DirtyState, now: DirtyState) -> bool {
+		if let Some(&awaited) = self.awaited.get(&id) {
+			return allowed_tick > awaited;
+		}
+		if self.has(id) {
+			return true;
+		}
+		if let Some(&(_, lost_at, _)) = self.handoff.get(&id) {
+			return lost_at == now && allowed_tick <= lost_at;
+		}
+		self.lost.iter().any(|node| node.id == id && node.dirty_state == now && allowed_tick <= node.dirty_state)
+	}
+
 	fn children(&self, id: SceneNodeId) -> FxHashSet<SceneNodeId> {
 		let Some(key) = self.groups.key(id) else { return self.groups.children(id).into_iter().collect() };
 		let smaller = self.groups.smaller(key).map(|key| self.groups.group(key).id);
@@ -74,8 +88,11 @@ impl SceneStore {
 		for streaming_api::RequestArgs { stream_id, param_id, params: id, allowed_tick } in requests.drain(..) {
 			if !self.children_lists.contains(param_id) {
 				let listed = self.children(id);
+				let dirty_state = self.handoff.get(&id).map(|h| h.1)
+					.or_else(|| self.lost.iter().find(|l| l.id == id).map(|l| l.dirty_state))
+					.unwrap_or(DirtyState::UpToDate);
 				self.children_lists.insert(param_id, ChildrenList {
-					id, allowed_ticks: SmallVec::new(), unanswered: SmallVec::new(), listed, dirty_state: DirtyState::UpToDate,
+					id, allowed_ticks: SmallVec::new(), unanswered: SmallVec::new(), listed, dirty_state,
 				});
 			}
 			let list = &mut self.children_lists[param_id];
@@ -96,6 +113,14 @@ impl SceneStore {
 impl SceneStore {
 	fn request_nodes(&mut self, requests: &mut Vec<simple_api::RequestArgs<SceneNodeData>>) {
 		for simple_api::RequestArgs { param_id, params: id, allowed_tick } in requests.drain(..) {
+			if let Some((entry, dirty_state, awaited)) = self.handoff.remove(&id) {
+				self.lost.push(LostNode { id, param_id, entry, dirty_state, awaited });
+				continue;
+			}
+			if let Some(lost) = self.lost.iter().find(|node| node.id == id && allowed_tick <= node.dirty_state) {
+				debug_assert_eq!(lost.param_id, param_id);
+				continue;
+			}
 			let reader = self.reader(id, param_id);
 			if !reader.waiting.contains(&allowed_tick) { reader.waiting.push(allowed_tick); }
 			self.waiting.insert(id);
@@ -156,7 +181,14 @@ pub(super) fn update_lists(
 		*listed = found;
 	}
 	store.lists = lists;
-	needed.nodes.extend(store.awaited.keys().copied().chain(store.lost.iter().filter(|node| node.awaited.is_some()).map(|node| node.id)));
+	needed.nodes.extend(
+		store
+			.awaited
+			.keys()
+			.copied()
+			.chain(store.lost.iter().filter(|node| node.awaited.is_some()).map(|node| node.id))
+			.chain(store.handoff.iter().filter(|(_, (_, _, awaited))| awaited.is_some()).map(|(&id, _)| id)),
+	);
 	needed.children.extend(store.nodes.keys()); // keeps the requests that the children lists continue
 	(foreign.wanted, children.wanted) = (needed.nodes, needed.children);
 	if diffs.is_empty() { return; }
@@ -228,7 +260,8 @@ pub(super) fn pass_children_lists(
 
 pub(super) fn pass_nodes(mut store: Single<&mut SceneStore>, mut passer: Single<&mut simple_api::Passes<SceneNodeData>, With<SceneStore>>) {
 	let store = &mut **store;
-	let SceneStore { waiting, awaited, lost, .. } = &mut *store;
+	let SceneStore { waiting, awaited, lost, handoff, .. } = &mut *store;
+	handoff.clear();
 	passer.passes.extend(
 		lost.extract_if(.., |node| node.awaited.is_none()).map(|LostNode { param_id, entry, dirty_state, .. }| simple_api::StoragePassDataArgs {
 			param_id,
@@ -249,7 +282,10 @@ pub(super) fn pass_nodes(mut store: Single<&mut SceneStore>, mut passer: Single<
 impl SceneStore {
 	pub(super) fn register(app: &mut App) { register_scene_source::<Self, _, _, _, _>(app, Self::cost, Self::cancel, Self::handle, Self::transfer); }
 
-	fn cost(mut costs: SceneCosts<Self>) { costs.bid(Self::has); }
+	fn cost(mut costs: SceneCosts<Self>, tick: Res<StateTick>) {
+		let now = DirtyState::Dirty(tick.dirtied_tick());
+		costs.bid(|source, id, allowed_tick| source.owns(id, allowed_tick, now));
+	}
 
 	fn cancel(
 		lists: Res<gather::GatherCancels<SceneNodesData>>,
@@ -286,11 +322,18 @@ impl SceneStore {
 	}
 
 	fn transfer(
-		sources: Query<(&mut Self, &mut Transfers<SceneNodeData>, &mut simple_api::Failures<SceneNodeData>)>,
+		sources: Query<(&mut Self, &mut Take<SceneNodeData>, &mut simple_api::Failures<SceneNodeData>)>,
 		mut allocator: ResMut<crate::SceneNodeAllocator>,
 	) {
 		for (mut source, mut changes, mut output) in sources {
-			changes.apply(&mut output, |lost, tick| source.lose_ownership(&mut allocator, lost, tick));
+			let mut by_tick: rustc_hash::FxHashMap<bile_data::setup::DirtiedTick, Vec<SceneNodeId>> = default();
+			for (id, tick) in changes.entries.drain(..) {
+				by_tick.entry(tick).or_default().push(id);
+			}
+			for (tick, lost) in by_tick {
+				let failed = source.lose_ownership(&mut allocator, &lost, tick);
+				output.fails.extend(failed.into_iter().map(|param_id| simple_api::FailArgs { param_id, oldest: Some(tick) }));
+			}
 		}
 	}
 }

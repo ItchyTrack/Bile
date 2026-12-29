@@ -4,7 +4,7 @@ use bevy::prelude::*;
 use bile_data::{
 	DirtyState, ParamId, StateTick, cancel_range::CancelRange, setup::DirtiedTick, simple::{
 		api as simple_api,
-		ownership::{OwnershipTaker, Transfers},
+		ownership::Take,
 	},
 	streaming::{
 		api::{self as streaming_api, StreamId},
@@ -148,6 +148,7 @@ impl TestSource {
 impl TestSource {
 	fn request_nodes(&mut self, requests: &mut Vec<simple_api::RequestArgs<SceneNodeData>>) {
 		for simple_api::RequestArgs { param_id, params: id, allowed_tick } in requests.drain(..) {
+			if self.lost.contains_key(&id) && self.passing.iter().any(|p| p.id == id) { continue; }
 			let reader = self.readers.entry(id).or_default();
 			reader.param_id = Some(param_id);
 			reader.waiting.insert(allowed_tick);
@@ -278,6 +279,15 @@ pub fn pass_test_data(
 	let mut passes: Vec<_> = source.passing.extract_if(.., |lost| lost.awaited.is_none() && !source.slow.contains(&lost.id))
 		.map(|TestGiven { param_id, entry, dirty_state, .. }| simple_api::StoragePassDataArgs { param_id, dirty_state, data: entry })
 		.collect();
+	let lost_ids: Vec<SceneNodeId> = source.readers.iter()
+		.filter(|(id, reader)| !reader.waiting.is_empty() && !source.slow.contains(*id) && !source.awaited.contains_key(*id))
+		.filter_map(|(&id, _)| source.lost.contains_key(&id).then_some(id))
+		.collect();
+	for id in lost_ids {
+		let reader = source.readers.remove(&id).unwrap();
+		let dirty_state = source.lost[&id];
+		passes.push(simple_api::StoragePassDataArgs { param_id: reader.param_id.unwrap(), dirty_state, data: source.entries.get(&id).copied() });
+	}
 	for (id, reader) in &mut source.readers {
 		if reader.waiting.is_empty() || source.slow.contains(id) || source.awaited.contains_key(id) { continue; }
 		reader.waiting.clear();
@@ -297,35 +307,39 @@ pub struct GivenBack(pub Vec<SceneNodeId>);
 
 pub fn take_back(
 	mut given_back: ResMut<GivenBack>,
-	mut params: ParamSet<(
-		(Single<(Entity, &mut TestSource)>, SceneNodes),
-		simple_api::Requester<SceneNodeData>,
-		OwnershipTaker<SceneNodeData>,
-	)>,
+	source: Single<(Entity, &mut TestSource, &mut simple_api::Requests<SceneNodeData>)>,
+	scene: SceneNodes,
+	mut takes: Query<(Entity, &mut Take<SceneNodeData>)>,
 	tick: Res<StateTick>,
 ) {
 	let ids = std::mem::take(&mut given_back.0);
-	let now = DirtyState::Dirty(tick.currently_clean_dirtied_tick());
+	if ids.is_empty() { return; }
+	let (entity, mut source, mut requests) = source.into_inner();
+	let dirtied_tick = tick.dirtied_tick();
+	let now = DirtyState::Dirty(dirtied_tick);
 	for &id in &ids {
-		let entity = params.p0().0.0;
-		let param_id = params.p1().request(entity, &[simple_api::StorageRequestArgs { params: &id, allowed_tick: now }])[0];
-		let (source, scene) = params.p0();
-		let (_, mut source) = source.into_inner();
+		let param_id = requests.request(simple_api::StorageRequestArgs { params: &id, allowed_tick: now });
 		let (_, entry) = scene.get(id).expect("What takes a node has to know it");
 		source.take(id, entry.unwrap(), now);
 		source.own_requests.insert(param_id, id);
-		params.p2().take(entity, &[id]);
+	}
+	for (other, mut column) in &mut takes {
+		if other != entity {
+			column.entries.extend(ids.iter().map(|&id| (id, dirtied_tick)));
+		}
 	}
 }
 
-pub fn cancel_received(mut params: ParamSet<(Single<(Entity, &mut TestSource)>, simple_api::Canceller<SceneNodeData>)>) {
-	let (entity, mut source) = params.p0().into_inner();
+pub fn cancel_received(source: Single<(&mut TestSource, &mut simple_api::Requests<SceneNodeData>, &mut simple_api::Cancels<SceneNodeData>)>) {
+	let (mut source, mut requests, mut output) = source.into_inner();
 	let TestSource { own_requests, awaited, passing, .. } = &mut *source;
 	let cancels: Vec<_> = own_requests
 		.extract_if(|_, id| !awaited.contains_key(id) && !passing.iter().any(|lost| lost.id == *id && lost.awaited.is_some()))
 		.map(|(param_id, _)| simple_api::CancelArgs { param_id, range: CancelRange::ALL })
 		.collect();
-	params.p1().cancel(entity, &cancels);
+	if !cancels.is_empty() {
+		requests.cancel(&mut output, &cancels);
+	}
 }
 
 impl TestSource {
@@ -334,7 +348,18 @@ impl TestSource {
 		register_scene_source::<Self, _, _, _, _>(app, Self::cost, Self::cancel, Self::handle, Self::transfer);
 	}
 
-	fn cost(mut costs: SceneCosts<Self>) { costs.bid(Self::has); }
+	fn cost(mut costs: SceneCosts<Self>, tick: Res<StateTick>) {
+		let now = DirtyState::Dirty(tick.dirtied_tick());
+		costs.bid(|source, id, allowed_tick| {
+			if let Some(&lost_at) = source.lost.get(&id) {
+				return lost_at == now && allowed_tick <= lost_at;
+			}
+			if let Some(&awaited) = source.awaited.get(&id) {
+				return allowed_tick > awaited;
+			}
+			source.has(id)
+		});
+	}
 
 	fn cancel(
 		lists: Res<gather::GatherCancels<SceneNodesData>>,
@@ -370,9 +395,16 @@ impl TestSource {
 		}
 	}
 
-	fn transfer(sources: Query<(&mut Self, &mut Transfers<SceneNodeData>, &mut simple_api::Failures<SceneNodeData>)>) {
+	fn transfer(sources: Query<(&mut Self, &mut Take<SceneNodeData>, &mut simple_api::Failures<SceneNodeData>)>) {
 		for (mut source, mut changes, mut output) in sources {
-			changes.apply(&mut output, |lost, tick| source.lose_ownership(lost, tick));
+			let mut by_tick: std::collections::HashMap<DirtiedTick, Vec<SceneNodeId>> = default();
+			for (id, tick) in changes.entries.drain(..) {
+				by_tick.entry(tick).or_default().push(id);
+			}
+			for (tick, lost) in by_tick {
+				let failed = source.lose_ownership(&lost, tick);
+				output.fails.extend(failed.into_iter().map(|param_id| simple_api::FailArgs { param_id, oldest: Some(tick) }));
+			}
 		}
 	}
 }

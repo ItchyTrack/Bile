@@ -1,9 +1,7 @@
 //! Streaming columns. Each requester sees its own stream and parameter IDs,
 //! even when storage shares a single upstream stream between several entities.
-use super::DataSet;
-use crate::{ArenaId, DataType, DirtyState, IdMap, ParamId, ParamIdAllocator, PassDataSchedule, PropagateDirtySchedule, cancel_range::CancelRange};
-use bevy::{ecs::system::SystemParam, prelude::*};
-use smallvec::SmallVec;
+use crate::{ArenaId, DataType, DirtyState, IdMap, ParamId, ParamIdAllocator, cancel_range::CancelRange};
+use bevy::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StreamId(pub u64);
@@ -39,7 +37,7 @@ pub struct DirtyDataArgs<DT: DataType> {
 	pub diff: Option<DT::Diff>,
 }
 
-column!(Cancels<DT>, pub(super) cancels: CancelArgs);
+column!(Cancels<DT>, pub cancels: CancelArgs);
 column!(Dirtied<DT>, pub dirtied: DirtyDataArgs<DT>);
 column!(Pushed<DT>, pub pushes: PushArgs<DT>);
 column!(Finished<DT>, pub finishes: FinishArgs);
@@ -48,9 +46,9 @@ column!(Finished<DT>, pub finishes: FinishArgs);
 #[derive(Component)]
 #[require(Cancels<DT>, Dirtied<DT>, Pushed<DT>, Finished<DT>)]
 pub struct Requests<DT: DataType> {
-	pub(super) ids: ParamIdAllocator<DT::Params>,
-	pub(super) mapped: IdMap<ParamId, ParamId>,
-	pub(super) requests: Vec<(ParamId, DirtyState, StreamId)>,
+	pub ids: ParamIdAllocator<DT::Params>,
+	pub mapped: IdMap<ParamId, ParamId>,
+	pub requests: Vec<(ParamId, DirtyState, StreamId)>,
 	next_stream: u64,
 }
 
@@ -104,30 +102,6 @@ pub(super) fn remove<DT: DataType>(
 	}
 }
 
-#[derive(SystemParam)]
-pub struct Requester<'w, 's, DT: DataType> {
-	requests: Query<'w, 's, &'static mut Requests<DT>>,
-}
-
-impl<DT: DataType> Requester<'_, '_, DT> {
-	pub fn request(&mut self, entity: Entity, requests: &[StorageRequestArgs<DT>]) -> SmallVec<[(StreamId, ParamId); 4]> {
-		let mut column = self.requests.get_mut(entity).expect("missing streaming request column");
-		requests.iter().map(|request| column.request(request)).collect()
-	}
-}
-
-#[derive(SystemParam)]
-pub struct Canceller<'w, 's, DT: DataType> {
-	nodes: Query<'w, 's, (&'static mut Requests<DT>, &'static mut Cancels<DT>)>,
-}
-
-impl<DT: DataType> Canceller<'_, '_, DT> {
-	pub fn cancel(&mut self, entity: Entity, cancels: &[CancelArgs]) {
-		let (mut requests, mut output) = self.nodes.get_mut(entity).expect("missing requester");
-		requests.cancel(&mut output, cancels);
-	}
-}
-
 pub struct PushArgs<DT: DataType> {
 	pub stream_id: StreamId,
 	pub param_id: ParamId,
@@ -174,44 +148,4 @@ impl<DT: DataType> Clone for RequestArgs<DT> {
 	fn clone(&self) -> Self {
 		Self { stream_id: self.stream_id, param_id: self.param_id, params: self.params.clone(), allowed_tick: self.allowed_tick }
 	}
-}
-
-/// Deliver pushes before finishes for the same batch.
-pub fn add_requester<DT: DataType, C: Component<Mutability = bevy::ecs::component::Mutable>>(
-	app: &mut App, push: fn(&mut C, &mut Vec<PushArgs<DT>>), finish: fn(&mut C, &[FinishArgs]),
-) {
-	app.register_required_components::<C, Requests<DT>>().add_systems(
-		PassDataSchedule,
-		(move |mut nodes: Query<(&mut C, &mut Pushed<DT>, &mut Finished<DT>)>| {
-			for (mut node, mut data, mut end) in &mut nodes {
-				if !data.pushes.is_empty() {
-					push(&mut node, &mut data.pushes);
-				}
-				if !end.finishes.is_empty() {
-					finish(&mut node, &end.finishes);
-					end.finishes.clear();
-				}
-			}
-		})
-		.after(DataSet::<DT>::PassData)
-		.run_if(|nodes: Query<(&Pushed<DT>, &Finished<DT>), With<C>>| nodes.iter().any(|(a, b)| !a.pushes.is_empty() || !b.finishes.is_empty())),
-	);
-}
-
-pub fn add_dirty_receiver<DT: DataType, C: Component<Mutability = bevy::ecs::component::Mutable>>(
-	app: &mut App, dirty: fn(&mut C, &[DirtyDataArgs<DT>]),
-) {
-	app.add_systems(
-		PropagateDirtySchedule,
-		(move |mut nodes: Query<(&mut C, &mut Dirtied<DT>)>| {
-			for (mut node, mut data) in &mut nodes {
-				if !data.dirtied.is_empty() {
-					dirty(&mut node, &data.dirtied);
-					data.dirtied.clear();
-				}
-			}
-		})
-		.after(DataSet::<DT>::PropagateDirty)
-		.run_if(|nodes: Query<&Dirtied<DT>, With<C>>| nodes.iter().any(|r| !r.dirtied.is_empty())),
-	);
 }

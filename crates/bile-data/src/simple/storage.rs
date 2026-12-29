@@ -142,35 +142,49 @@ impl<DT: DataType> Storage<DT> {
 	}
 }
 
-fn cancels<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut fulfillers: Query<&mut FulfillerCancels<DT>>, inputs: CancelInputs<DT>) {
-	inputs.drain_cancels(|entity, cancel| storage.cancel(&mut fulfillers, entity, cancel, false));
+fn cancels<DT: DataType>(
+	mut storage: ResMut<Storage<DT>>, mut fulfillers: Query<&mut FulfillerCancels<DT>>, mut requests: Query<(Entity, &mut Cancels<DT>)>,
+	mut removed: ResMut<Removed<DT>>,
+) {
+	for (entity, cancel) in removed.0.drain(..) {
+		storage.cancel(&mut fulfillers, entity, cancel, false);
+	}
+	for (entity, mut column) in &mut requests {
+		for cancel in column.cancels.drain(..) {
+			storage.cancel(&mut fulfillers, entity, cancel, false);
+		}
+	}
 }
 
 fn requests<DT: DataType>(
-	mut storage: ResMut<Storage<DT>>, mut costs: ResMut<Costs<DT>>, mut replies: Query<&mut Passed<DT>>, inputs: RequestInputs<DT>,
+	mut storage: ResMut<Storage<DT>>, mut costs: ResMut<Costs<DT>>, mut replies: Query<&mut Passed<DT>>,
+	mut requests: Query<(Entity, &mut Requests<DT>)>,
 ) {
-	inputs.drain_requests(|entity, local, request| {
-		let (id, _) = storage.params.allocate(request.params);
-		let entry = storage.entries.get_or_default(id);
-		if entry.requesters.get(&entity).is_none() {
-			entry.requesters.insert(entity, Interest { local, waiting: default(), used: default() });
-		}
-		let interest = entry.requesters.get_mut(&entity).unwrap();
-		let tick = request.allowed_tick;
-		if let Err(pos) = interest.waiting.binary_search(&tick) {
-			interest.waiting.insert(pos, tick);
-		}
-		if let Some(stored) = &entry.stored
-			&& interest.answer(stored.dirty_state)
-		{
-			if let Ok(mut replies) = replies.get_mut(entity) {
-				replies.passed.push(PassDataArgs { param_id: local, dirty_state: stored.dirty_state, data: stored.data.clone() });
+	for (entity, mut column) in &mut requests {
+		let column = &mut *column;
+		for (local, tick) in column.requests.drain(..) {
+			let Some(params) = column.ids.get(local) else { continue };
+			let (id, _) = storage.params.allocate(params);
+			let entry = storage.entries.get_or_default(id);
+			if entry.requesters.get(&entity).is_none() {
+				entry.requesters.insert(entity, Interest { local, waiting: default(), used: default() });
 			}
-		} else if !entry.in_flight(tick) {
-			storage.queue(&mut costs, id, tick);
+			let interest = entry.requesters.get_mut(&entity).unwrap();
+			if let Err(pos) = interest.waiting.binary_search(&tick) {
+				interest.waiting.insert(pos, tick);
+			}
+			if let Some(stored) = &entry.stored
+				&& interest.answer(stored.dirty_state)
+			{
+				if let Ok(mut replies) = replies.get_mut(entity) {
+					replies.passed.push(PassDataArgs { param_id: local, dirty_state: stored.dirty_state, data: stored.data.clone() });
+				}
+			} else if !entry.in_flight(tick) {
+				storage.queue(&mut costs, id, tick);
+			}
+			column.mapped.insert(local, id);
 		}
-		id
-	});
+	}
 }
 
 fn passes<DT: DataType>(
@@ -369,15 +383,32 @@ impl BileAddSimpleStorage for App {
 		super::configure::<DT>(self);
 		self.init_resource::<Storage<DT>>()
 			.init_resource::<Costs<DT>>()
-			.add_systems(PropagateDirtySchedule, dirty::<DT>.in_set(DataSet::<DT>::PropagateDirty).run_if(has_dirty::<DT>))
-			.add_systems(CancelSchedule, cancels::<DT>.in_set(DataSet::<DT>::Cancel).run_if(has_cancels::<DT>))
+			.add_systems(
+				PropagateDirtySchedule,
+				dirty::<DT>.in_set(DataSet::<DT>::PropagateDirty).run_if(|nodes: Query<(&Dirties<DT>, &Failures<DT>)>| {
+					nodes.iter().any(|(d, f)| !d.dirtied.is_empty() || !f.fails.is_empty())
+				}),
+			)
+			.add_systems(
+				CancelSchedule,
+				cancels::<DT>.in_set(DataSet::<DT>::Cancel).run_if(|requests: Query<&Cancels<DT>>, removed: Res<Removed<DT>>| {
+					!removed.0.is_empty() || requests.iter().any(|r| !r.cancels.is_empty())
+				}),
+			)
 			.add_systems(
 				RequestSchedule,
 				(
-					requests::<DT>.in_set(DataSet::<DT>::RequestCosts).run_if(has_requests::<DT>),
+					requests::<DT>
+						.in_set(DataSet::<DT>::RequestCosts)
+						.run_if(|requests: Query<&Requests<DT>>| requests.iter().any(|r| !r.requests.is_empty())),
 					dispatch::<DT>.in_set(DataSet::<DT>::RequestData).run_if(Costs::<DT>::pending),
 				),
 			)
-			.add_systems(PassDataSchedule, passes::<DT>.in_set(DataSet::<DT>::PassData).run_if(has_passes::<DT>))
+			.add_systems(
+				PassDataSchedule,
+				passes::<DT>.in_set(DataSet::<DT>::PassData).run_if(|nodes: Query<&Passes<DT>>, appliers: Query<&diff::Passes<DT>>| {
+					nodes.iter().any(|n| !n.passes.is_empty()) || appliers.iter().any(|a| !a.passes.is_empty())
+				}),
+			)
 	}
 }

@@ -33,7 +33,26 @@ impl Plugin for SceneryPlugin {
 	fn build(&self, app: &mut App) {
 		app.add_plugins(SceneStorePlugin);
 		ScenerySource::register(app);
-		simple_api::add_requester(app, ScenerySource::pass_data, ScenerySource::fail);
+		app.register_required_components::<ScenerySource, simple_api::Requests<crate::heightmap::Heightmap>>()
+			.add_systems(
+				bile_data::PassDataSchedule,
+				(|mut nodes: Query<(&mut ScenerySource, &mut simple_api::Passed<crate::heightmap::Heightmap>, &mut simple_api::Failed<crate::heightmap::Heightmap>)>| {
+					for (mut node, mut data, mut end) in &mut nodes {
+						if !data.passed.is_empty() {
+							node.pass_data(&data.passed);
+							data.passed.clear();
+						}
+						if !end.failed.is_empty() {
+							node.fail(&end.failed);
+							end.failed.clear();
+						}
+					}
+				})
+				.after(bile_data::simple::DataSet::<crate::heightmap::Heightmap>::PassData)
+				.run_if(|nodes: Query<(&simple_api::Passed<crate::heightmap::Heightmap>, &simple_api::Failed<crate::heightmap::Heightmap>), With<ScenerySource>>| {
+					nodes.iter().any(|(a, b)| !a.passed.is_empty() || !b.failed.is_empty())
+				}),
+			);
 		app.init_resource::<SceneryIds>()
 			.register_required_components::<SceneNodeId, Visibility>()
 			.add_component_data::<SceneryMesh>()

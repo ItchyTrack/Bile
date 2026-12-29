@@ -15,8 +15,9 @@ use bile_data::{
 	cancel_range::CancelRange,
 	simple::{
 		DataSet,
-		api::{CancelArgs, CancelInputs, RequestInputs, has_cancels, has_dirty, has_passes, has_requests},
+		api::{CancelArgs, Cancels, Dirties, Failures, Passes, Removed, Requests},
 		cost::Costs,
+		diff,
 	},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -173,14 +174,17 @@ fn passes<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: 
 	});
 }
 
-fn cancels<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: CancelIo<DT>, inputs: CancelInputs<DT>) {
-	storage.core.receive_cancels(&mut io, inputs);
+fn cancels<DT: ComponentData>(
+	mut storage: ResMut<ComponentStorage<DT>>, mut io: CancelIo<DT>, mut requests: Query<(Entity, &mut Cancels<DT>)>, mut removed: ResMut<Removed<DT>>,
+) {
+	storage.core.receive_cancels(&mut io, &mut requests, &mut removed);
 }
 
 fn requests<DT: ComponentData>(
-	mut storage: ResMut<ComponentStorage<DT>>, mut io: RequestIo<DT>, inputs: RequestInputs<DT>, components: Query<&DT::Component>,
+	mut storage: ResMut<ComponentStorage<DT>>, mut io: RequestIo<DT>, mut requests: Query<(Entity, &mut Requests<DT>)>,
+	components: Query<&DT::Component>,
 ) {
-	storage.core.receive_requests(&mut io, inputs, |h| read::<DT>(h, &components));
+	storage.core.receive_requests(&mut io, &mut requests, |h| read::<DT>(h, &components));
 }
 
 fn dispatch<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: DispatchIo<DT>, components: Query<&DT::Component>) {
@@ -323,16 +327,33 @@ impl AddComponentData for App {
 		self.world_mut().resource_mut::<ComponentStorage<DT>>().entity = entity;
 		self.add_message::<ComponentResolved>()
 			.init_resource::<Costs<DT>>()
-			.add_systems(PropagateDirtySchedule, dirty::<DT>.in_set(DataSet::<DT>::PropagateDirty).run_if(has_dirty::<DT>))
-			.add_systems(CancelSchedule, cancels::<DT>.in_set(DataSet::<DT>::Cancel).run_if(has_cancels::<DT>))
+			.add_systems(
+				PropagateDirtySchedule,
+				dirty::<DT>.in_set(DataSet::<DT>::PropagateDirty).run_if(|nodes: Query<(&Dirties<DT>, &Failures<DT>)>| {
+					nodes.iter().any(|(d, f)| !d.dirtied.is_empty() || !f.fails.is_empty())
+				}),
+			)
+			.add_systems(
+				CancelSchedule,
+				cancels::<DT>.in_set(DataSet::<DT>::Cancel).run_if(|requests: Query<&Cancels<DT>>, removed: Res<Removed<DT>>| {
+					!removed.0.is_empty() || requests.iter().any(|r| !r.cancels.is_empty())
+				}),
+			)
 			.add_systems(
 				RequestSchedule,
 				(
-					requests::<DT>.in_set(DataSet::<DT>::RequestCosts).run_if(has_requests::<DT>),
+					requests::<DT>
+						.in_set(DataSet::<DT>::RequestCosts)
+						.run_if(|requests: Query<&Requests<DT>>| requests.iter().any(|r| !r.requests.is_empty())),
 					dispatch::<DT>.in_set(DataSet::<DT>::RequestData).run_if(Costs::<DT>::pending),
 				),
 			)
-			.add_systems(PassDataSchedule, passes::<DT>.in_set(DataSet::<DT>::PassData).run_if(has_passes::<DT>))
+			.add_systems(
+				PassDataSchedule,
+				passes::<DT>.in_set(DataSet::<DT>::PassData).run_if(|nodes: Query<&Passes<DT>>, appliers: Query<&diff::Passes<DT>>| {
+					nodes.iter().any(|n| !n.passes.is_empty()) || appliers.iter().any(|a| !a.passes.is_empty())
+				}),
+			)
 			.add_observer(want_inserted::<DT>)
 			.add_observer(want_discarded::<DT>)
 			.add_systems(

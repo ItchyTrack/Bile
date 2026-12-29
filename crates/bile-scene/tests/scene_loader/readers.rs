@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use bevy::{ecs::system::RunSystemOnce, prelude::*};
+use bevy::prelude::*;
 use bile_data::{DirtyState, ParamId, cancel_range::CancelRange, simple::api as simple_api, streaming::api as streaming_api};
 use bile_scene::{SceneChildrenData, SceneNodeData, SceneNodeId, SceneNodesData, SceneNodesDiff};
 
@@ -23,22 +23,14 @@ impl Reader {
 }
 
 pub fn read(app: &mut App, reader: Entity, id: SceneNodeId, allowed_tick: DirtyState) -> ParamId {
-	let id = app
-		.world_mut()
-		.run_system_once(move |mut requester: simple_api::Requester<SceneNodeData>| {
-			requester.request(reader, &[simple_api::StorageRequestArgs { params: &id, allowed_tick }])[0]
-		})
-		.unwrap();
+	let id = app.world_mut().get_mut::<simple_api::Requests<SceneNodeData>>(reader).unwrap().request(simple_api::StorageRequestArgs { params: &id, allowed_tick });
 	bile_data::flush(app.world_mut());
 	id
 }
 
 pub fn cancel_read(app: &mut App, reader: Entity, param_id: ParamId) {
-	app.world_mut()
-		.run_system_once(move |mut requester: simple_api::Canceller<SceneNodeData>| {
-			requester.cancel(reader, &[simple_api::CancelArgs { param_id, range: CancelRange::ALL }]);
-		})
-		.unwrap();
+	let (mut requests, mut output) = app.world_mut().query::<(&mut simple_api::Requests<SceneNodeData>, &mut simple_api::Cancels<SceneNodeData>)>().get_mut(app.world_mut(), reader).unwrap();
+	requests.cancel(&mut output, &[simple_api::CancelArgs { param_id, range: CancelRange::ALL }]);
 	bile_data::flush(app.world_mut());
 }
 
@@ -80,10 +72,8 @@ impl ListReader {
 
 pub fn read_list(app: &mut App, request: Request) -> Entity {
 	let reader = app.world_mut().spawn(ListReader::default()).id();
-	app.world_mut().run_system_once(move |mut requester: streaming_api::Requester<SceneNodesData>| {
-		let params = scene_request(request);
-		requester.request(reader, &[streaming_api::StorageRequestArgs { params: &params, allowed_tick: DirtyState::UpToDate }]);
-	}).unwrap();
+	let params = scene_request(request);
+	app.world_mut().get_mut::<streaming_api::Requests<SceneNodesData>>(reader).unwrap().request(&streaming_api::StorageRequestArgs { params: &params, allowed_tick: DirtyState::UpToDate });
 	bile_data::flush(app.world_mut());
 	reader
 }
@@ -131,9 +121,7 @@ impl ChildrenReader {
 
 pub fn read_children(app: &mut App, id: SceneNodeId, allowed_tick: DirtyState) -> Entity {
 	let reader = app.world_mut().spawn(ChildrenReader::default()).id();
-	app.world_mut().run_system_once(move |mut requester: streaming_api::Requester<SceneChildrenData>| {
-		requester.request(reader, &[streaming_api::StorageRequestArgs { params: &id, allowed_tick }]);
-	}).unwrap();
+	app.world_mut().get_mut::<streaming_api::Requests<SceneChildrenData>>(reader).unwrap().request(&streaming_api::StorageRequestArgs { params: &id, allowed_tick });
 	bile_data::flush(app.world_mut());
 	reader
 }

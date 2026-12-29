@@ -10,8 +10,9 @@ use bile_data::{
 	RequestSchedule,
 	simple::{
 		DataSet,
-		api::{CancelInputs, RequestInputs, has_cancels, has_dirty, has_passes, has_requests},
+		api::{Cancels, Dirties, Failures, Passes, Removed, Requests},
 		cost::Costs,
+		diff,
 	},
 };
 
@@ -75,12 +76,18 @@ fn passes(mut storage: ResMut<SceneStorage>, mut io: PassIo<SceneNodeData>) {
 	});
 }
 
-fn cancels(mut storage: ResMut<SceneStorage>, mut io: CancelIo<SceneNodeData>, inputs: CancelInputs<SceneNodeData>) {
-	storage.core.receive_cancels(&mut io, inputs);
+fn cancels(
+	mut storage: ResMut<SceneStorage>, mut io: CancelIo<SceneNodeData>, mut requests: Query<(Entity, &mut Cancels<SceneNodeData>)>,
+	mut removed: ResMut<Removed<SceneNodeData>>,
+) {
+	storage.core.receive_cancels(&mut io, &mut requests, &mut removed);
 }
 
-fn requests(mut storage: ResMut<SceneStorage>, mut io: RequestIo<SceneNodeData>, inputs: RequestInputs<SceneNodeData>, nodes: NodeQuery) {
-	storage.core.receive_requests(&mut io, inputs, |h| read(h, &nodes));
+fn requests(
+	mut storage: ResMut<SceneStorage>, mut io: RequestIo<SceneNodeData>, mut requests: Query<(Entity, &mut Requests<SceneNodeData>)>,
+	nodes: NodeQuery,
+) {
+	storage.core.receive_requests(&mut io, &mut requests, |h| read(h, &nodes));
 }
 
 fn dispatch(mut storage: ResMut<SceneStorage>, mut io: DispatchIo<SceneNodeData>, nodes: NodeQuery) {
@@ -145,16 +152,33 @@ impl AddSceneStorage for App {
 		let entity = self.world().resource_entity::<SceneStorage>().expect("It was just inserted");
 		self.world_mut().resource_mut::<SceneStorage>().entity = entity;
 		self.init_resource::<Costs<SceneNodeData>>()
-			.add_systems(PropagateDirtySchedule, dirty.in_set(DataSet::<SceneNodeData>::PropagateDirty).run_if(has_dirty::<SceneNodeData>))
-			.add_systems(CancelSchedule, cancels.in_set(DataSet::<SceneNodeData>::Cancel).run_if(has_cancels::<SceneNodeData>))
+			.add_systems(
+				PropagateDirtySchedule,
+				dirty.in_set(DataSet::<SceneNodeData>::PropagateDirty).run_if(|nodes: Query<(&Dirties<SceneNodeData>, &Failures<SceneNodeData>)>| {
+					nodes.iter().any(|(d, f)| !d.dirtied.is_empty() || !f.fails.is_empty())
+				}),
+			)
+			.add_systems(
+				CancelSchedule,
+				cancels.in_set(DataSet::<SceneNodeData>::Cancel).run_if(|requests: Query<&Cancels<SceneNodeData>>, removed: Res<Removed<SceneNodeData>>| {
+					!removed.0.is_empty() || requests.iter().any(|r| !r.cancels.is_empty())
+				}),
+			)
 			.add_systems(
 				RequestSchedule,
 				(
-					requests.in_set(DataSet::<SceneNodeData>::RequestCosts).run_if(has_requests::<SceneNodeData>),
+					requests
+						.in_set(DataSet::<SceneNodeData>::RequestCosts)
+						.run_if(|requests: Query<&Requests<SceneNodeData>>| requests.iter().any(|r| !r.requests.is_empty())),
 					dispatch.in_set(DataSet::<SceneNodeData>::RequestData).run_if(Costs::<SceneNodeData>::pending),
 				),
 			)
-			.add_systems(PassDataSchedule, passes.in_set(DataSet::<SceneNodeData>::PassData).run_if(has_passes::<SceneNodeData>))
+			.add_systems(
+				PassDataSchedule,
+				passes.in_set(DataSet::<SceneNodeData>::PassData).run_if(|nodes: Query<&Passes<SceneNodeData>>, appliers: Query<&diff::Passes<SceneNodeData>>| {
+					nodes.iter().any(|n| !n.passes.is_empty()) || appliers.iter().any(|a| !a.passes.is_empty())
+				}),
+			)
 			.add_systems(
 				BileDataSchedule,
 				(

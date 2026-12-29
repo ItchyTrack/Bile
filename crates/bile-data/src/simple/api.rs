@@ -1,19 +1,7 @@
 //! Each requester owns its requests and replies. Each fulfiller writes one cost per
 //! shared cost request, then drains the work selected for it by storage.
-use super::{DataSet, diff};
-use crate::{
-	DataType,
-	DirtyState,
-	IdMap,
-	ParamId,
-	ParamIdAllocator,
-	PassDataSchedule,
-	PropagateDirtySchedule,
-	cancel_range::CancelRange,
-	setup::DirtiedTick,
-};
-use bevy::{ecs::system::SystemParam, prelude::*};
-use smallvec::SmallVec;
+use crate::{DataType, DirtyState, IdMap, ParamId, ParamIdAllocator, cancel_range::CancelRange, setup::DirtiedTick};
+use bevy::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CancelArgs {
@@ -38,7 +26,7 @@ pub struct CostArgs<DT: DataType> {
 	pub allowed_tick: DirtyState,
 }
 
-column!(Cancels<DT>, pub(super) cancels: CancelArgs);
+column!(Cancels<DT>, pub cancels: CancelArgs);
 column!(Dirtied<DT>, pub dirtied: DirtyDataArgs<DT>);
 column!(Passed<DT>, pub passed: PassDataArgs<DT>);
 column!(Failed<DT>, pub failed: FailArgs);
@@ -47,9 +35,9 @@ column!(Failed<DT>, pub failed: FailArgs);
 #[derive(Component)]
 #[require(Cancels<DT>, Dirtied<DT>, Passed<DT>, Failed<DT>)]
 pub struct Requests<DT: DataType> {
-	ids: ParamIdAllocator<DT::Params>,
-	mapped: IdMap<ParamId, ParamId>,
-	requests: Vec<(ParamId, DirtyState)>,
+	pub ids: ParamIdAllocator<DT::Params>,
+	pub mapped: IdMap<ParamId, ParamId>,
+	pub requests: Vec<(ParamId, DirtyState)>,
 }
 
 impl<DT: DataType> Default for Requests<DT> {
@@ -84,7 +72,7 @@ impl<DT: DataType> Requests<DT> {
 
 /// Keep cancellations from despawned requesters without scanning all stored parameters.
 #[derive(Resource)]
-pub struct Removed<DT: DataType>(Vec<(Entity, CancelArgs)>, std::marker::PhantomData<fn() -> DT>);
+pub struct Removed<DT: DataType>(pub Vec<(Entity, CancelArgs)>, std::marker::PhantomData<fn() -> DT>);
 
 impl<DT: DataType> Default for Removed<DT> {
 	fn default() -> Self { Self(Vec::new(), default()) }
@@ -97,30 +85,6 @@ pub(super) fn remove<DT: DataType>(
 	removed.0.extend(node.mapped.iter().map(|(_, &param_id)| (event.entity, CancelArgs { param_id, range: CancelRange::ALL })));
 	if let Some(mut cancels) = cancels {
 		removed.0.extend(cancels.cancels.drain(..).filter(|cancel| cancel.range.is_all()).map(|cancel| (event.entity, cancel)));
-	}
-}
-
-#[derive(SystemParam)]
-pub struct Requester<'w, 's, DT: DataType> {
-	requests: Query<'w, 's, &'static mut Requests<DT>>,
-}
-
-impl<DT: DataType> Requester<'_, '_, DT> {
-	pub fn request(&mut self, entity: Entity, requests: &[StorageRequestArgs<DT>]) -> SmallVec<[ParamId; 1]> {
-		let mut column = self.requests.get_mut(entity).expect("missing simple request column");
-		requests.iter().map(|request| column.request(StorageRequestArgs { params: request.params, allowed_tick: request.allowed_tick })).collect()
-	}
-}
-
-#[derive(SystemParam)]
-pub struct Canceller<'w, 's, DT: DataType> {
-	nodes: Query<'w, 's, (&'static mut Requests<DT>, &'static mut Cancels<DT>)>,
-}
-
-impl<DT: DataType> Canceller<'_, '_, DT> {
-	pub fn cancel(&mut self, entity: Entity, cancels: &[CancelArgs]) {
-		let (mut requests, mut output) = self.nodes.get_mut(entity).expect("missing requester");
-		requests.cancel(&mut output, cancels);
 	}
 }
 
@@ -173,97 +137,4 @@ impl FailArgs {
 		};
 		Some(Self { oldest, ..self })
 	}
-}
-
-#[derive(SystemParam)]
-pub struct RequestInputs<'w, 's, DT: DataType> {
-	requests: Query<'w, 's, (Entity, &'static mut Requests<DT>)>,
-}
-
-#[derive(SystemParam)]
-pub struct CancelInputs<'w, 's, DT: DataType> {
-	cancels: Query<'w, 's, (Entity, &'static mut Cancels<DT>)>,
-	removed: ResMut<'w, Removed<DT>>,
-}
-
-pub fn has_cancels<DT: DataType>(requests: Query<&Cancels<DT>>, removed: Res<Removed<DT>>) -> bool {
-	!removed.0.is_empty() || requests.iter().any(|r| !r.cancels.is_empty())
-}
-
-pub fn has_requests<DT: DataType>(requests: Query<&Requests<DT>>) -> bool { requests.iter().any(|r| !r.requests.is_empty()) }
-
-pub fn has_dirty<DT: DataType>(nodes: Query<(&Dirties<DT>, &Failures<DT>)>) -> bool {
-	nodes.iter().any(|(d, f)| !d.dirtied.is_empty() || !f.fails.is_empty())
-}
-
-pub fn has_passes<DT: DataType>(nodes: Query<&Passes<DT>>, appliers: Query<&diff::Passes<DT>>) -> bool {
-	nodes.iter().any(|n| !n.passes.is_empty()) || appliers.iter().any(|a| !a.passes.is_empty())
-}
-
-impl<DT: DataType> CancelInputs<'_, '_, DT> {
-	pub fn drain_cancels(mut self, mut cancel: impl FnMut(Entity, CancelArgs)) {
-		for (entity, args) in self.removed.0.drain(..) {
-			cancel(entity, args);
-		}
-		for (entity, mut column) in &mut self.cancels {
-			for args in column.cancels.drain(..) {
-				cancel(entity, args);
-			}
-		}
-	}
-}
-
-impl<DT: DataType> RequestInputs<'_, '_, DT> {
-	/// Remember each storage ID so cancellation only needs the requester's local ID.
-	pub fn drain_requests(mut self, mut request: impl FnMut(Entity, ParamId, StorageRequestArgs<DT>) -> ParamId) {
-		for (entity, mut column) in &mut self.requests {
-			let column = &mut *column;
-			for (local, allowed_tick) in column.requests.drain(..) {
-				let Some(params) = column.ids.get(local) else { continue };
-				let upstream = request(entity, local, StorageRequestArgs { params, allowed_tick });
-				column.mapped.insert(local, upstream);
-			}
-		}
-	}
-}
-
-/// Deliver data before failures for the same batch.
-pub fn add_requester<DT: DataType, C: Component<Mutability = bevy::ecs::component::Mutable>>(
-	app: &mut App, pass: fn(&mut C, &[PassDataArgs<DT>]), fail: fn(&mut C, &[FailArgs]),
-) {
-	app.register_required_components::<C, Requests<DT>>().add_systems(
-		PassDataSchedule,
-		(move |mut nodes: Query<(&mut C, &mut Passed<DT>, &mut Failed<DT>)>| {
-			for (mut node, mut data, mut end) in &mut nodes {
-				if !data.passed.is_empty() {
-					pass(&mut node, &data.passed);
-					data.passed.clear();
-				}
-				if !end.failed.is_empty() {
-					fail(&mut node, &end.failed);
-					end.failed.clear();
-				}
-			}
-		})
-		.after(DataSet::<DT>::PassData)
-		.run_if(|nodes: Query<(&Passed<DT>, &Failed<DT>), With<C>>| nodes.iter().any(|(a, b)| !a.passed.is_empty() || !b.failed.is_empty())),
-	);
-}
-
-pub fn add_dirty_receiver<DT: DataType, C: Component<Mutability = bevy::ecs::component::Mutable>>(
-	app: &mut App, dirty: fn(&mut C, &[DirtyDataArgs<DT>]),
-) {
-	app.add_systems(
-		PropagateDirtySchedule,
-		(move |mut nodes: Query<(&mut C, &mut Dirtied<DT>)>| {
-			for (mut node, mut data) in &mut nodes {
-				if !data.dirtied.is_empty() {
-					dirty(&mut node, &data.dirtied);
-					data.dirtied.clear();
-				}
-			}
-		})
-		.after(DataSet::<DT>::PropagateDirty)
-		.run_if(|nodes: Query<&Dirtied<DT>, With<C>>| nodes.iter().any(|r| !r.dirtied.is_empty())),
-	);
 }

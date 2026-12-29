@@ -1,7 +1,7 @@
 use bevy::prelude::*;
 use bile_data::{
 	DirtyState, IdMap, ParamId, StateTick, cancel_range::CancelRange,
-	simple::api::{CancelArgs, Canceller, DirtyDataArgs, FailArgs, PassDataArgs, Requester, StorageRequestArgs},
+	simple::api::{CancelArgs, Cancels, DirtyDataArgs, FailArgs, PassDataArgs, Requests, StorageRequestArgs},
 	streaming::api::{self as streaming_api, StreamId},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -68,24 +68,24 @@ impl ForeignNodes {
 	}
 }
 
-pub(super) fn cancel_foreign_nodes(store: Single<(Entity, &mut ForeignNodes)>, mut requester: Canceller<SceneNodeData>) {
-	let (store, mut foreign) = store.into_inner();
+pub(super) fn cancel_foreign_nodes(store: Single<(&mut ForeignNodes, &mut Requests<SceneNodeData>, &mut Cancels<SceneNodeData>)>) {
+	let (mut foreign, mut requests, mut output) = store.into_inner();
 	let ForeignNodes { wanted, requested, by_param, .. } = &mut *foreign;
 	let cancels: Vec<CancelArgs> = requested.extract_if(|id, _| !wanted.contains(id))
 		.map(|(_, node)| CancelArgs { param_id: node.param_id, range: CancelRange::ALL })
 		.collect();
 	for cancel in &cancels { by_param.remove(cancel.param_id); }
-	if !cancels.is_empty() { requester.cancel(store, &cancels); }
+	if !cancels.is_empty() { requests.cancel(&mut output, &cancels); }
 }
 
-pub(super) fn request_foreign_nodes(store: Single<(Entity, &mut ForeignNodes)>, mut requester: Requester<SceneNodeData>, tick: Res<StateTick>) {
-	let (store, mut foreign) = store.into_inner();
+pub(super) fn request_foreign_nodes(store: Single<(&mut ForeignNodes, &mut Requests<SceneNodeData>)>, tick: Res<StateTick>) {
+	let (mut foreign, mut requests) = store.into_inner();
 	let ForeignNodes { wanted, requested, by_param, .. } = &mut *foreign;
 	let missing: Vec<SceneNodeId> = wanted.iter().copied().filter(|id| requested.get(id).is_none_or(|node| node.stale && !node.waiting)).collect();
 	if missing.is_empty() { return; }
-	let requests: Vec<_> = missing.iter().map(|id| StorageRequestArgs { params: id, allowed_tick: DirtyState::Dirty(tick.currently_clean_dirtied_tick()) }).collect();
-	let answers = requester.request(store, &requests);
-	for (id, param_id) in missing.into_iter().zip(answers) {
+	let allowed_tick = DirtyState::Dirty(tick.currently_clean_dirtied_tick());
+	for id in missing {
+		let param_id = requests.request(StorageRequestArgs { params: &id, allowed_tick });
 		by_param.insert(param_id, id);
 		let was_known = requested.get(&id).is_some_and(|node| node.known);
 		requested.insert(id, ForeignNode { param_id, known: was_known, waiting: true, stale: false });
@@ -161,8 +161,8 @@ impl ForeignChildren {
 	}
 }
 
-pub(super) fn cancel_foreign_children(store: Single<(Entity, &mut ForeignChildren)>, mut requester: streaming_api::Canceller<SceneChildrenData>) {
-	let (store, mut foreign) = store.into_inner();
+pub(super) fn cancel_foreign_children(store: Single<(&mut ForeignChildren, &mut streaming_api::Requests<SceneChildrenData>, &mut streaming_api::Cancels<SceneChildrenData>)>) {
+	let (mut foreign, mut requests, mut output) = store.into_inner();
 	let ForeignChildren { wanted, requested, by_param, .. } = &mut *foreign;
 	let mut cancels = Vec::new();
 	requested.retain(|id, node| {
@@ -174,17 +174,16 @@ pub(super) fn cancel_foreign_children(store: Single<(Entity, &mut ForeignChildre
 		}
 		is_wanted
 	});
-	if !cancels.is_empty() { requester.cancel(store, &cancels); }
+	if !cancels.is_empty() { requests.cancel(&mut output, &cancels); }
 }
 
-pub(super) fn request_foreign_children(store: Single<(Entity, &mut ForeignChildren)>, mut requester: streaming_api::Requester<SceneChildrenData>) {
-	let (store, mut foreign) = store.into_inner();
+pub(super) fn request_foreign_children(store: Single<(&mut ForeignChildren, &mut streaming_api::Requests<SceneChildrenData>)>) {
+	let (mut foreign, mut requests) = store.into_inner();
 	let ForeignChildren { wanted, requested, by_param, .. } = &mut *foreign;
 	let missing: Vec<SceneNodeId> = wanted.iter().copied().filter(|id| requested.get(id).is_none_or(|node| node.stale && !node.streaming)).collect();
 	if missing.is_empty() { return; }
-	let requests: Vec<_> = missing.iter().map(|id| streaming_api::StorageRequestArgs { params: id, allowed_tick: DirtyState::UpToDate }).collect();
-	let streams = requester.request(store, &requests);
-	for (id, (stream_id, param_id)) in missing.into_iter().zip(streams) {
+	for id in missing {
+		let (stream_id, param_id) = requests.request(&streaming_api::StorageRequestArgs { params: &id, allowed_tick: DirtyState::UpToDate });
 		by_param.insert(param_id, id);
 		let children = requested.remove(&id).and_then(|node| node.children);
 		requested.insert(id, RequestedChildren { param_id, stream_id, children, incoming: Vec::new(), streaming: true, stale: false });

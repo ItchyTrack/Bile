@@ -225,21 +225,32 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 		self.diffs.cancel(param_id, |wanted| range.contains(*wanted) && !entry.requesters.iter().any(|(_, r)| r.waiting.iter().any(|w| w <= wanted)));
 	}
 
-	pub fn receive_cancels(&mut self, io: &mut CancelIo<DT>, inputs: CancelInputs<DT>) {
-		inputs.drain_cancels(|entity, cancel| self.cancel(io, entity, cancel));
+	pub fn receive_cancels(&mut self, io: &mut CancelIo<DT>, cancels: &mut Query<(Entity, &mut Cancels<DT>)>, removed: &mut Removed<DT>) {
+		for (entity, cancel) in removed.0.drain(..) {
+			self.cancel(io, entity, cancel);
+		}
+		for (entity, mut column) in cancels {
+			for cancel in column.cancels.drain(..) {
+				self.cancel(io, entity, cancel);
+			}
+		}
 	}
 
-	pub fn receive_requests(&mut self, io: &mut RequestIo<DT>, inputs: RequestInputs<DT>, read: impl Fn(&E) -> DT::Data) {
-		inputs.drain_requests(|entity, local, request| {
-			let (id, _) = self.params.allocate(request.params);
-			if let Some(dirty_state) = self.request(&mut io.costs, entity, Some(local), id, request.allowed_tick)
-				&& let Ok(mut replies) = io.replies.get_mut(entity)
-			{
-				let data = self.entries[id].data(&read).expect("cached answer");
-				replies.passed.push(PassDataArgs { param_id: local, dirty_state, data });
+	pub fn receive_requests(&mut self, io: &mut RequestIo<DT>, requests: &mut Query<(Entity, &mut Requests<DT>)>, read: impl Fn(&E) -> DT::Data) {
+		for (entity, mut column) in requests {
+			let column = &mut *column;
+			for (local, allowed_tick) in column.requests.drain(..) {
+				let Some(params) = column.ids.get(local) else { continue };
+				let (id, _) = self.params.allocate(params);
+				if let Some(dirty_state) = self.request(&mut io.costs, entity, Some(local), id, allowed_tick)
+					&& let Ok(mut replies) = io.replies.get_mut(entity)
+				{
+					let data = self.entries[id].data(&read).expect("cached answer");
+					replies.passed.push(PassDataArgs { param_id: local, dirty_state, data });
+				}
+				column.mapped.insert(local, id);
 			}
-			id
-		});
+		}
 	}
 
 	pub fn receive_passes(&mut self, io: &mut PassIo<DT>, mut changed: impl FnMut(ParamId)) {

@@ -104,12 +104,27 @@ impl<DT: DataType<Data: Default>> Test<DT> {
 		let mut app = App::new();
 		app.add_plugins(MinimalPlugins);
 		add_storage(&mut app);
-		api::add_requester::<DT, Reader>(
-			&mut app,
-			|reader, passed| reader.passed.extend(passed.iter().map(|pass| pass.dirty_state)),
-			|reader, failed| reader.failed.extend(failed.iter().map(|fail| fail.oldest)),
-		);
-		api::add_dirty_receiver::<DT, Reader>(&mut app, |reader, dirtied| reader.dirtied += dirtied.len());
+		app.register_required_components::<Reader, api::Requests<DT>>()
+			.add_systems(
+				bile_data::PassDataSchedule,
+				(|mut nodes: Query<(&mut Reader, &mut api::Passed<DT>, &mut api::Failed<DT>)>| {
+					for (mut reader, mut data, mut end) in &mut nodes {
+						reader.passed.extend(data.passed.drain(..).map(|pass| pass.dirty_state));
+						reader.failed.extend(end.failed.drain(..).map(|fail| fail.oldest));
+					}
+				})
+				.after(DataSet::<DT>::PassData),
+			)
+			.add_systems(
+				bile_data::PropagateDirtySchedule,
+				(|mut nodes: Query<(&mut Reader, &mut api::Dirtied<DT>)>| {
+					for (mut reader, mut data) in &mut nodes {
+						reader.dirtied += data.dirtied.len();
+						data.dirtied.clear();
+					}
+				})
+				.after(DataSet::<DT>::PropagateDirty),
+			);
 		app.init_resource::<Priced>()
 			.register_required_components::<Source, Fulfiller<DT>>()
 			.register_required_components::<Applier, diff::Applier<DT>>()

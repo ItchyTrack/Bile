@@ -4,7 +4,7 @@ use bile_data::{
 	ParamId,
 	StateTick,
 	setup::DirtiedTick,
-	simple::{api as simple_api, ownership::OwnershipTaker},
+	simple::{api as simple_api, ownership::Take},
 };
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
@@ -21,27 +21,25 @@ use crate::{SceneNodeAllocator, SceneNodeData, SceneNodeEntry, SceneNodeId, Scen
 
 // ============================ Taking ============================
 
-/// Runs after [`PropagateDirty`](bile_data::BileDataSystemSet::PropagateDirty), so that the previous owner and the store have both
-/// updated their lists for the same requests, see [`SceneNodesData`](crate::SceneNodesData).
+/// Runs in [`OwnershipSet`](bile_data::simple::ownership::OwnershipSet) before `PropagateDirty`, using the nodes prepared by
+/// the previous tick's `apply_edits` (re-validating them in case anything changed).
 pub(super) fn take_nodes(
-	mut params: ParamSet<(
-		(Single<(Entity, &mut SceneStore, &ForeignNodes, &ForeignChildren)>, SceneNodes, ResMut<SceneNodeAllocator>),
-		simple_api::Requester<SceneNodeData>,
-		OwnershipTaker<SceneNodeData>,
-	)>,
-	tick: Res<StateTick>, streams: Res<bile_data::streaming::storage::Storage<crate::SceneChildrenData>>,
+	store: Single<(Entity, &mut SceneStore, &ForeignNodes, &ForeignChildren, &mut simple_api::Requests<SceneNodeData>)>,
+	scene: SceneNodes,
+	mut allocator: ResMut<SceneNodeAllocator>,
+	mut takes: Query<(Entity, &mut Take<SceneNodeData>)>,
+	tick: Res<StateTick>,
+	streams: Res<bile_data::streaming::storage::Storage<crate::SceneChildrenData>>,
 ) {
-	let (store, ..) = params.p0();
-	let (store_entity, store, ..) = store.into_inner();
+	let (store_entity, mut store, foreign, children, mut node_requests) = store.into_inner();
 	let missing: FxHashSet<SceneNodeId> = store.missing.iter().flatten().copied().collect();
 	if missing.is_empty() { return; }
-	// Requested before the previous owners lose the nodes. finish_taking reads the answers from the storage
-	let now = DirtyState::Dirty(tick.currently_clean_dirtied_tick());
-	let requests: Vec<_> = missing.iter().map(|id| simple_api::StorageRequestArgs { params: id, allowed_tick: now }).collect();
-	params.p1().request(store_entity, &requests);
+	// Requested for Dirty(N) before the previous owners drop ownership; finish_taking reads the answers from storage.
+	let now = DirtyState::Dirty(tick.dirtied_tick());
+	for id in &missing {
+		node_requests.request(simple_api::StorageRequestArgs { params: id, allowed_tick: now });
+	}
 
-	let (store, scene, mut allocator) = params.p0();
-	let (_, mut store, foreign, children) = store.into_inner();
 	let store = &mut *store;
 	let mut taken = Vec::new();
 	for mut missing in std::mem::take(&mut store.missing) {
@@ -63,7 +61,14 @@ pub(super) fn take_nodes(
 			taken.push(id);
 		}
 	}
-	if !taken.is_empty() { params.p2().take(store_entity, &taken); }
+	if !taken.is_empty() {
+		let dirtied_tick = tick.dirtied_tick();
+		for (entity, mut column) in &mut takes {
+			if entity != store_entity {
+				column.entries.extend(taken.iter().map(|&id| (id, dirtied_tick)));
+			}
+		}
+	}
 }
 
 impl SceneStore {
@@ -137,7 +142,11 @@ impl SceneStore {
 				requested.push(param_id);
 				if reader.waiting.iter().any(|allowed_tick| *allowed_tick <= dirty_state) {
 					self.lost.push(LostNode { id, param_id, entry: node.entry, dirty_state, awaited });
+				} else {
+					self.handoff.insert(id, (node.entry, dirty_state, awaited));
 				}
+			} else {
+				self.handoff.insert(id, (node.entry, dirty_state, awaited));
 			}
 			for (_, list) in self.children_lists.iter_mut().filter(|(_, list)| list.id == id) { list.dirty_state = dirty_state; }
 			for (_, list) in self.lists.iter_mut() {

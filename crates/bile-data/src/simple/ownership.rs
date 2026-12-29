@@ -1,60 +1,54 @@
 //! Data with one owner at a time. The owner is the only fulfiller that accepts requests for the data.
 //!
-//! To take the data from its owner, a node
-//! 1. requests data that is clean for the current tick, so [`DirtyState::Dirty`](crate::DirtyState::Dirty)`{ tick: current_tick + 1 }`.
-//!    If the storage does not have it, then the previous owner still passes it.
-//! 2. starts to accept requests for the data, and calls [`OwnershipTaker::take`], in the same tick as step 1.
-//! 3. waits for the answer to its own request. After that, but not before the next tick, it passes the data to its requesters
-//!    and can edit it. If its own request failed then the previous owner could not pass the
-//!    data, so the node decides what the data is.
-//! 4. cancels its own request.
-//!
-//! Changing the owner does not change the data, so the new owner does not dirty it before its first edit. If the stored data is
-//! from the previous owner, then the storage dirties it once without a diff, so that it is requested from the new owner.
+//! Ownership only defines the take step before [`BileDataSystemSet::PropagateDirty`] via [`OwnershipSet<DT>`]
+//! and the [`Take<DT>`] column recording which parameters were taken and at what tick. How a source reacts to losing
+//! ownership (for example, failing outstanding requests after [`OwnershipSet<DT>`] and before `PropagateDirty`) is up to
+//! the implementation.
 
-use super::api::{FailArgs, Failures};
-use crate::{DataType, ParamId, StateTick, setup::DirtiedTick};
-use bevy::{ecs::system::SystemParam, prelude::*};
+use std::marker::PhantomData;
 
-/// Requests for the previous owner are dispatched before ownership changes.
-/// The new owner cannot bid on its own handoff request.
+use crate::{BileDataSchedule, BileDataSystemSet, DataType, setup::DirtiedTick};
+use bevy::prelude::*;
+
+/// Single marker set for systems that take ownership of `DT` before `PropagateDirty`.
+///
+/// Systems reacting to [`Take<DT>`] order `.after(OwnershipSet::<DT>::default())`.
+#[derive(SystemSet)]
+pub struct OwnershipSet<DT: DataType>(PhantomData<fn() -> DT>);
+
+impl<DT: DataType> Default for OwnershipSet<DT> {
+	fn default() -> Self { Self(PhantomData) }
+}
+impl<DT: DataType> Copy for OwnershipSet<DT> {}
+impl<DT: DataType> Clone for OwnershipSet<DT> {
+	fn clone(&self) -> Self { *self }
+}
+impl<DT: DataType> PartialEq for OwnershipSet<DT> {
+	fn eq(&self, _: &Self) -> bool { true }
+}
+impl<DT: DataType> Eq for OwnershipSet<DT> {}
+impl<DT: DataType> std::hash::Hash for OwnershipSet<DT> {
+	fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+impl<DT: DataType> std::fmt::Debug for OwnershipSet<DT> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(std::any::type_name::<Self>()) }
+}
+
+/// Order [`OwnershipSet<DT>`] before [`BileDataSystemSet::PropagateDirty`]. Safe to call multiple times.
+pub fn configure<DT: DataType>(app: &mut App) {
+	app.configure_sets(BileDataSchedule, OwnershipSet::<DT>::default().before(BileDataSystemSet::PropagateDirty));
+}
+
+/// Parameters taken from this fulfiller, each with the tick at which ownership transferred.
 #[derive(Component)]
-pub struct Transfers<DT: DataType> {
-	pub taken: rustc_hash::FxHashSet<DT::Params>,
-	pub lost: Vec<DT::Params>,
-	pub tick: Option<DirtiedTick>,
+pub struct Take<DT: DataType> {
+	pub entries: Vec<(DT::Params, DirtiedTick)>,
 }
 
-impl<DT: DataType> Default for Transfers<DT> {
-	fn default() -> Self { Self { taken: default(), lost: default(), tick: default() } }
+impl<DT: DataType> Default for Take<DT> {
+	fn default() -> Self { Self { entries: default() } }
 }
 
-impl<DT: DataType> Transfers<DT> {
-	/// Return any work the previous owner can no longer finish to storage for reassignment.
-	pub fn apply<I: IntoIterator<Item = ParamId>>(&mut self, output: &mut Failures<DT>, lose: impl FnOnce(&[DT::Params], DirtiedTick) -> I) {
-		self.taken.clear();
-		let Some(tick) = self.tick.take() else { return };
-		let lost = lose(&self.lost, tick);
-		self.lost.clear();
-		output.fails.extend(lost.into_iter().map(|param_id| FailArgs { param_id, oldest: Some(tick) }));
-	}
-}
-
-#[derive(SystemParam)]
-pub struct OwnershipTaker<'w, 's, DT: DataType> {
-	nodes: Query<'w, 's, (Entity, &'static mut Transfers<DT>)>,
-	tick: Res<'w, StateTick>,
-}
-
-impl<DT: DataType> OwnershipTaker<'_, '_, DT> {
-	pub fn take(&mut self, owner: Entity, params: &[DT::Params]) {
-		for (entity, mut column) in &mut self.nodes {
-			if entity == owner {
-				column.taken.extend(params.iter().cloned());
-			} else {
-				column.lost.extend_from_slice(params);
-				column.tick = Some(self.tick.currently_clean_dirtied_tick());
-			}
-		}
-	}
+impl<DT: DataType> Take<DT> {
+	pub fn is_empty(&self) -> bool { self.entries.is_empty() }
 }

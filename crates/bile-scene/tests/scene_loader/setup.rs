@@ -1,7 +1,7 @@
 use std::{collections::HashSet, sync::LazyLock};
 
 use bevy::{ecs::system::RunSystemOnce, prelude::*};
-use bile_data::{ArenaId, BileDataSchedule, BileDataSystemSet, DirtyState, simple::api as simple_api, streaming::api as streaming_api};
+use bile_data::{ArenaId, BileDataSchedule, BileDataSystemSet, DirtyState, simple::{api as simple_api, ownership::OwnershipSet}, streaming::api as streaming_api};
 use bile_math::NonZeroRegion;
 use bile_scene::{
 	NodeBounds,
@@ -83,17 +83,88 @@ pub fn app() -> App {
 	let mut app = App::new();
 	app.add_plugins((MinimalPlugins, SceneStorePlugin));
 	TestSource::register(&mut app);
-	simple_api::add_requester(&mut app, Reader::pass_data, Reader::fail);
-	simple_api::add_dirty_receiver(&mut app, Reader::dirty_data);
-	streaming_api::add_requester(&mut app, ListReader::push, ListReader::finish);
-	streaming_api::add_dirty_receiver(&mut app, ListReader::dirty_data);
-	streaming_api::add_requester(&mut app, ChildrenReader::push, ChildrenReader::finish);
-	streaming_api::add_dirty_receiver(&mut app, ChildrenReader::dirty_data);
+	app.register_required_components::<Reader, simple_api::Requests<bile_scene::SceneNodeData>>()
+		.register_required_components::<ListReader, streaming_api::Requests<bile_scene::SceneNodesData>>()
+		.register_required_components::<ChildrenReader, streaming_api::Requests<bile_scene::SceneChildrenData>>()
+		.add_systems(
+			bile_data::PassDataSchedule,
+			(
+				(|mut nodes: Query<(&mut Reader, &mut simple_api::Passed<bile_scene::SceneNodeData>, &mut simple_api::Failed<bile_scene::SceneNodeData>)>| {
+					for (mut node, mut data, mut end) in &mut nodes {
+						if !data.passed.is_empty() {
+							node.pass_data(&data.passed);
+							data.passed.clear();
+						}
+						if !end.failed.is_empty() {
+							node.fail(&end.failed);
+							end.failed.clear();
+						}
+					}
+				})
+				.after(bile_data::simple::DataSet::<bile_scene::SceneNodeData>::PassData),
+				(|mut nodes: Query<(&mut ListReader, &mut streaming_api::Pushed<bile_scene::SceneNodesData>, &mut streaming_api::Finished<bile_scene::SceneNodesData>)>| {
+					for (mut node, mut data, mut end) in &mut nodes {
+						if !data.pushes.is_empty() {
+							node.push(&mut data.pushes);
+						}
+						if !end.finishes.is_empty() {
+							node.finish(&end.finishes);
+							end.finishes.clear();
+						}
+					}
+				})
+				.after(bile_data::streaming::DataSet::<bile_scene::SceneNodesData>::PassData),
+				(|mut nodes: Query<(&mut ChildrenReader, &mut streaming_api::Pushed<bile_scene::SceneChildrenData>, &mut streaming_api::Finished<bile_scene::SceneChildrenData>)>| {
+					for (mut node, mut data, mut end) in &mut nodes {
+						if !data.pushes.is_empty() {
+							node.push(&mut data.pushes);
+						}
+						if !end.finishes.is_empty() {
+							node.finish(&end.finishes);
+							end.finishes.clear();
+						}
+					}
+				})
+				.after(bile_data::streaming::DataSet::<bile_scene::SceneChildrenData>::PassData),
+			),
+		)
+		.add_systems(
+			bile_data::PropagateDirtySchedule,
+			(
+				(|mut nodes: Query<(&mut Reader, &mut simple_api::Dirtied<bile_scene::SceneNodeData>)>| {
+					for (mut node, mut data) in &mut nodes {
+						if !data.dirtied.is_empty() {
+							node.dirty_data(&data.dirtied);
+							data.dirtied.clear();
+						}
+					}
+				})
+				.after(bile_data::simple::DataSet::<bile_scene::SceneNodeData>::PropagateDirty),
+				(|mut nodes: Query<(&mut ListReader, &mut streaming_api::Dirtied<bile_scene::SceneNodesData>)>| {
+					for (mut node, mut data) in &mut nodes {
+						if !data.dirtied.is_empty() {
+							node.dirty_data(&data.dirtied);
+							data.dirtied.clear();
+						}
+					}
+				})
+				.after(bile_data::streaming::DataSet::<bile_scene::SceneNodesData>::PropagateDirty),
+				(|mut nodes: Query<(&mut ChildrenReader, &mut streaming_api::Dirtied<bile_scene::SceneChildrenData>)>| {
+					for (mut node, mut data) in &mut nodes {
+						if !data.dirtied.is_empty() {
+							node.dirty_data(&data.dirtied);
+							data.dirtied.clear();
+						}
+					}
+				})
+				.after(bile_data::streaming::DataSet::<bile_scene::SceneChildrenData>::PropagateDirty),
+			),
+		);
 	app.init_resource::<GivenBack>().add_systems(
 		BileDataSchedule,
 		(
 			(receive_taken, dirty_test_data).chain().in_set(BileDataSystemSet::PropagateDirty).before(bile_data::setup::propagate_dirty),
-			take_back.after(BileDataSystemSet::PropagateDirty).before(BileDataSystemSet::Cancel),
+			take_back.in_set(OwnershipSet::<bile_scene::SceneNodeData>::default()),
 			cancel_received.in_set(BileDataSystemSet::Cancel).before(bile_data::setup::cancel),
 			pass_test_data.in_set(BileDataSystemSet::PassData).before(bile_data::setup::pass_data),
 		));

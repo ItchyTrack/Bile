@@ -6,7 +6,8 @@ use bile_data::{
 	IdMap,
 	ParamId,
 	setup::DirtiedTick,
-	simple::{api as simple_api, ownership::Transfers},
+	StateTick,
+	simple::{api as simple_api, ownership::Take},
 	streaming::{
 		api::{self as streaming_api, StreamId},
 		gather,
@@ -129,12 +130,13 @@ impl ScenerySource {
 	fn request_children(&mut self, ids: &SceneryIds, requests: &mut Vec<streaming_api::RequestArgs<SceneChildrenData>>) {
 		for streaming_api::RequestArgs { stream_id, param_id, params: id, allowed_tick } in requests.drain(..) {
 			let Some(node) = ids.node(id) else { continue };
+			let dirty_state = self.lost.get(&id).copied().unwrap_or(DirtyState::UpToDate);
 			let list = self.children_lists.get_or_insert_with(param_id, || ChildrenList {
 				id,
 				node,
 				allowed_ticks: SmallVec::new(),
 				unanswered: SmallVec::new(),
-				dirty_state: DirtyState::UpToDate,
+				dirty_state,
 			});
 			if !list.allowed_ticks.contains(&allowed_tick) { list.allowed_ticks.push(allowed_tick); }
 			list.unanswered.push(stream_id);
@@ -152,12 +154,12 @@ impl ScenerySource {
 
 impl ScenerySource {
 	fn request_nodes(
-		&mut self, ids: &SceneryIds, requester: &mut simple_api::Requester<Heightmap>, requests: &mut Vec<simple_api::RequestArgs<SceneNodeData>>,
+		&mut self, ids: &SceneryIds, heightmap_requests: &mut simple_api::Requests<Heightmap>, requests: &mut Vec<simple_api::RequestArgs<SceneNodeData>>,
 	) {
 		for simple_api::RequestArgs { param_id, params: id, allowed_tick } in requests.drain(..) {
 			let Some(node) = ids.node(id) else { continue };
 			if let SceneryNode::Rock { cell, index } = node {
-				self.ground.request(requester, self.self_entity, rock_tile(cell, index), allowed_tick);
+				self.ground.request(heightmap_requests, rock_tile(cell, index), allowed_tick);
 			}
 			let reader = self.readers.entry(id).or_insert_with(|| Reader { param_id, node, waiting: SmallVec::new(), used: false });
 			if reader.param_id != param_id { self.readers_by_param.remove(reader.param_id); }
@@ -360,7 +362,18 @@ pub(super) fn pass_nodes(
 impl ScenerySource {
 	pub(super) fn register(app: &mut App) { register_scene_source::<Self, _, _, _, _>(app, Self::cost, Self::cancel, Self::handle, Self::transfer); }
 
-	fn cost(mut costs: SceneCosts<Self>, ids: Res<SceneryIds>) { costs.bid(|source, id| ids.node(id).is_some() && !source.lost.contains_key(&id)); }
+	fn cost(mut costs: SceneCosts<Self>, ids: Res<SceneryIds>, tick: Res<StateTick>) {
+		let now = DirtyState::Dirty(tick.dirtied_tick());
+		costs.bid(|source, id, allowed_tick| {
+			if ids.node(id).is_none() {
+				return false;
+			}
+			match source.lost.get(&id) {
+				Some(&lost_at) => lost_at == now && allowed_tick <= lost_at,
+				None => true,
+			}
+		});
+	}
 
 	fn cancel(
 		lists: Res<gather::GatherCancels<SceneNodesData>>,
@@ -385,21 +398,29 @@ impl ScenerySource {
 			&mut Self,
 			&mut streaming_api::FulfillerRequests<SceneChildrenData>,
 			&mut simple_api::FulfillerRequests<SceneNodeData>,
+			&mut simple_api::Requests<Heightmap>,
 		)>,
-		ids: Res<SceneryIds>, mut requester: simple_api::Requester<Heightmap>,
+		ids: Res<SceneryIds>,
 	) {
-		for (mut source, mut children, mut nodes) in sources {
+		for (mut source, mut children, mut nodes, mut heightmap_requests) in sources {
 			if !lists.requests.is_empty() {
 				source.request_lists(&lists.requests);
 			}
 			source.request_children(&ids, &mut children.requests);
-			source.request_nodes(&ids, &mut requester, &mut nodes.requests);
+			source.request_nodes(&ids, &mut heightmap_requests, &mut nodes.requests);
 		}
 	}
 
-	fn transfer(sources: Query<(&mut Self, &mut Transfers<SceneNodeData>, &mut simple_api::Failures<SceneNodeData>)>, ids: Res<SceneryIds>) {
+	fn transfer(sources: Query<(&mut Self, &mut Take<SceneNodeData>, &mut simple_api::Failures<SceneNodeData>)>, ids: Res<SceneryIds>) {
 		for (mut source, mut changes, mut output) in sources {
-			changes.apply(&mut output, |lost, tick| source.lose_ownership(&ids, lost, tick));
+			let mut by_tick: std::collections::HashMap<DirtiedTick, Vec<SceneNodeId>> = default();
+			for (id, tick) in changes.entries.drain(..) {
+				by_tick.entry(tick).or_default().push(id);
+			}
+			for (tick, lost) in by_tick {
+				let failed = source.lose_ownership(&ids, &lost, tick);
+				output.fails.extend(failed.into_iter().map(|param_id| simple_api::FailArgs { param_id, oldest: Some(tick) }));
+			}
 		}
 	}
 }
