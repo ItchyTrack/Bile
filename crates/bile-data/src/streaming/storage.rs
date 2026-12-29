@@ -148,7 +148,7 @@ fn request<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut costs: ResMut<Cos
 	for (entity, mut column) in &mut requests {
 		let column = &mut *column;
 		for (local, tick, stream) in column.requests.drain(..) {
-			let params = column.ids.get(local).expect("queued parameter");
+			let Some(params) = column.ids.get(local) else { continue };
 			let upstream = storage.request(entity, stream, local, params, tick, &mut costs);
 			column.mapped.insert(local, upstream);
 		}

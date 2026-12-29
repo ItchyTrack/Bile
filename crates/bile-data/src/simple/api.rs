@@ -1,6 +1,6 @@
 //! Each requester owns its requests and replies. Each fulfiller writes one cost per
 //! shared cost request, then drains the work selected for it by storage.
-use super::{PassDataSet, PropagateDirtySet};
+use super::{PassDataSet, PropagateDirtySet, diff};
 use crate::{
 	DataType,
 	DirtyState,
@@ -40,10 +40,10 @@ pub struct CostArgs<DT: DataType> {
 
 #[derive(Component)]
 pub struct Requests<DT: DataType> {
-	pub(super) ids: ParamIdAllocator<DT::Params>,
-	pub(super) mapped: IdMap<ParamId, ParamId>,
-	pub(super) requests: Vec<(ParamId, DirtyState)>,
-	pub(super) cancels: Vec<CancelArgs>,
+	ids: ParamIdAllocator<DT::Params>,
+	mapped: IdMap<ParamId, ParamId>,
+	requests: Vec<(ParamId, DirtyState)>,
+	cancels: Vec<CancelArgs>,
 }
 
 impl<DT: DataType> Default for Requests<DT> {
@@ -60,15 +60,8 @@ impl<DT: DataType> Requests<DT> {
 		param_id
 	}
 
+	/// Cancel previously submitted work. Requesters omit work withdrawn before submission.
 	pub fn cancel(&mut self, cancels: &[CancelArgs]) {
-		// Work withdrawn before submission never reaches storage.
-		if !self.requests.is_empty() && !cancels.is_empty() {
-			let mut ranges = rustc_hash::FxHashMap::<ParamId, SmallVec<[CancelRange; 1]>>::default();
-			for cancel in cancels {
-				ranges.entry(cancel.param_id).or_default().push(cancel.range);
-			}
-			self.requests.retain(|&(id, tick, ..)| !ranges.get(&id).is_some_and(|rs| rs.iter().any(|r| r.contains(tick))));
-		}
 		for &CancelArgs { param_id, range } in cancels {
 			let mapped = if range.is_all() {
 				self.ids.remove(param_id);
@@ -85,7 +78,7 @@ impl<DT: DataType> Requests<DT> {
 
 /// Keep cancellations from despawned requesters without scanning all stored parameters.
 #[derive(Resource)]
-pub struct Removed<DT: DataType>(pub(super) Vec<(Entity, CancelArgs)>, std::marker::PhantomData<fn() -> DT>);
+pub struct Removed<DT: DataType>(Vec<(Entity, CancelArgs)>, std::marker::PhantomData<fn() -> DT>);
 
 impl<DT: DataType> Default for Removed<DT> {
 	fn default() -> Self { Self(Vec::new(), default()) }
@@ -176,6 +169,49 @@ impl FailArgs {
 			_ => self.oldest,
 		};
 		Some(Self { oldest, ..self })
+	}
+}
+
+#[derive(SystemParam)]
+pub struct Inputs<'w, 's, DT: DataType> {
+	requests: Query<'w, 's, (Entity, &'static mut Requests<DT>)>,
+	removed: ResMut<'w, Removed<DT>>,
+}
+
+pub fn has_cancels<DT: DataType>(requests: Query<&Requests<DT>>, removed: Res<Removed<DT>>) -> bool {
+	!removed.0.is_empty() || requests.iter().any(|r| !r.cancels.is_empty())
+}
+
+pub fn has_requests<DT: DataType>(requests: Query<&Requests<DT>>) -> bool { requests.iter().any(|r| !r.requests.is_empty()) }
+
+pub fn has_dirty<DT: DataType>(nodes: Query<&Fulfiller<DT>>) -> bool { nodes.iter().any(|n| !n.dirtied.is_empty() || !n.fails.is_empty()) }
+
+pub fn has_passes<DT: DataType>(nodes: Query<&Fulfiller<DT>>, appliers: Query<&diff::Applier<DT>>) -> bool {
+	nodes.iter().any(|n| !n.passes.is_empty()) || appliers.iter().any(|a| !a.passes.is_empty())
+}
+
+impl<DT: DataType> Inputs<'_, '_, DT> {
+	pub fn drain_cancels(mut self, mut cancel: impl FnMut(Entity, CancelArgs)) {
+		for (entity, args) in self.removed.0.drain(..) {
+			cancel(entity, args);
+		}
+		for (entity, mut column) in &mut self.requests {
+			for args in column.cancels.drain(..) {
+				cancel(entity, args);
+			}
+		}
+	}
+
+	/// Remember each storage ID so cancellation only needs the requester's local ID.
+	pub fn drain_requests(mut self, mut request: impl FnMut(Entity, ParamId, StorageRequestArgs<DT>) -> ParamId) {
+		for (entity, mut column) in &mut self.requests {
+			let column = &mut *column;
+			for (local, allowed_tick) in column.requests.drain(..) {
+				let Some(params) = column.ids.get(local) else { continue };
+				let upstream = request(entity, local, StorageRequestArgs { params, allowed_tick });
+				column.mapped.insert(local, upstream);
+			}
+		}
 	}
 }
 

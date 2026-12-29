@@ -16,7 +16,8 @@ use bile_data::{
 		RequestSet,
 		api::{CancelArgs, DirtyDataArgs, Fulfiller, RequestArgs, StoragePassDataArgs},
 		diff::{self as diff_api, DiffApplyArgs},
-		storage::{BileAddSimpleStorage, Costs},
+		cost::Costs,
+		storage::BileAddSimpleStorage,
 	},
 };
 use bile_tiles::TileKey;

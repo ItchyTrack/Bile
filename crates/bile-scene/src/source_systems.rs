@@ -6,7 +6,7 @@ use bevy::{
 use bile_data::{
 	RequestSchedule,
 	simple,
-	simple::{api::Fulfiller, ownership::Transfers, storage::Costs},
+	simple::{api::Fulfiller, cost::Costs, ownership::Transfers},
 	streaming,
 	streaming::{
 		api as stream,

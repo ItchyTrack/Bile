@@ -18,11 +18,14 @@ use bile_data::{
 		PassDataSet,
 		PropagateDirtySet,
 		RequestSet,
-		api::{CancelArgs, StorageRequestArgs},
-		storage::{Costs, Inputs, Storage, StorageIo, has_cancels, has_dirty, has_passes, has_requests},
+		api::{CancelArgs, Inputs, has_cancels, has_dirty, has_passes, has_requests},
+		cost::Costs,
 	},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+
+pub mod storage;
+use storage::{Storage, StorageIo};
 
 pub trait ComponentData: DataType<Data = Option<Self::Component>> {
 	type Component: Component + Clone;
@@ -211,8 +214,7 @@ fn request_wanted<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, 
 		if !storage.core.entries.get(id).is_some_and(|e| !e.extra.wanting.is_empty()) {
 			continue;
 		}
-		let params = storage.core.params.get(id).unwrap().clone();
-		storage.core.request_internal(&mut io, storage.entity, StorageRequestArgs { params: &params, allowed_tick: DirtyState::UpToDate });
+		storage.core.request_internal(&mut io, storage.entity, id, DirtyState::UpToDate);
 	}
 }
 

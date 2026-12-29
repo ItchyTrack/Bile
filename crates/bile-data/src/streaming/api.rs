@@ -64,15 +64,8 @@ impl<DT: DataType> Requests<DT> {
 		(stream_id, param_id)
 	}
 
+	/// Cancel previously submitted work. Requesters omit work withdrawn before submission.
 	pub fn cancel(&mut self, cancels: &[CancelArgs]) {
-		// Work withdrawn before submission never reaches storage.
-		if !self.requests.is_empty() && !cancels.is_empty() {
-			let mut ranges = rustc_hash::FxHashMap::<ParamId, SmallVec<[CancelRange; 1]>>::default();
-			for cancel in cancels {
-				ranges.entry(cancel.param_id).or_default().push(cancel.range);
-			}
-			self.requests.retain(|&(id, tick, ..)| !ranges.get(&id).is_some_and(|rs| rs.iter().any(|r| r.contains(tick))));
-		}
 		for &CancelArgs { param_id, range } in cancels {
 			let mapped = if range.is_all() {
 				self.ids.remove(param_id);

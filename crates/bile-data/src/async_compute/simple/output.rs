@@ -356,7 +356,7 @@ fn discard_simple_delivered<Q: NodeQuery>(
 }
 
 fn cost<DT, Q, Map, Func, Marker>(
-	costs: Res<crate::simple::storage::Costs<DT>>, mut nodes: Query<&mut simple_api::Fulfiller<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>,
+	costs: Res<crate::simple::cost::Costs<DT>>, mut nodes: Query<&mut simple_api::Fulfiller<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -1076,7 +1076,7 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 				(
 					cost::<DT, Q, Map, Func, Marker>
 						.in_set(crate::simple::RequestSet::<DT>::Cost)
-						.run_if(crate::simple::storage::Costs::<DT>::pending),
+						.run_if(crate::simple::cost::Costs::<DT>::pending),
 					handle::<DT, Q, Map, Func, Marker>.in_set(crate::simple::RequestSet::<DT>::Handle).run_if(
 						|nodes: Query<&simple_api::Fulfiller<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>| {
 							nodes.iter().any(|n| !n.requests.is_empty())

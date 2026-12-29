@@ -20,7 +20,8 @@ use bile_data::{
 	simple::{
 		RequestSet,
 		api::*,
-		storage::{BileAddSimpleStorage, Costs, Storage},
+		cost::Costs,
+		storage::{BileAddSimpleStorage, Storage},
 	},
 	streaming::{
 		api as stream,
@@ -94,12 +95,12 @@ fn local_ids_are_remapped_and_shared_work_survives_one_requester_leaving() {
 }
 
 #[test]
-fn a_cancel_and_replacement_in_one_batch_only_delivers_the_replacement() {
+fn a_cancelled_local_id_cannot_deliver_to_its_replacement() {
 	let mut app = numbers();
 	let mut requests = Requests::<Number>::default();
 	let first = requests.request(request(&10));
 	requests.cancel(&[CancelArgs { param_id: first, range: CancelRange::ALL }]);
-	assert!(requests.is_empty());
+	assert_eq!(requests.id(&10), None);
 	let second = requests.request(request(&10));
 	assert_ne!(first, second);
 	let entity = app.world_mut().spawn((requests, Replies::<Number>::default())).id();
@@ -368,7 +369,7 @@ fn a_late_subscriber_starts_a_new_stream_after_the_first_push() {
 	let mut first = stream::Requests::<Number>::default();
 	let (_, id) = first.request(&request);
 	first.cancel(&[stream::CancelArgs { param_id: id, range: CancelRange::ALL }]);
-	assert!(first.is_empty());
+	assert_eq!(first.id(&42), None);
 	first.request(&request);
 	app.world_mut().spawn((first, stream::Replies::<Number>::default()));
 	app.update();
@@ -630,4 +631,35 @@ fn a_custom_query_source_can_deliver_a_deferred_response() {
 	app.update();
 	app.update();
 	assert_eq!(app.world().get::<Replies<Number>>(reader).unwrap().passed.len(), 1);
+}
+
+#[test]
+fn cancelling_submitted_work_preserves_unrelated_queued_requests() {
+	let mut app = numbers();
+	app.add_streaming_storage::<Number>().register_gather::<Number>();
+	let producer = app.world_mut().spawn(Producer::<Number>::default()).id();
+	let mut simple = Requests::<Number>::default();
+	let mut streaming = stream::Requests::<Number>::default();
+	let old = simple.request(request(&1));
+	let (_, old_stream_param) = streaming.request(&stream::StorageRequestArgs { params: &1, allowed_tick: DirtyState::UpToDate });
+	let reader = app.world_mut().spawn((simple, streaming, Replies::<Number>::default(), stream::Replies::<Number>::default())).id();
+	app.update();
+	let world = app.world_mut();
+	let previous = world.get_mut::<Producer<Number>>(producer).unwrap().requests.pop().unwrap();
+	let mut simple = world.get_mut::<Requests<Number>>(reader).unwrap();
+	let next = simple.request(request(&2));
+	simple.cancel(&[CancelArgs { param_id: old, range: CancelRange::ALL }]);
+	let mut streaming = world.get_mut::<stream::Requests<Number>>(reader).unwrap();
+	streaming.request(&stream::StorageRequestArgs { params: &2, allowed_tick: DirtyState::UpToDate });
+	streaming.cancel(&[stream::CancelArgs { param_id: old_stream_param, range: CancelRange::ALL }]);
+	app.update();
+
+	let world = app.world();
+	assert!(world.resource::<Storage<Number>>().get(&1).is_none());
+	let passed = world.get::<Replies<Number>>(reader).unwrap().passed.last().unwrap();
+	assert_eq!((passed.param_id, passed.data), (next, 2));
+	let source = world.get::<Producer<Number>>(producer).unwrap();
+	assert_eq!(source.cancels, [stream::CancelArgs { param_id: previous.param_id, range: CancelRange::ALL }]);
+	assert_eq!(source.requests.len(), 1);
+	assert_eq!(source.requests[0].params, 2);
 }

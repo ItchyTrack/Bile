@@ -17,7 +17,8 @@ use bile_data::{
 		RequestSet,
 		api::{self, CancelArgs, DirtyDataArgs, FailArgs, Fulfiller, Requests, StoragePassDataArgs, StorageRequestArgs},
 		diff::{self, StorageDiffPassDataArgs},
-		storage::{BileAddSimpleStorage, Costs},
+		cost::Costs,
+		storage::BileAddSimpleStorage,
 	},
 };
 use bile_scene::{SceneLoaderPlugin, SceneNodeData, SceneNodeId};

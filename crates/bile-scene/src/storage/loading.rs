@@ -1,13 +1,11 @@
 use bevy::prelude::*;
+use bile_components::storage::StorageIo;
 use bile_data::{
 	DirtyState,
 	ParamId,
 	StateTick,
 	cancel_range::CancelRange,
-	simple::{
-		api::{CancelArgs, StorageRequestArgs},
-		storage::StorageIo,
-	},
+	simple::api::CancelArgs,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -71,11 +69,8 @@ pub(super) fn request_wanted(
 		next.retain(|&id| wanted.insert(id));
 		let missing: Vec<SceneNodeId> = next.iter().copied().filter(|&id| !storage.is_requested(id)).collect();
 		for id in &missing {
-			storage.core.request_internal(
-				&mut io,
-				storage.entity,
-				StorageRequestArgs { params: id, allowed_tick: DirtyState::Dirty(tick.currently_clean_dirtied_tick()) },
-			);
+			let (param_id, _) = storage.core.params.allocate(id);
+			storage.core.request_internal(&mut io, storage.entity, param_id, DirtyState::Dirty(tick.currently_clean_dirtied_tick()));
 			if let Some(stored) = storage.entry(*id).and_then(|e| e.stored.as_ref()) {
 				storage.needs_requests |= stored.dirty_state != DirtyState::UpToDate;
 				storage.needs_loading = true;
