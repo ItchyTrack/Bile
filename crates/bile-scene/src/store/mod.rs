@@ -155,11 +155,14 @@ impl Plugin for SceneStorePlugin {
 		app.add_systems(
 			BileDataSchedule,
 			(
-				(apply_edits, update_lists, update_children_lists, dirty_nodes).chain().in_set(BileDataSystemSet::PropagateDirty),
-				take_nodes.in_set(BileDataSystemSet::TakeOwnership),
-				(cancel_foreign_nodes, cancel_foreign_children).in_set(BileDataSystemSet::Cancel),
-				(request_foreign_nodes, request_foreign_children).chain().in_set(BileDataSystemSet::Request),
-				(pass_lists, pass_children_lists, pass_nodes).in_set(BileDataSystemSet::PassData),
+				(apply_edits, update_lists, update_children_lists, dirty_nodes)
+					.chain()
+					.in_set(BileDataSystemSet::PropagateDirty)
+					.before(bile_data::setup::propagate_dirty),
+				take_nodes.after(BileDataSystemSet::PropagateDirty).before(BileDataSystemSet::Cancel),
+				(cancel_foreign_nodes, cancel_foreign_children).in_set(BileDataSystemSet::Cancel).before(bile_data::setup::cancel),
+				(request_foreign_nodes, request_foreign_children).chain().in_set(BileDataSystemSet::Request).before(bile_data::setup::request),
+				(pass_lists, pass_children_lists, pass_nodes).in_set(BileDataSystemSet::PassData).before(bile_data::setup::pass_data),
 			));
 		app.world_mut().spawn((Name::new("SceneStore"), SceneStore::default()));
 	}

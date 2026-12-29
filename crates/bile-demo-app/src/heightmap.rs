@@ -7,13 +7,13 @@ use bevy::{
 use bile_data::{
 	DataType,
 	DirtyState,
-	Exchange,
-	ExchangeSet,
 	IdMap,
 	ParamId,
+	RequestSchedule,
 	StateTick,
 	btree_drain,
 	simple::{
+		RequestSet,
 		api::{CancelArgs, DirtyDataArgs, Fulfiller, RequestArgs, StoragePassDataArgs},
 		diff::{self as diff_api, DiffApplyArgs},
 		storage::{BileAddSimpleStorage, Costs},
@@ -177,11 +177,12 @@ fn cost(costs: Res<Costs<Heightmap>>, mut node: Single<&mut Fulfiller<Heightmap>
 	applier.costs.resize(costs.diffs.len(), Some(0.5));
 }
 
-fn handle(mut source: Single<&mut HeightmapSource>, mut node: Single<&mut Fulfiller<Heightmap>>) {
+fn cancel(mut source: Single<&mut HeightmapSource>, mut node: Single<&mut Fulfiller<Heightmap>>) {
 	source.cancel(&node.cancels);
 	node.cancels.clear();
-	source.request(&mut node.requests);
 }
+
+fn handle(mut source: Single<&mut HeightmapSource>, mut node: Single<&mut Fulfiller<Heightmap>>) { source.request(&mut node.requests); }
 
 fn apply_diffs(applier: Single<&mut diff_api::Applier<Heightmap>>) {
 	let applier = &mut *applier.into_inner();
@@ -215,11 +216,13 @@ fn apply_height_edits(
 	for (_, _, dirty_state) in source.tasks.iter_mut().filter(|(tile_key, ..)| touched(tile_key)) {
 		*dirty_state = (*dirty_state).min(DirtyState::Dirty(tick));
 	}
-	node.dirtied.extend(source.live.iter().filter(|(tile_key, _)| touched(tile_key)).map(|(_, &(param_id, ..))| DirtyDataArgs {
-		param_id,
-		dirtied_tick: tick,
-		diff: Some(raised.clone()),
-	}));
+	node.dirtied.extend(
+		source
+			.live
+			.iter()
+			.filter(|(tile_key, _)| touched(tile_key))
+			.map(|(_, &(param_id, ..))| DirtyDataArgs { param_id, diff: Some(raised.clone()) }),
+	);
 }
 
 fn finish_heightmaps(mut source: Single<&mut HeightmapSource>, mut node: Single<&mut Fulfiller<Heightmap>>) {
@@ -263,13 +266,19 @@ impl Plugin for HeightmapPlugin {
 		app.insert_resource(HeightField { sampler, edited: Vec::new(), raised: HashMap::new() });
 		app.add_simple_storage::<Heightmap>()
 			.add_systems(
-				Exchange,
+				bile_data::CancelSchedule,
+				cancel
+					.in_set(bile_data::simple::CancelSet::<Heightmap>::Handle)
+					.run_if(|node: Single<&Fulfiller<Heightmap>>| !node.cancels.is_empty()),
+			)
+			.add_systems(
+				RequestSchedule,
 				(
-					cost.in_set(ExchangeSet::Cost).run_if(Costs::<Heightmap>::pending),
-					handle
-						.in_set(ExchangeSet::Handle)
-						.run_if(|node: Single<&Fulfiller<Heightmap>>| !node.requests.is_empty() || !node.cancels.is_empty()),
-					apply_diffs.in_set(ExchangeSet::Handle).run_if(|node: Single<&diff_api::Applier<Heightmap>>| !node.requests.is_empty()),
+					cost.in_set(RequestSet::<Heightmap>::Cost).run_if(Costs::<Heightmap>::pending),
+					handle.in_set(RequestSet::<Heightmap>::Handle).run_if(|node: Single<&Fulfiller<Heightmap>>| !node.requests.is_empty()),
+					apply_diffs
+						.in_set(RequestSet::<Heightmap>::Handle)
+						.run_if(|node: Single<&diff_api::Applier<Heightmap>>| !node.requests.is_empty()),
 				),
 			)
 			.add_systems(Update, (apply_height_edits, finish_heightmaps).chain().in_set(HeightmapSystems));

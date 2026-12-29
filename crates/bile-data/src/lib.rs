@@ -4,19 +4,15 @@
 //! Parameter and stream IDs in those columns are local to the requester. Storage
 //! maps them to shared work and sends the original IDs back with each reply.
 //!
-//! Sources read a shared cost batch in [`ExchangeSet::Cost`] and submit one
-//! bid per request in order. In [`ExchangeSet::Handle`] they drain requests
-//! and cancellations from their own fulfiller component. See [`simple::api`]
-//! for single values and [`streaming::api`] for streams.
-//!
-//! [`flush`] repeats [`Exchange`] until queued work settles. Background tasks
-//! can finish on later frames. [`StateTick`] advances once per [`BileDataSchedule`].
+//! Each API orders its storage and node systems per data type. For example,
+//! [`simple::RequestSet`] orders cost collection, bidding, dispatch and handling.
+//! Only [`PropagateDirtySchedule`] repeats. Cancellation, requests and delivery
+//! run once, then [`StateTick`] advances. See [`simple::api`] and [`streaming::api`].
 
 pub mod async_compute;
 pub mod setup;
 pub mod btree_drain;
 pub mod cancel_range;
-mod columns;
 pub mod id;
 pub mod params;
 pub mod simple;
@@ -28,7 +24,19 @@ use crate::setup::BileDataDefaultPlugin;
 
 pub use id::{ArenaId, IdAllocator, IdMap};
 pub use params::{ParamId, ParamIdAllocator};
-pub use setup::{BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Exchange, ExchangeSet, Pending, StateTick, flush};
+pub use setup::{
+	BileDataSchedule,
+	BileDataSystemSet,
+	CancelSchedule,
+	DataType,
+	DirtyState,
+	DirtyWork,
+	PassDataSchedule,
+	PropagateDirtySchedule,
+	RequestSchedule,
+	StateTick,
+	flush,
+};
 
 #[derive(Default)]
 pub struct BileDataPlugin;

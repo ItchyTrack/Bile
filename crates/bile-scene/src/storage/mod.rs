@@ -2,10 +2,18 @@ use bevy::{ecs::system::SystemParam, prelude::*};
 use bile_data::{
 	BileDataSchedule,
 	BileDataSystemSet,
+	CancelSchedule,
 	DirtyState,
-	Exchange,
-	ExchangeSet,
-	simple::storage::{Costs, Entry, Storage, StorageIo, has_input},
+	PassDataSchedule,
+	PropagateDirtySchedule,
+	RequestSchedule,
+	simple::{
+		CancelSet,
+		PassDataSet,
+		PropagateDirtySet,
+		RequestSet,
+		storage::{Costs, Entry, Inputs, Storage, StorageIo, has_cancels, has_dirty, has_passes, has_requests},
+	},
 };
 
 mod loading;
@@ -17,7 +25,7 @@ use crate::{NodeBounds, SceneNodeData, SceneNodeEntry, SceneNodeId, UnloadedNode
 /// entity shows it, the entity still has the old data then.
 ///
 /// The storage is itself the requester of the nodes that the [`SceneLoader`](crate::SceneLoader)s want, and loads these nodes
-/// into the world in [`Store`](BileDataSystemSet::Store). Nodes that only other requesters want are not loaded.
+/// into the world in the storage step after [`PassData`](BileDataSystemSet::PassData). Nodes that only other requesters want are not loaded.
 #[derive(Resource)]
 pub struct SceneStorage {
 	entity: Entity, // the resource entity, is the requester of the nodes for the loaders
@@ -43,9 +51,9 @@ fn read_node(nodes: &NodeQuery, node: Entity) -> SceneNodeEntry {
 
 fn read(node: &Option<Entity>, nodes: &NodeQuery) -> Option<SceneNodeEntry> { node.map(|entity| read_node(nodes, entity)) }
 
-fn receive(mut storage: ResMut<SceneStorage>, mut io: StorageIo<SceneNodeData>, nodes: NodeQuery) {
+fn dirty(mut storage: ResMut<SceneStorage>, mut io: StorageIo<SceneNodeData>, nodes: NodeQuery) {
 	let SceneStorage { core, needs_loading, needs_requests, .. } = &mut *storage;
-	core.receive(
+	core.receive_dirty(
 		&mut io,
 		|node| read(node, &nodes),
 		Some(|data, diff| {
@@ -58,6 +66,22 @@ fn receive(mut storage: ResMut<SceneStorage>, mut io: StorageIo<SceneNodeData>, 
 			*needs_requests = true;
 		},
 	);
+}
+
+fn passes(mut storage: ResMut<SceneStorage>, mut io: StorageIo<SceneNodeData>) {
+	let storage = &mut *storage;
+	storage.core.receive_passes(&mut io, |_| {
+		storage.needs_loading = true;
+		storage.needs_requests = true;
+	});
+}
+
+fn cancels(mut storage: ResMut<SceneStorage>, mut io: StorageIo<SceneNodeData>, inputs: Inputs<SceneNodeData>) {
+	storage.core.receive_cancels(&mut io, inputs);
+}
+
+fn requests(mut storage: ResMut<SceneStorage>, mut io: StorageIo<SceneNodeData>, inputs: Inputs<SceneNodeData>, nodes: NodeQuery) {
+	storage.core.receive_requests(&mut io, inputs, |h| read(h, &nodes));
 }
 
 fn dispatch(mut storage: ResMut<SceneStorage>, mut io: StorageIo<SceneNodeData>, nodes: NodeQuery) {
@@ -117,23 +141,37 @@ pub(crate) trait AddSceneStorage {
 
 impl AddSceneStorage for App {
 	fn add_scene_storage(&mut self) -> &mut Self {
+		bile_data::simple::configure::<SceneNodeData>(self);
 		self.insert_resource(SceneStorage { entity: Entity::PLACEHOLDER, core: default(), needs_loading: false, needs_requests: false });
 		let entity = self.world().resource_entity::<SceneStorage>().expect("It was just inserted");
 		self.world_mut().resource_mut::<SceneStorage>().entity = entity;
 		self.init_resource::<Costs<SceneNodeData>>()
+			.add_systems(PropagateDirtySchedule, dirty.in_set(PropagateDirtySet::<SceneNodeData>::Storage).run_if(has_dirty::<SceneNodeData>))
+			.add_systems(CancelSchedule, cancels.in_set(CancelSet::<SceneNodeData>::Storage).run_if(has_cancels::<SceneNodeData>))
 			.add_systems(
-				Exchange,
+				RequestSchedule,
 				(
-					receive.in_set(ExchangeSet::Receive).run_if(has_input::<SceneNodeData>),
-					dispatch.in_set(ExchangeSet::Dispatch).run_if(Costs::<SceneNodeData>::pending),
+					requests.in_set(RequestSet::<SceneNodeData>::Receive).run_if(has_requests::<SceneNodeData>),
+					dispatch.in_set(RequestSet::<SceneNodeData>::Dispatch).run_if(Costs::<SceneNodeData>::pending),
 				),
 			)
+			.add_systems(PassDataSchedule, passes.in_set(PassDataSet::<SceneNodeData>::Storage).run_if(has_passes::<SceneNodeData>))
 			.add_systems(
 				BileDataSchedule,
 				(
-					loading::cancel_unwanted.after(update_wants).in_set(BileDataSystemSet::Cancel).run_if(|storage: Res<SceneStorage>| storage.needs_requests),
-					loading::request_wanted.in_set(BileDataSystemSet::Request).run_if(|storage: Res<SceneStorage>| storage.needs_requests),
-					loading::load_nodes.in_set(BileDataSystemSet::Store).run_if(|storage: Res<SceneStorage>| storage.needs_loading),
+					loading::cancel_unwanted
+						.after(update_wants)
+						.in_set(BileDataSystemSet::Cancel)
+						.before(bile_data::setup::cancel)
+						.run_if(|storage: Res<SceneStorage>| storage.needs_requests),
+					loading::request_wanted
+						.in_set(BileDataSystemSet::Request)
+						.before(bile_data::setup::request)
+						.run_if(|storage: Res<SceneStorage>| storage.needs_requests),
+					loading::load_nodes
+						.after(BileDataSystemSet::PassData)
+						.before(BileDataSystemSet::UpdateStateTick)
+						.run_if(|storage: Res<SceneStorage>| storage.needs_loading),
 				),
 			)
 	}

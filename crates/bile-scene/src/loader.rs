@@ -234,8 +234,8 @@ impl Plugin for SceneLoaderPlugin {
 			.add_scene_storage()
 			.add_observer(unload_removed)
 			.add_systems(BileDataSchedule, (
-				(update_wants, cancel_lists).chain().in_set(BileDataSystemSet::Cancel),
-				request_lists.in_set(BileDataSystemSet::Request),
+				(update_wants, cancel_lists).chain().in_set(BileDataSystemSet::Cancel).before(bile_data::setup::cancel),
+				request_lists.in_set(BileDataSystemSet::Request).before(bile_data::setup::request),
 			));
 	}
 }

@@ -27,8 +27,10 @@ use crate::{
 	BileDataSchedule,
 	BileDataSystemSet,
 	DataType,
-	Exchange,
-	ExchangeSet,
+	DirtyWork,
+	PropagateDirtySchedule,
+	RequestSchedule,
+	async_compute::{Propagate, SlotActivity},
 	streaming::{
 		api as streaming_api,
 		gather::{self, BileRegisterGather},
@@ -60,6 +62,7 @@ where
 }
 
 fn propagate_dirty<DT, Q, Map, Func, Marker>(
+	work: Res<DirtyWork>,
 	mut params: ParamSet<(
 		Query<(Entity, &mut GatherAsyncNode<DT, Q, Map, Func, Marker>)>,
 		Q::Access,
@@ -79,16 +82,16 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 		|node| &node.core,
 		|node| &mut node.core,
 		|dirtier, entries| {
-			for &(entity, param_id, dirtied_tick) in entries {
-				dirtier.get_mut(entity).unwrap().dirtied.push(streaming_api::DirtyDataArgs { param_id, dirtied_tick, diff: None });
+			work.propagate_again();
+			for &(entity, param_id) in entries {
+				dirtier.get_mut(entity).unwrap().dirtied.push(streaming_api::DirtyDataArgs { param_id, diff: None });
 			}
 		},
 	);
 }
 
 fn update_requests<DT, Q, Map, Func, Marker>(
-	pending: Res<crate::Pending>, mut params: ParamSet<(Query<&mut GatherAsyncNode<DT, Q, Map, Func, Marker>>, Q::Access)>,
-	mut scratch: Local<StreamUpdateScratch<DT, Q>>,
+	mut params: ParamSet<(Query<&mut GatherAsyncNode<DT, Q, Map, Func, Marker>>, Q::Access)>, mut scratch: Local<StreamUpdateScratch<DT, Q>>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -96,8 +99,6 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	// Starting or releasing a run can queue upstream requests and cancels.
-	pending.wake();
 	stream_update_requests(&mut params, &mut scratch, |node| &node.core, |node| &mut node.core);
 }
 
@@ -162,28 +163,45 @@ impl<DT: DataType> ComputeTarget for GatherTarget<DT> {
 		register_node_once::<GatherAsyncNode<DT, Q, Map, Func, Marker>>(app, |app| {
 			app.register_gather::<DT>();
 			app.add_systems(
-				Exchange,
-				(
-					handle::<DT, Q, Map, Func, Marker>.in_set(ExchangeSet::Handle).run_if(
-						|nodes: Query<&gather::Producer<DT>, With<GatherAsyncNode<DT, Q, Map, Func, Marker>>>| {
-							nodes.iter().any(|n| !n.requests.is_empty() || !n.cancels.is_empty())
-						},
-					),
-					propagate_dirty::<DT, Q, Map, Func, Marker>
-						.in_set(ExchangeSet::Propagate)
-						.run_if(|pending: Res<crate::Pending>| Q::SLOT_COUNT > 0 && pending.active()),
-					(update_requests::<DT, Q, Map, Func, Marker>, spawn_ready_tasks::<DT, Q, Map, Func, Marker>)
-						.chain()
-						.in_set(ExchangeSet::Compute)
-						.run_if(|nodes: Query<&GatherAsyncNode<DT, Q, Map, Func, Marker>>, pending: Res<crate::Pending>| {
-							(Q::SLOT_COUNT > 0 && pending.active()) || nodes.iter().any(|node| node.core.needs_update())
-						}),
+				crate::CancelSchedule,
+				handle::<DT, Q, Map, Func, Marker>.in_set(gather::GatherCancelSet::<DT>::Handle).run_if(
+					|nodes: Query<&gather::Producer<DT>, With<GatherAsyncNode<DT, Q, Map, Func, Marker>>>| {
+						nodes.iter().any(|n| !n.cancels.is_empty())
+					},
+				),
+			);
+			app.add_systems(
+				RequestSchedule,
+				handle::<DT, Q, Map, Func, Marker>.in_set(gather::GatherRequestSet::<DT>::Handle).run_if(
+					|nodes: Query<&gather::Producer<DT>, With<GatherAsyncNode<DT, Q, Map, Func, Marker>>>| {
+						nodes.iter().any(|n| !n.requests.is_empty())
+					},
+				),
+			);
+			app.add_systems(
+				PropagateDirtySchedule,
+				propagate_dirty::<DT, Q, Map, Func, Marker>.in_set(Propagate).run_if(
+					|nodes: Query<&GatherAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
+						nodes.iter().any(|node| node.core.slots.iter().any(|&id| slots.get(id).is_ok_and(|s| s.dirty)))
+					},
 				),
 			);
 			app.add_systems(
 				BileDataSchedule,
+				(update_requests::<DT, Q, Map, Func, Marker>, spawn_ready_tasks::<DT, Q, Map, Func, Marker>)
+					.chain()
+					.after(BileDataSystemSet::Request)
+					.before(BileDataSystemSet::PassData)
+					.run_if(|nodes: Query<&GatherAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
+						nodes
+							.iter()
+							.any(|node| node.core.needs_update() || node.core.slots.iter().any(|&id| slots.get(id).is_ok_and(|s| s.completed)))
+					}),
+			);
+			app.add_systems(
+				crate::PassDataSchedule,
 				pass_outputs::<DT, Q, Map, Func, Marker>
-					.in_set(BileDataSystemSet::PassData)
+					.in_set(gather::GatherPassDataSet::<DT>::Produce)
 					.run_if(|nodes: Query<&GatherAsyncNode<DT, Q, Map, Func, Marker>>| nodes.iter().any(|node| node.core.has_output())),
 			);
 		});

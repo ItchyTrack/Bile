@@ -1,12 +1,100 @@
 //! Each requester owns its requests and replies. Each fulfiller writes one cost per
 //! shared cost request, then drains the work selected for it by storage.
-pub use crate::columns::{CancelArgs, CostArgs, DirtyDataArgs, Requests, StorageRequestArgs};
-use crate::{DataType, DirtyState, ParamId, setup::DirtiedTick};
+use super::{PassDataSet, PropagateDirtySet};
+use crate::{
+	DataType,
+	DirtyState,
+	IdMap,
+	ParamId,
+	ParamIdAllocator,
+	PassDataSchedule,
+	PropagateDirtySchedule,
+	cancel_range::CancelRange,
+	setup::DirtiedTick,
+};
 use bevy::{ecs::system::SystemParam, prelude::*};
 use smallvec::SmallVec;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CancelArgs {
+	pub param_id: ParamId,
+	pub range: CancelRange,
+}
+
+pub struct StorageRequestArgs<'a, DT: DataType> {
+	pub params: &'a DT::Params,
+	pub allowed_tick: DirtyState,
+}
+
+/// Invalidations always apply to the current state tick.
+pub struct DirtyDataArgs<DT: DataType> {
+	pub param_id: ParamId,
+	pub diff: Option<DT::Diff>,
+}
+
+pub struct CostArgs<DT: DataType> {
+	pub param_id: ParamId,
+	pub params: DT::Params,
+	pub allowed_tick: DirtyState,
+}
+
+#[derive(Component)]
+pub struct Requests<DT: DataType> {
+	pub(super) ids: ParamIdAllocator<DT::Params>,
+	pub(super) mapped: IdMap<ParamId, ParamId>,
+	pub(super) requests: Vec<(ParamId, DirtyState)>,
+	pub(super) cancels: Vec<CancelArgs>,
+}
+
+impl<DT: DataType> Default for Requests<DT> {
+	fn default() -> Self { Self { ids: default(), mapped: default(), requests: default(), cancels: default() } }
+}
+
 impl<DT: DataType> Requests<DT> {
-	pub fn request(&mut self, request: StorageRequestArgs<DT>) -> ParamId { self.enqueue(&request, ()) }
+	pub fn id(&self, params: &DT::Params) -> Option<ParamId> { self.ids.id(params) }
+	pub fn is_empty(&self) -> bool { self.requests.is_empty() && self.cancels.is_empty() }
+
+	pub fn request(&mut self, request: StorageRequestArgs<DT>) -> ParamId {
+		let (param_id, _) = self.ids.allocate(request.params);
+		self.requests.push((param_id, request.allowed_tick));
+		param_id
+	}
+
+	pub fn cancel(&mut self, cancels: &[CancelArgs]) {
+		// Work withdrawn before submission never reaches storage.
+		if !self.requests.is_empty() && !cancels.is_empty() {
+			let mut ranges = rustc_hash::FxHashMap::<ParamId, SmallVec<[CancelRange; 1]>>::default();
+			for cancel in cancels {
+				ranges.entry(cancel.param_id).or_default().push(cancel.range);
+			}
+			self.requests.retain(|&(id, tick, ..)| !ranges.get(&id).is_some_and(|rs| rs.iter().any(|r| r.contains(tick))));
+		}
+		for &CancelArgs { param_id, range } in cancels {
+			let mapped = if range.is_all() {
+				self.ids.remove(param_id);
+				self.mapped.remove(param_id)
+			} else {
+				self.mapped.get(param_id).copied()
+			};
+			if let Some(param_id) = mapped {
+				self.cancels.push(CancelArgs { param_id, range });
+			}
+		}
+	}
+}
+
+/// Keep cancellations from despawned requesters without scanning all stored parameters.
+#[derive(Resource)]
+pub struct Removed<DT: DataType>(pub(super) Vec<(Entity, CancelArgs)>, std::marker::PhantomData<fn() -> DT>);
+
+impl<DT: DataType> Default for Removed<DT> {
+	fn default() -> Self { Self(Vec::new(), default()) }
+}
+
+pub(super) fn remove<DT: DataType>(event: On<Discard<Requests<DT>>>, nodes: Query<&Requests<DT>>, mut removed: ResMut<Removed<DT>>) {
+	let Ok(node) = nodes.get(event.entity) else { return };
+	removed.0.extend(node.mapped.iter().map(|(_, &param_id)| (event.entity, CancelArgs { param_id, range: CancelRange::ALL })));
+	removed.0.extend(node.cancels.iter().copied().map(|cancel| (event.entity, cancel)));
 }
 
 #[derive(SystemParam)]
@@ -17,7 +105,7 @@ pub struct Requester<'w, 's, DT: DataType> {
 impl<DT: DataType> Requester<'_, '_, DT> {
 	pub fn request(&mut self, entity: Entity, requests: &[StorageRequestArgs<DT>]) -> SmallVec<[ParamId; 1]> {
 		let mut column = self.requests.get_mut(entity).expect("missing simple request column");
-		requests.iter().map(|request| column.enqueue(request, ())).collect()
+		requests.iter().map(|request| column.request(StorageRequestArgs { params: request.params, allowed_tick: request.allowed_tick })).collect()
 	}
 
 	pub fn cancel(&mut self, entity: Entity, cancels: &[CancelArgs]) {
@@ -65,10 +153,6 @@ impl<DT: DataType> Default for Fulfiller<DT> {
 	}
 }
 
-impl<DT: DataType> Fulfiller<DT> {
-	pub fn has_output(&self) -> bool { !self.passes.is_empty() || !self.dirtied.is_empty() || !self.fails.is_empty() }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FailArgs {
 	/// Id of the Params for the data.
@@ -95,18 +179,23 @@ impl FailArgs {
 	}
 }
 
-/// Attach both columns to a requester and drain replies in the same exchange round.
+/// Drain invalidations during propagation and completed data after delivery.
 pub fn add_requester<DT: DataType, C: Component<Mutability = bevy::ecs::component::Mutable>>(app: &mut App, receive: fn(&mut C, &mut Replies<DT>)) {
-	app.register_required_components::<C, Requests<DT>>().register_required_components::<C, Replies<DT>>().add_systems(
-		crate::Exchange,
-		(move |mut nodes: Query<(&mut C, &mut Replies<DT>)>| {
-			for (mut node, mut replies) in &mut nodes {
-				if !replies.is_empty() {
-					receive(&mut node, &mut replies);
-				}
+	let drain = move |mut nodes: Query<(&mut C, &mut Replies<DT>)>| {
+		for (mut node, mut replies) in &mut nodes {
+			if !replies.is_empty() {
+				receive(&mut node, &mut replies);
 			}
-		})
-		.in_set(crate::ExchangeSet::Handle)
-		.run_if(|nodes: Query<&Replies<DT>, With<C>>| nodes.iter().any(|r| !r.is_empty())),
-	);
+		}
+	};
+	app.register_required_components::<C, Requests<DT>>()
+		.register_required_components::<C, Replies<DT>>()
+		.add_systems(
+			PropagateDirtySchedule,
+			drain.in_set(PropagateDirtySet::<DT>::Notify).run_if(|nodes: Query<&Replies<DT>, With<C>>| nodes.iter().any(|r| !r.dirtied.is_empty())),
+		)
+		.add_systems(
+			PassDataSchedule,
+			drain.in_set(PassDataSet::<DT>::Notify).run_if(|nodes: Query<&Replies<DT>, With<C>>| nodes.iter().any(|r| !r.is_empty())),
+		);
 }

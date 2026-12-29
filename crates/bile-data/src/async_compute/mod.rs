@@ -13,3 +13,15 @@ pub use query::{Before, During, DuringFuture, DuringQuery, NodeQuery, QueryBatch
 pub use query_source::{CompletedBatch, QuerySource, SingleDepTracker, release_hold, release_hold_id};
 pub use simple::{BileAddAsyncComputeSimple, Simple, SimpleSender};
 pub use streaming::{BileAddAsyncComputeGather, BileAddAsyncComputeStream, Stream, StreamSender};
+
+use bevy::prelude::*;
+
+/// Inputs flag their own slot, so unrelated data types don't wake every node.
+#[derive(Component, Default)]
+struct SlotActivity {
+	dirty: bool,
+	completed: bool,
+}
+
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Propagate;

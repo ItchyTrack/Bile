@@ -73,15 +73,47 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 	type Params = DT::Params;
 	type Output = Vec<DT::Data>;
 
-	type Access = Query<
-		'static,
-		'static,
-		(&'static mut StreamQuerySlot<DT>, &'static mut streaming_api::Requests<DT>, &'static mut streaming_api::Replies<DT>),
-	>;
+	type Access = (
+		Res<'static, crate::StateTick>,
+		Query<
+			'static,
+			'static,
+			(&'static mut StreamQuerySlot<DT>, &'static mut streaming_api::Requests<DT>, &'static mut streaming_api::Replies<DT>),
+		>,
+	);
 
 	fn register_and_spawn_slot(app: &mut App) -> Entity {
+		use crate::async_compute::{Propagate, SlotActivity, builder::register_node_once};
+		register_node_once::<StreamQuerySlot<DT>>(app, |app| {
+			app.add_systems(
+				crate::PropagateDirtySchedule,
+				(|mut slots: Query<
+					(&streaming_api::Replies<DT>, &mut SlotActivity),
+					(With<StreamQuerySlot<DT>>, Changed<streaming_api::Replies<DT>>),
+				>| {
+					for (replies, mut slot) in &mut slots {
+						slot.dirty = !replies.dirtied.is_empty();
+					}
+				})
+				.in_set(crate::streaming::PropagateDirtySet::<DT>::Notify)
+				.before(Propagate),
+			);
+			app.add_systems(
+				crate::PassDataSchedule,
+				(|mut slots: Query<
+					(&streaming_api::Replies<DT>, &mut SlotActivity),
+					(With<StreamQuerySlot<DT>>, Changed<streaming_api::Replies<DT>>),
+				>| {
+					for (replies, mut slot) in &mut slots {
+						slot.completed = !replies.pushes.is_empty() || !replies.finishes.is_empty();
+					}
+				})
+				.in_set(crate::streaming::PassDataSet::<DT>::Notify),
+			);
+		});
 		app.world_mut()
 			.spawn((
+				SlotActivity::default(),
 				Name::new("StreamQuerySlot"),
 				StreamQuerySlot::<DT>::default(),
 				streaming_api::Requests::<DT>::default(),
@@ -94,7 +126,7 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 		access: &mut SystemParamItem<'_, '_, Self::Access>, slot: Entity, requests: &[(&Self::Params, DirtyState)],
 	) -> SmallVec<[(ParamId, Option<(Self::Output, DirtyState)>); 1]> {
 		if requests.is_empty() { return SmallVec::new(); }
-		let (mut slot_data, mut requester, _) = access.get_mut(slot).expect("query slot missing");
+		let (mut slot_data, mut requester, _) = access.1.get_mut(slot).expect("query slot missing");
 		let slot_data = &mut *slot_data;
 
 		let mut miss_reqs: SmallVec<[streaming_api::StorageRequestArgs<'_, DT>; 8]> = SmallVec::new();
@@ -168,7 +200,7 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 		if releases.is_empty() {
 			return;
 		}
-		let (mut slot_data, mut requester, _) = access.get_mut(slot).expect("query slot missing");
+		let (mut slot_data, mut requester, _) = access.1.get_mut(slot).expect("query slot missing");
 		let slot_data = &mut *slot_data;
 		let mut cancels: SmallVec<[streaming_api::CancelArgs; 8]> = SmallVec::new();
 		for &(param_id, allowed_tick) in releases {
@@ -197,23 +229,23 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 
 	fn drain_dirtied(access: &mut SystemParamItem<'_, '_, Self::Access>, slot: Entity, out: &mut FxHashMap<ParamId, DirtiedTick>) {
 		out.clear();
-		let (mut slot_data, _, mut replies) = access.get_mut(slot).expect("query slot missing");
+		let (mut slot_data, _, mut replies) = access.1.get_mut(slot).expect("query slot missing");
 		let slot_data = &mut *slot_data;
 		for dirty in replies.dirtied.drain(..) {
 			if let Some(streams) = slot_data.in_flight_by_param.get(dirty.param_id) {
 				for &stream_id in streams {
 					if let Some(gathering) = slot_data.in_flight.get_mut(&stream_id) {
-						gathering.min_dirty = gathering.min_dirty.min(DirtyState::Dirty(dirty.dirtied_tick));
+						gathering.min_dirty = gathering.min_dirty.min(DirtyState::Dirty(access.0.dirtied_tick()));
 					}
 				}
 			}
-			record_dirtied(out, &dirty.param_id, dirty.dirtied_tick);
+			record_dirtied(out, &dirty.param_id, access.0.dirtied_tick());
 		}
 	}
 
 	fn drain_completed(access: &mut SystemParamItem<'_, '_, Self::Access>, slot: Entity, out: &mut CompletedBatch<ParamId, Self::Output>) {
 		out.clear();
-		let (mut slot_data, mut requester, mut replies) = access.get_mut(slot).expect("query slot missing");
+		let (mut slot_data, mut requester, mut replies) = access.1.get_mut(slot).expect("query slot missing");
 		let slot_data = &mut *slot_data;
 		for push in replies.pushes.drain(..) {
 			let Some(gathering) = slot_data.in_flight.get_mut(&push.stream_id) else { continue };

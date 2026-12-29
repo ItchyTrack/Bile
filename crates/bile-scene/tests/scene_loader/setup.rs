@@ -89,10 +89,10 @@ pub fn app() -> App {
 	app.init_resource::<GivenBack>().add_systems(
 		BileDataSchedule,
 		(
-			(receive_taken, dirty_test_data).chain().in_set(BileDataSystemSet::PropagateDirty),
-			take_back.in_set(BileDataSystemSet::TakeOwnership),
-			cancel_received.in_set(BileDataSystemSet::Cancel),
-			pass_test_data.in_set(BileDataSystemSet::PassData),
+			(receive_taken, dirty_test_data).chain().in_set(BileDataSystemSet::PropagateDirty).before(bile_data::setup::propagate_dirty),
+			take_back.after(BileDataSystemSet::PropagateDirty).before(BileDataSystemSet::Cancel),
+			cancel_received.in_set(BileDataSystemSet::Cancel).before(bile_data::setup::cancel),
+			pass_test_data.in_set(BileDataSystemSet::PassData).before(bile_data::setup::pass_data),
 		));
 	{
 		let mut allocator = app.world_mut().resource_mut::<SceneNodeAllocator>();

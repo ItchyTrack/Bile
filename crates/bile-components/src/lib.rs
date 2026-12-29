@@ -5,15 +5,21 @@ use bevy::{
 use bile_data::{
 	BileDataSchedule,
 	BileDataSystemSet,
+	CancelSchedule,
 	DataType,
 	DirtyState,
-	Exchange,
-	ExchangeSet,
 	ParamId,
+	PassDataSchedule,
+	PropagateDirtySchedule,
+	RequestSchedule,
 	cancel_range::CancelRange,
 	simple::{
+		CancelSet,
+		PassDataSet,
+		PropagateDirtySet,
+		RequestSet,
 		api::{CancelArgs, StorageRequestArgs},
-		storage::{Costs, Storage, StorageIo, has_input},
+		storage::{Costs, Inputs, Storage, StorageIo, has_cancels, has_dirty, has_passes, has_requests},
 	},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -146,9 +152,9 @@ fn read<DT: ComponentData>(holders: &Holders, components: &Query<&DT::Component>
 	components.get(entity).ok().cloned()
 }
 
-fn receive<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: StorageIo<DT>, components: Query<&DT::Component>) {
+fn dirty<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: StorageIo<DT>, components: Query<&DT::Component>) {
 	let ComponentStorage { core, moved, unsatisfied, .. } = &mut *storage;
-	core.receive(
+	core.receive_dirty(
 		&mut io,
 		|h| read::<DT>(h, &components),
 		None,
@@ -157,6 +163,24 @@ fn receive<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io:
 			unsatisfied.insert(id);
 		},
 	);
+}
+
+fn passes<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: StorageIo<DT>) {
+	let storage = &mut *storage;
+	storage.core.receive_passes(&mut io, |id| {
+		storage.moved.insert(id);
+		storage.unsatisfied.insert(id);
+	});
+}
+
+fn cancels<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: StorageIo<DT>, inputs: Inputs<DT>) {
+	storage.core.receive_cancels(&mut io, inputs);
+}
+
+fn requests<DT: ComponentData>(
+	mut storage: ResMut<ComponentStorage<DT>>, mut io: StorageIo<DT>, inputs: Inputs<DT>, components: Query<&DT::Component>,
+) {
+	storage.core.receive_requests(&mut io, inputs, |h| read::<DT>(h, &components));
 }
 
 fn dispatch<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: StorageIo<DT>, components: Query<&DT::Component>) {
@@ -274,6 +298,10 @@ fn update_components<DT: ComponentData>(
 
 // ============================ Registering ============================
 
+/// World writes for component-backed data, before systems that index those components.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StoreComponents;
+
 pub trait AddComponentData {
 	/// Keeps `DT` in the component storage, so entities can want it as a component. Its nodes are simple nodes.
 	fn add_component_data<DT: ComponentData>(&mut self) -> &mut Self;
@@ -284,6 +312,7 @@ impl AddComponentData for App {
 		let component = self.world_mut().register_component::<DT::Component>();
 		let want = self.world_mut().register_component::<Want<DT>>();
 		self.world_mut().get_resource_or_init::<ComponentDataRegistry>().wants_by_component.entry(component).or_default().push((want, unwant::<DT>));
+		bile_data::simple::configure::<DT>(self);
 		self.insert_resource(ComponentStorage::<DT> {
 			entity: Entity::PLACEHOLDER,
 			core: default(),
@@ -295,21 +324,34 @@ impl AddComponentData for App {
 		self.world_mut().resource_mut::<ComponentStorage<DT>>().entity = entity;
 		self.add_message::<ComponentResolved>()
 			.init_resource::<Costs<DT>>()
+			.add_systems(PropagateDirtySchedule, dirty::<DT>.in_set(PropagateDirtySet::<DT>::Storage).run_if(has_dirty::<DT>))
+			.add_systems(CancelSchedule, cancels::<DT>.in_set(CancelSet::<DT>::Storage).run_if(has_cancels::<DT>))
 			.add_systems(
-				Exchange,
+				RequestSchedule,
 				(
-					receive::<DT>.in_set(ExchangeSet::Receive).run_if(has_input::<DT>),
-					dispatch::<DT>.in_set(ExchangeSet::Dispatch).run_if(Costs::<DT>::pending),
+					requests::<DT>.in_set(RequestSet::<DT>::Receive).run_if(has_requests::<DT>),
+					dispatch::<DT>.in_set(RequestSet::<DT>::Dispatch).run_if(Costs::<DT>::pending),
 				),
 			)
+			.add_systems(PassDataSchedule, passes::<DT>.in_set(PassDataSet::<DT>::Storage).run_if(has_passes::<DT>))
 			.add_observer(want_added::<DT>)
 			.add_observer(unwant_removed::<DT>)
 			.add_systems(
 				BileDataSchedule,
 				(
-					cancel_unwanted::<DT>.in_set(BileDataSystemSet::Cancel).run_if(|storage: Res<ComponentStorage<DT>>| !storage.released.is_empty()),
-					request_wanted::<DT>.in_set(BileDataSystemSet::Request).run_if(|storage: Res<ComponentStorage<DT>>| !storage.unsatisfied.is_empty()),
-					update_components::<DT>.in_set(BileDataSystemSet::Store).run_if(|storage: Res<ComponentStorage<DT>>| !storage.moved.is_empty()),
+					cancel_unwanted::<DT>
+						.in_set(BileDataSystemSet::Cancel)
+						.before(bile_data::setup::cancel)
+						.run_if(|storage: Res<ComponentStorage<DT>>| !storage.released.is_empty()),
+					request_wanted::<DT>
+						.in_set(BileDataSystemSet::Request)
+						.before(bile_data::setup::request)
+						.run_if(|storage: Res<ComponentStorage<DT>>| !storage.unsatisfied.is_empty()),
+					update_components::<DT>
+						.in_set(StoreComponents)
+						.after(BileDataSystemSet::PassData)
+						.before(BileDataSystemSet::UpdateStateTick)
+						.run_if(|storage: Res<ComponentStorage<DT>>| !storage.moved.is_empty()),
 				),
 			)
 	}

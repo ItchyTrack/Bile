@@ -42,12 +42,23 @@ impl Plugin for SceneryPlugin {
 			.add_systems(Startup, (add_materials, spawn_loader))
 			.add_systems(Update, (follow_camera, edit_scenery, draw_unloaded_nodes))
 			.add_systems(PostUpdate, add_scenery_materials)
-			.add_systems(BileDataSchedule, (
-				(want_meshes, dirty_lists, dirty_rocks).in_set(BileDataSystemSet::PropagateDirty),
-				cancel_ground.in_set(BileDataSystemSet::Cancel),
-				restart_stale_ground.in_set(BileDataSystemSet::Request),
-				(pass_lists, pass_children_lists, pass_nodes).in_set(BileDataSystemSet::PassData),
-			));
+			.add_systems(
+				bile_data::PropagateDirtySchedule,
+				(ScenerySource::dirty_data, dirty_rocks)
+					.chain()
+					.after(bile_data::simple::PropagateDirtySet::<crate::heightmap::Heightmap>::Storage)
+					.before(bile_data::simple::PropagateDirtySet::<crate::heightmap::Heightmap>::Notify)
+					.before(bile_data::simple::PropagateDirtySet::<bile_scene::SceneNodeData>::Storage),
+			)
+			.add_systems(
+				BileDataSchedule,
+				(
+					(want_meshes, dirty_lists).in_set(BileDataSystemSet::PropagateDirty).before(bile_data::setup::propagate_dirty),
+					cancel_ground.in_set(BileDataSystemSet::Cancel).before(bile_data::setup::cancel),
+					restart_stale_ground.in_set(BileDataSystemSet::Request).before(bile_data::setup::request),
+					(pass_lists, pass_children_lists, pass_nodes).in_set(BileDataSystemSet::PassData).before(bile_data::setup::pass_data),
+				),
+			);
 		let source = app.world_mut().spawn(Name::new("ScenerySource")).id();
 		app.world_mut().entity_mut(source).insert(ScenerySource::new(source));
 	}

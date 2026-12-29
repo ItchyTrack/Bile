@@ -23,9 +23,11 @@ use crate::{
 	BileDataSystemSet,
 	DataType,
 	DirtyState,
-	Exchange,
-	ExchangeSet,
+	DirtyWork,
 	ParamId,
+	PropagateDirtySchedule,
+	RequestSchedule,
+	async_compute::{Propagate, SlotActivity},
 	cancel_range::CancelRange,
 	id::{EntryId, IdAllocator, IdMap},
 	setup::DirtiedTick,
@@ -389,7 +391,7 @@ struct SimplePropagateScratch<Q: NodeQuery> {
 	slot_batches: Vec<Vec<Entity>>,
 	dirtied_per_node: Vec<Q::Dirtied>,
 	affected: FxHashMap<EntryId, (Option<DirtiedTick>, Option<DirtiedTick>)>,
-	to_mark_dirty: Vec<(Entity, ParamId, DirtiedTick)>,
+	to_mark_dirty: Vec<(Entity, ParamId)>,
 }
 
 impl<Q: NodeQuery> Default for SimplePropagateScratch<Q> {
@@ -404,6 +406,7 @@ impl<Q: NodeQuery> Default for SimplePropagateScratch<Q> {
 }
 
 fn propagate_dirty<DT, Q, Map, Func, Marker>(
+	work: Res<DirtyWork>,
 	mut params: ParamSet<(
 		Query<(Entity, &mut SimpleAsyncNode<DT, Q, Map, Func, Marker>)>,
 		Q::Access,
@@ -473,17 +476,18 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 				if let Some(dirty) = dirty && !entry.any_waiting_satisfied(dirty) {
 					queue_evaluate(entry_id, entry, &mut node.to_evaluate);
 				}
-				if let Some(tick) = delivered_tick && entry.used.is_some() {
-					to_mark_dirty.push((entity, entry.param_id, tick));
+				if delivered_tick.is_some() && entry.used.is_some() {
+					to_mark_dirty.push((entity, entry.param_id));
 				}
 			}
 		}
 	}
 
 	if !to_mark_dirty.is_empty() {
+		work.propagate_again();
 		let mut dirtier = params.p2();
-		for (entity, param_id, dirtied_tick) in to_mark_dirty.drain(..) {
-			dirtier.get_mut(entity).unwrap().dirtied.push(simple_api::DirtyDataArgs { param_id, dirtied_tick, diff: None });
+		for (entity, param_id) in to_mark_dirty.drain(..) {
+			dirtier.get_mut(entity).unwrap().dirtied.push(simple_api::DirtyDataArgs { param_id, diff: None });
 		}
 	}
 }
@@ -549,8 +553,7 @@ impl<DT: DataType, Q: NodeQuery> Default for SimpleUpdateScratch<DT, Q> {
 }
 
 fn update_requests<DT, Q, Map, Func, Marker>(
-	pending: Res<crate::Pending>, mut params: ParamSet<(Query<&mut SimpleAsyncNode<DT, Q, Map, Func, Marker>>, Q::Access)>,
-	mut scratch: Local<SimpleUpdateScratch<DT, Q>>,
+	mut params: ParamSet<(Query<&mut SimpleAsyncNode<DT, Q, Map, Func, Marker>>, Q::Access)>, mut scratch: Local<SimpleUpdateScratch<DT, Q>>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -558,8 +561,6 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	// Starting or releasing a run can queue upstream requests and cancels.
-	pending.wake();
 	let SimpleUpdateScratch {
 		slot_batches,
 		initial_to_release,
@@ -1062,29 +1063,48 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 		));
 		register_node_once::<SimpleAsyncNode<DT, Q, Map, Func, Marker>>(app, |app| {
 			app.add_systems(
-				Exchange,
+				crate::CancelSchedule,
+				handle::<DT, Q, Map, Func, Marker>.in_set(crate::simple::CancelSet::<DT>::Handle).run_if(
+					|nodes: Query<&simple_api::Fulfiller<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>| {
+						nodes.iter().any(|n| !n.cancels.is_empty())
+					},
+				),
+			);
+			app.add_systems(
+				RequestSchedule,
 				(
-					cost::<DT, Q, Map, Func, Marker>.in_set(ExchangeSet::Cost).run_if(crate::simple::storage::Costs::<DT>::pending),
-					handle::<DT, Q, Map, Func, Marker>.in_set(ExchangeSet::Handle).run_if(
+					cost::<DT, Q, Map, Func, Marker>
+						.in_set(crate::simple::RequestSet::<DT>::Cost)
+						.run_if(crate::simple::storage::Costs::<DT>::pending),
+					handle::<DT, Q, Map, Func, Marker>.in_set(crate::simple::RequestSet::<DT>::Handle).run_if(
 						|nodes: Query<&simple_api::Fulfiller<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>| {
-							nodes.iter().any(|n| !n.requests.is_empty() || !n.cancels.is_empty())
+							nodes.iter().any(|n| !n.requests.is_empty())
 						},
 					),
-					propagate_dirty::<DT, Q, Map, Func, Marker>
-						.in_set(ExchangeSet::Propagate)
-						.run_if(|pending: Res<crate::Pending>| Q::SLOT_COUNT > 0 && pending.active()),
-					(update_requests::<DT, Q, Map, Func, Marker>, spawn_ready_tasks::<DT, Q, Map, Func, Marker>)
-						.chain()
-						.in_set(ExchangeSet::Compute)
-						.run_if(|nodes: Query<&SimpleAsyncNode<DT, Q, Map, Func, Marker>>, pending: Res<crate::Pending>| {
-							(Q::SLOT_COUNT > 0 && pending.active()) || nodes.iter().any(|node| node.needs_update())
-						}),
+				),
+			);
+			app.add_systems(
+				PropagateDirtySchedule,
+				propagate_dirty::<DT, Q, Map, Func, Marker>.in_set(Propagate).run_if(
+					|nodes: Query<&SimpleAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
+						nodes.iter().any(|node| node.slots.iter().any(|&id| slots.get(id).is_ok_and(|s| s.dirty)))
+					},
 				),
 			);
 			app.add_systems(
 				BileDataSchedule,
+				(update_requests::<DT, Q, Map, Func, Marker>, spawn_ready_tasks::<DT, Q, Map, Func, Marker>)
+					.chain()
+					.after(BileDataSystemSet::Request)
+					.before(BileDataSystemSet::PassData)
+					.run_if(|nodes: Query<&SimpleAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
+						nodes.iter().any(|node| node.needs_update() || node.slots.iter().any(|&id| slots.get(id).is_ok_and(|s| s.completed)))
+					}),
+			);
+			app.add_systems(
+				crate::PassDataSchedule,
 				pass_outputs::<DT, Q, Map, Func, Marker>
-					.in_set(BileDataSystemSet::PassData)
+					.in_set(crate::simple::PassDataSet::<DT>::Produce)
 					.run_if(|nodes: Query<&SimpleAsyncNode<DT, Q, Map, Func, Marker>>| nodes.iter().any(|node| node.has_output())),
 			);
 		});

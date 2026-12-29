@@ -1,6 +1,6 @@
 //! Gather fans each request out to every producer and finishes once all of them have finished.
-use super::{api::*, storage::Costs};
-use crate::{DataType, DirtyState, Exchange, ExchangeSet, ParamId, Pending};
+use super::{CancelSet, PassDataSet, PropagateDirtySet, RequestSet, api::*, storage::Costs};
+use crate::{CancelSchedule, DataType, DirtyState, ParamId, PassDataSchedule, PropagateDirtySchedule, RequestSchedule, setup::data_set};
 use bevy::prelude::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -27,61 +27,87 @@ struct Stream {
 #[derive(Resource)]
 struct Gather<DT: DataType> {
 	streams: FxHashMap<StreamId, Stream>,
+	by_param: FxHashMap<ParamId, SmallVec<[StreamId; 1]>>,
 	marker: std::marker::PhantomData<fn() -> DT>,
 }
 
 impl<DT: DataType> Default for Gather<DT> {
-	fn default() -> Self { Self { streams: default(), marker: default() } }
+	fn default() -> Self { Self { streams: default(), by_param: default(), marker: default() } }
 }
+
+data_set!(GatherRequestSet { Distribute, Handle });
+data_set!(GatherCancelSet { Distribute, Handle });
+data_set!(GatherPassDataSet { Produce, Collect });
+data_set!(GatherPropagateDirtySet { Produce, Collect });
 
 fn cost<DT: DataType>(costs: Res<Costs<DT>>, mut gather: Single<&mut Fulfiller<DT>, With<Gather<DT>>>) {
 	gather.costs.resize(costs.requests.len(), Some(1.0));
 }
 
-fn distribute<DT: DataType>(
-	gather: Single<(&mut Gather<DT>, &mut Fulfiller<DT>)>, mut producers: Query<(Entity, &mut Producer<DT>)>, pending: Res<Pending>,
-) {
+fn distribute<DT: DataType>(gather: Single<(&mut Gather<DT>, &mut Fulfiller<DT>)>, mut producers: Query<(Entity, &mut Producer<DT>)>) {
 	let (mut gather, mut node) = gather.into_inner();
 	let node = &mut *node;
-	for &CancelArgs { param_id, range } in &node.cancels {
-		gather.streams.retain(|_, stream| stream.param_id != param_id || !range.contains(stream.tick));
+	let remaining: SmallVec<[_; 4]> = producers.iter().map(|(entity, _)| entity).collect();
+	let Some((&last, others)) = remaining.split_last() else {
+		node.finishes.extend(node.requests.drain(..).map(|request| request.stream_id));
+		return;
+	};
+	for request in &node.requests {
+		gather.by_param.entry(request.param_id).or_default().push(request.stream_id);
+		gather.streams.insert(request.stream_id, Stream { param_id: request.param_id, tick: request.allowed_tick, remaining: remaining.clone() });
 	}
-	let mut remaining = SmallVec::new();
-	for (entity, mut producer) in &mut producers {
-		remaining.push(entity);
-		producer.cancels.extend_from_slice(&node.cancels);
-		producer.requests.extend_from_slice(&node.requests);
+	for &entity in others {
+		producers.get_mut(entity).unwrap().1.requests.extend_from_slice(&node.requests);
 	}
-	node.cancels.clear();
-	for request in node.requests.drain(..) {
-		if remaining.is_empty() {
-			node.finishes.push(request.stream_id);
-			pending.wake();
-		} else {
-			gather.streams.insert(request.stream_id, Stream { param_id: request.param_id, tick: request.allowed_tick, remaining: remaining.clone() });
-		}
-	}
+	producers.get_mut(last).unwrap().1.requests.append(&mut node.requests);
 }
 
-fn collect<DT: DataType>(
-	gather: Single<(&mut Gather<DT>, &mut Fulfiller<DT>)>, mut producers: Query<(Entity, &mut Producer<DT>)>, pending: Res<Pending>,
-) {
+fn collect<DT: DataType>(gather: Single<(&mut Gather<DT>, &mut Fulfiller<DT>)>, mut producers: Query<(Entity, &mut Producer<DT>)>) {
 	let (mut gather, mut node) = gather.into_inner();
 	for (entity, mut producer) in &mut producers {
-		node.dirtied.append(&mut producer.dirtied);
 		node.pushes
 			.extend(producer.pushes.drain(..).filter(|push| gather.streams.get(&push.stream_id).is_some_and(|s| s.remaining.contains(&entity))));
 		for id in producer.finishes.drain(..) {
 			let Some(stream) = gather.streams.get_mut(&id) else { continue };
 			stream.remaining.retain(|source| *source != entity);
 			if stream.remaining.is_empty() {
+				let param_id = stream.param_id;
 				gather.streams.remove(&id);
+				let ids = gather.by_param.get_mut(&param_id).unwrap();
+				ids.retain(|other| *other != id);
+				if ids.is_empty() {
+					gather.by_param.remove(&param_id);
+				}
 				node.finishes.push(id);
 			}
 		}
 	}
-	if node.has_output() {
-		pending.wake();
+}
+
+fn cancel<DT: DataType>(gather: Single<(&mut Gather<DT>, &mut Fulfiller<DT>)>, mut producers: Query<&mut Producer<DT>>) {
+	let (mut gather, mut node) = gather.into_inner();
+	for mut producer in &mut producers {
+		producer.cancels.extend_from_slice(&node.cancels);
+	}
+	let gather = &mut *gather;
+	for CancelArgs { param_id, range } in node.cancels.drain(..) {
+		let Some(ids) = gather.by_param.get_mut(&param_id) else { continue };
+		ids.retain(|id| {
+			if !range.contains(gather.streams[id].tick) {
+				return true;
+			}
+			gather.streams.remove(id);
+			false
+		});
+		if ids.is_empty() {
+			gather.by_param.remove(&param_id);
+		}
+	}
+}
+
+fn dirty<DT: DataType>(mut node: Single<&mut Fulfiller<DT>, With<Gather<DT>>>, mut producers: Query<&mut Producer<DT>>) {
+	for mut producer in &mut producers {
+		node.dirtied.append(&mut producer.dirtied);
 	}
 }
 
@@ -97,18 +123,43 @@ impl BileRegisterGather for App {
 		self.init_resource::<Gather<DT>>();
 		let entity = self.world().resource_entity::<Gather<DT>>().unwrap();
 		self.world_mut().entity_mut(entity).insert(Fulfiller::<DT>::default());
-		self.add_systems(
-			Exchange,
+		self.configure_sets(
+			RequestSchedule,
+			(GatherRequestSet::<DT>::Distribute, GatherRequestSet::<DT>::Handle).chain().in_set(RequestSet::<DT>::Handle),
+		)
+		.configure_sets(CancelSchedule, (GatherCancelSet::<DT>::Distribute, GatherCancelSet::<DT>::Handle).chain().in_set(CancelSet::<DT>::Handle))
+		.configure_sets(
+			PassDataSchedule,
+			(GatherPassDataSet::<DT>::Produce, GatherPassDataSet::<DT>::Collect).chain().in_set(PassDataSet::<DT>::Produce),
+		)
+		.configure_sets(
+			PropagateDirtySchedule,
+			(GatherPropagateDirtySet::<DT>::Produce, GatherPropagateDirtySet::<DT>::Collect).chain().before(PropagateDirtySet::<DT>::Storage),
+		)
+		.add_systems(
+			RequestSchedule,
 			(
-				cost::<DT>.in_set(ExchangeSet::Cost).run_if(Costs::<DT>::pending),
+				cost::<DT>.in_set(RequestSet::<DT>::Cost).run_if(Costs::<DT>::pending),
 				distribute::<DT>
-					.after(ExchangeSet::Dispatch)
-					.before(ExchangeSet::Handle)
-					.run_if(|node: Single<&Fulfiller<DT>, With<Gather<DT>>>| !node.requests.is_empty() || !node.cancels.is_empty()),
-				collect::<DT>.in_set(ExchangeSet::Transfer).run_if(|nodes: Query<&Producer<DT>>| {
-					nodes.iter().any(|n| !n.dirtied.is_empty() || !n.pushes.is_empty() || !n.finishes.is_empty())
-				}),
+					.in_set(GatherRequestSet::<DT>::Distribute)
+					.run_if(|node: Single<&Fulfiller<DT>, With<Gather<DT>>>| !node.requests.is_empty()),
 			),
+		)
+		.add_systems(
+			CancelSchedule,
+			cancel::<DT>.in_set(GatherCancelSet::<DT>::Distribute).run_if(|node: Single<&Fulfiller<DT>, With<Gather<DT>>>| !node.cancels.is_empty()),
+		)
+		.add_systems(
+			PropagateDirtySchedule,
+			dirty::<DT>
+				.in_set(GatherPropagateDirtySet::<DT>::Collect)
+				.run_if(|nodes: Query<&Producer<DT>>| nodes.iter().any(|n| !n.dirtied.is_empty())),
+		)
+		.add_systems(
+			PassDataSchedule,
+			collect::<DT>
+				.in_set(GatherPassDataSet::<DT>::Collect)
+				.run_if(|nodes: Query<&Producer<DT>>| nodes.iter().any(|n| !n.pushes.is_empty() || !n.finishes.is_empty())),
 		)
 	}
 }

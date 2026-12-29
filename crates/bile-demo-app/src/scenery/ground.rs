@@ -5,8 +5,8 @@ use bile_data::{
 	DirtyState,
 	IdMap,
 	ParamId,
+	StateTick,
 	cancel_range::CancelRange,
-	setup::DirtiedTick,
 	simple::api::{self as simple_api, Requester},
 };
 use bile_tiles::TileKey;
@@ -22,7 +22,7 @@ use crate::heightmap::{Heightmap, Heights};
 pub(super) struct RockGround {
 	tiles: HashMap<TileKey, GroundTile>,
 	by_param: IdMap<ParamId, TileKey>,
-	pub dirtied: HashMap<TileKey, DirtiedTick>, // the dirtied tiles with their first dirtied tick, until dirty_rocks dirties the rocks on them
+	pub dirtied: HashSet<TileKey>,
 }
 
 struct GroundTile {
@@ -39,8 +39,6 @@ impl ScenerySource {
 			self.fail(&replies.failed);
 		}
 		replies.failed.clear();
-		self.dirty_data(&replies.dirtied);
-		replies.dirtied.clear();
 	}
 
 	fn pass_data(&mut self, passed: &[simple_api::PassDataArgs<Heightmap>]) {
@@ -51,14 +49,18 @@ impl ScenerySource {
 		}
 	}
 
-	fn dirty_data(&mut self, dirtied: &[simple_api::DirtyDataArgs<Heightmap>]) {
-		for &simple_api::DirtyDataArgs { param_id, dirtied_tick, .. } in dirtied {
-			let RockGround { tiles, by_param, dirtied } = &mut self.ground;
+	pub(super) fn dirty_data(
+		mut source: Single<&mut Self>, mut replies: Single<&mut simple_api::Replies<Heightmap>, With<Self>>, tick: Res<StateTick>,
+	) {
+		let dirtied_tick = tick.dirtied_tick();
+		let dirtied = replies.dirtied.drain(..);
+		for simple_api::DirtyDataArgs { param_id, .. } in dirtied {
+			let RockGround { tiles, by_param, dirtied } = &mut source.ground;
 			let Some(&tile_key) = by_param.get(param_id) else { continue };
 			let Some(tile) = tiles.get_mut(&tile_key) else { continue };
 			tile.requested = None; // the requested heights can be older than this, so they do not count anymore
 			if let Some((_, dirty_state)) = &mut tile.heights { *dirty_state = (*dirty_state).min(DirtyState::Dirty(dirtied_tick)); }
-			dirtied.entry(tile_key).and_modify(|tick| *tick = dirtied_tick.min(*tick)).or_insert(dirtied_tick);
+			dirtied.insert(tile_key);
 		}
 	}
 

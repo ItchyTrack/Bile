@@ -212,14 +212,13 @@ fn list_diffs(param_id: ParamId, listed: &HashSet<SceneNodeId>, found: &HashSet<
 }
 
 pub fn dirty_test_data(
-	tick: Res<StateTick>, mut source: Single<&mut TestSource>, mut lists: Single<&mut gather::Producer<SceneNodesData>, With<TestSource>>,
+	mut source: Single<&mut TestSource>, mut lists: Single<&mut gather::Producer<SceneNodesData>, With<TestSource>>,
 	mut children: Single<&mut streaming_api::Fulfiller<SceneChildrenData>, With<TestSource>>,
 	mut nodes: Single<&mut simple_api::Fulfiller<SceneNodeData>, With<TestSource>>,
 ) {
-	let dirtied_tick = tick.dirtied_tick();
 	for (id, diff) in std::mem::take(&mut source.diffs) {
 		let Some(param_id) = source.readers.get(&id).and_then(|reader| reader.param_id) else { continue };
-		nodes.dirtied.push(simple_api::DirtyDataArgs { param_id, dirtied_tick, diff });
+		nodes.dirtied.push(simple_api::DirtyDataArgs { param_id, diff });
 	}
 
 	let mut diffs = Vec::new();
@@ -234,7 +233,7 @@ pub fn dirty_test_data(
 		list.listed = Some(found);
 		source.lists.insert(param_id, list);
 	}
-	lists.dirtied.extend(diffs.iter().map(|&(param_id, ref diff)| streaming_api::DirtyDataArgs { param_id, dirtied_tick, diff: *diff }));
+	lists.dirtied.extend(diffs.iter().map(|&(param_id, ref diff)| streaming_api::DirtyDataArgs { param_id, diff: *diff }));
 
 	let mut diffs = Vec::new();
 	for (param_id, mut list) in std::mem::take(&mut source.children_lists) {
@@ -245,7 +244,7 @@ pub fn dirty_test_data(
 		}
 		source.children_lists.insert(param_id, list);
 	}
-	children.dirtied.extend(diffs.iter().map(|&(param_id, ref diff)| streaming_api::DirtyDataArgs { param_id, dirtied_tick, diff: *diff }));
+	children.dirtied.extend(diffs.iter().map(|&(param_id, ref diff)| streaming_api::DirtyDataArgs { param_id, diff: *diff }));
 }
 
 pub fn pass_test_data(
@@ -330,12 +329,12 @@ pub fn cancel_received(mut params: ParamSet<(Single<(Entity, &mut TestSource)>, 
 impl TestSource {
 	pub(super) fn register(app: &mut App) {
 		app.register_required_components::<TestSource, simple_api::Requests<SceneNodeData>>();
-		register_scene_source::<Self, _, _, _>(app, Self::cost, Self::handle, Self::transfer);
+		register_scene_source::<Self, _, _, _, _>(app, Self::cost, Self::cancel, Self::handle, Self::transfer);
 	}
 
 	fn cost(mut costs: SceneCosts<Self>) { costs.bid(Self::has); }
 
-	fn handle(
+	fn cancel(
 		sources: Query<(
 			&mut Self,
 			&mut gather::Producer<SceneNodesData>,
@@ -346,24 +345,34 @@ impl TestSource {
 		for (mut source, mut lists, mut children, mut nodes) in sources {
 			source.cancel_lists(&lists.cancels);
 			lists.cancels.clear();
+			source.cancel_children(&children.cancels);
+			children.cancels.clear();
+			source.cancel_nodes(&nodes.cancels);
+			nodes.cancels.clear();
+		}
+	}
+
+	fn handle(
+		sources: Query<(
+			&mut Self,
+			&mut gather::Producer<SceneNodesData>,
+			&mut streaming_api::Fulfiller<SceneChildrenData>,
+			&mut simple_api::Fulfiller<SceneNodeData>,
+		)>,
+	) {
+		for (mut source, mut lists, mut children, mut nodes) in sources {
 			if !lists.requests.is_empty() {
 				source.request_lists(&lists.requests);
 				lists.requests.clear();
 			}
-			source.cancel_children(&children.cancels);
-			children.cancels.clear();
 			source.request_children(&mut children.requests);
-			source.cancel_nodes(&nodes.cancels);
-			nodes.cancels.clear();
 			source.request_nodes(&mut nodes.requests);
 		}
 	}
 
-	fn transfer(
-		sources: Query<(&mut Self, &mut Transfers<SceneNodeData>, &mut simple_api::Fulfiller<SceneNodeData>)>, pending: Res<bile_data::Pending>,
-	) {
+	fn transfer(sources: Query<(&mut Self, &mut Transfers<SceneNodeData>, &mut simple_api::Fulfiller<SceneNodeData>)>) {
 		for (mut source, mut changes, mut output) in sources {
-			changes.apply(&mut output, &pending, |lost, tick| source.lose_ownership(lost, tick));
+			changes.apply(&mut output, |lost, tick| source.lose_ownership(lost, tick));
 		}
 	}
 }

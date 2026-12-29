@@ -121,49 +121,51 @@ pub struct BileDataSchedule;
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BileDataSystemSet {
 	PropagateDirty,
-	TakeOwnership,
 	Cancel,
 	Request,
 	PassData,
-	Store, // Storages move the data to where it is kept
 	UpdateStateTick,
 }
 
-/// Systems that exchange queued work run until every storage is idle.
-/// Tasks that are still computing do not keep a tick open.
+/// Each stage has its own schedule. The API for a data type orders its
+/// storage and nodes within that schedule, independently of other types.
 #[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Exchange;
-
-#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ExchangeSet {
-	Receive,
-	Cost,
-	Dispatch,
-	Handle,
-	Transfer,
-	Propagate,
-	Compute,
-}
+pub struct PropagateDirtySchedule;
+#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CancelSchedule;
+#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RequestSchedule;
+#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PassDataSchedule;
 
 #[derive(Resource, Default)]
-pub struct Pending(AtomicBool);
+pub struct DirtyWork(AtomicBool);
 
-impl Pending {
-	pub(crate) fn active(&self) -> bool { self.0.load(Ordering::Relaxed) }
-
-	/// Run another round after all systems in this round have finished.
-	pub fn wake(&self) { self.0.store(true, Ordering::Relaxed); }
+impl DirtyWork {
+	/// A downstream node emitted another invalidation after storage ran.
+	pub fn propagate_again(&self) { self.0.store(true, Ordering::Relaxed); }
 }
 
-/// Flush the columns without advancing the state tick.
-pub fn flush(world: &mut World) {
+pub fn propagate_dirty(world: &mut World) {
 	loop {
-		let _zone = tracy_client::span!("bile_data::exchange");
-		world.run_schedule(Exchange);
-		if !world.resource::<Pending>().0.swap(false, Ordering::Relaxed) {
+		let _zone = tracy_client::span!("bile_data::propagate_dirty");
+		world.run_schedule(PropagateDirtySchedule);
+		if !world.resource::<DirtyWork>().0.swap(false, Ordering::Relaxed) {
 			break;
 		}
 	}
+}
+
+pub fn cancel(world: &mut World) { world.run_schedule(CancelSchedule); }
+pub fn request(world: &mut World) { world.run_schedule(RequestSchedule); }
+pub fn pass_data(world: &mut World) { world.run_schedule(PassDataSchedule); }
+
+/// Process pending columns once without running application systems or advancing the clock.
+pub fn flush(world: &mut World) {
+	propagate_dirty(world);
+	cancel(world);
+	request(world);
+	pass_data(world);
 }
 
 pub struct BileDataDefaultPlugin;
@@ -171,25 +173,51 @@ pub struct BileDataDefaultPlugin;
 impl Plugin for BileDataDefaultPlugin {
 	fn build(&self, app: &mut App) {
 		use BileDataSystemSet::*;
-		use ExchangeSet::*;
 		app.init_resource::<StateTick>()
-			.init_resource::<Pending>()
-			.init_schedule(Exchange)
-			.configure_sets(Exchange, (Receive, Cost, Dispatch, Handle, Transfer, Propagate, Compute).chain())
-			.init_schedule(BileDataSchedule)
-			.configure_sets(BileDataSchedule, (PropagateDirty, TakeOwnership, Cancel, Request, PassData, Store, UpdateStateTick).chain())
+			.init_resource::<DirtyWork>()
+			.init_schedule(PropagateDirtySchedule)
+			.init_schedule(CancelSchedule)
+			.init_schedule(RequestSchedule)
+			.init_schedule(PassDataSchedule)
+			.configure_sets(BileDataSchedule, (PropagateDirty, Cancel, Request, PassData, UpdateStateTick).chain())
 			.add_systems(
 				BileDataSchedule,
 				(
-					flush.before(PropagateDirty),
-					flush.after(PropagateDirty).before(TakeOwnership),
-					flush.after(TakeOwnership).before(Cancel),
-					flush.after(Cancel).before(Request),
-					flush.after(Request).before(PassData),
-					flush.after(PassData).before(Store),
+					propagate_dirty.in_set(PropagateDirty),
+					cancel.in_set(Cancel),
+					request.in_set(Request),
+					pass_data.in_set(PassData),
 					update_state_tick.in_set(UpdateStateTick),
 				),
 			);
 		app.world_mut().resource_mut::<MainScheduleOrder>().insert_after(Update, BileDataSchedule);
 	}
 }
+
+// Implement the label traits without requiring Clone, Eq, Hash or Debug on the data type.
+macro_rules! data_set {
+	($name:ident { $($variant:ident),+ }) => {
+		#[derive(bevy::prelude::SystemSet)]
+		pub enum $name<DT: crate::DataType> {
+			$($variant,)+
+			#[doc(hidden)]
+			_Marker(std::marker::PhantomData<fn() -> DT>, std::convert::Infallible),
+		}
+		impl<DT: crate::DataType> Copy for $name<DT> {}
+		impl<DT: crate::DataType> Clone for $name<DT> { fn clone(&self) -> Self { *self } }
+		impl<DT: crate::DataType> PartialEq for $name<DT> {
+			fn eq(&self, other: &Self) -> bool { std::mem::discriminant(self) == std::mem::discriminant(other) }
+		}
+		impl<DT: crate::DataType> Eq for $name<DT> {}
+		impl<DT: crate::DataType> std::hash::Hash for $name<DT> {
+			fn hash<H: std::hash::Hasher>(&self, state: &mut H) { std::mem::discriminant(self).hash(state); }
+		}
+		impl<DT: crate::DataType> std::fmt::Debug for $name<DT> {
+			fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				let variant = match *self { $(Self::$variant => stringify!($variant),)+ Self::_Marker(_, never) => match never {} };
+				write!(f, "{}::{}", std::any::type_name::<Self>(), variant)
+			}
+		}
+	};
+}
+pub(crate) use data_set;

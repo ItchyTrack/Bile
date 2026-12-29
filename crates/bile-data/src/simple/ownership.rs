@@ -13,14 +13,14 @@
 //! from the previous owner, then the storage dirties it once without a diff, so that it is requested from the new owner.
 
 use super::api::{FailArgs, Fulfiller};
-use crate::{DataType, ParamId, Pending, StateTick, setup::DirtiedTick};
+use crate::{DataType, ParamId, StateTick, setup::DirtiedTick};
 use bevy::{ecs::system::SystemParam, prelude::*};
 
 /// Requests for the previous owner are dispatched before ownership changes.
 /// The new owner cannot bid on its own handoff request.
 #[derive(Component)]
 pub struct Transfers<DT: DataType> {
-	pub taken: Vec<DT::Params>,
+	pub taken: rustc_hash::FxHashSet<DT::Params>,
 	pub lost: Vec<DT::Params>,
 	pub tick: Option<DirtiedTick>,
 }
@@ -31,15 +31,12 @@ impl<DT: DataType> Default for Transfers<DT> {
 
 impl<DT: DataType> Transfers<DT> {
 	/// Return any work the previous owner can no longer finish to storage for reassignment.
-	pub fn apply<I: IntoIterator<Item = ParamId>>(
-		&mut self, output: &mut Fulfiller<DT>, pending: &Pending, lose: impl FnOnce(&[DT::Params], DirtiedTick) -> I,
-	) {
+	pub fn apply<I: IntoIterator<Item = ParamId>>(&mut self, output: &mut Fulfiller<DT>, lose: impl FnOnce(&[DT::Params], DirtiedTick) -> I) {
 		self.taken.clear();
 		let Some(tick) = self.tick.take() else { return };
 		let lost = lose(&self.lost, tick);
 		self.lost.clear();
 		output.fails.extend(lost.into_iter().map(|param_id| FailArgs { param_id, oldest: Some(tick) }));
-		pending.wake();
 	}
 }
 
@@ -53,7 +50,7 @@ impl<DT: DataType> OwnershipTaker<'_, '_, DT> {
 	pub fn take(&mut self, owner: Entity, params: &[DT::Params]) {
 		for (entity, mut column) in &mut self.nodes {
 			if entity == owner {
-				column.taken.extend_from_slice(params);
+				column.taken.extend(params.iter().cloned());
 			} else {
 				column.lost.extend_from_slice(params);
 				column.tick = Some(self.tick.currently_clean_dirtied_tick());

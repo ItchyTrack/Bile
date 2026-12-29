@@ -165,9 +165,9 @@ impl<DT: DataType> DiffManager<DT> {
 		})
 	}
 
-	pub(super) fn start(&mut self, fulfiller: Entity, candidate: &mut CostArgs<DT>, data: DT::Data) -> DiffApplyArgs<DT> {
-		let CostArgs { param_id, allowed_tick, last_applied_tick, .. } = *candidate;
-		self.entries[param_id].in_flight.push(InFlight { fulfiller, wanted: allowed_tick, last_applied_tick, applied_len: candidate.diffs.len() });
-		DiffApplyArgs { param_id, params: candidate.params.clone(), data, diffs: std::mem::take(&mut candidate.diffs), last_applied_tick }
+	pub(super) fn start(&mut self, fulfiller: Entity, candidate: CostArgs<DT>, data: DT::Data) -> DiffApplyArgs<DT> {
+		let CostArgs { param_id, params, allowed_tick, last_applied_tick, diffs, .. } = candidate;
+		self.entries[param_id].in_flight.push(InFlight { fulfiller, wanted: allowed_tick, last_applied_tick, applied_len: diffs.len() });
+		DiffApplyArgs { param_id, params, data, diffs, last_applied_tick }
 	}
 }

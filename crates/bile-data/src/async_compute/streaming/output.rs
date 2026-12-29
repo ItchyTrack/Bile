@@ -23,9 +23,11 @@ use crate::{
 	BileDataSystemSet,
 	DataType,
 	DirtyState,
-	Exchange,
-	ExchangeSet,
+	DirtyWork,
 	ParamId,
+	PropagateDirtySchedule,
+	RequestSchedule,
+	async_compute::{Propagate, SlotActivity},
 	cancel_range::CancelRange,
 	id::{EntryId, IdAllocator, IdMap},
 	setup::DirtiedTick,
@@ -336,7 +338,7 @@ pub(crate) struct StreamPendingSpawn<DT: DataType, Q: NodeQuery> {
 pub(crate) struct StreamCore<DT: DataType, Q: NodeQuery, Map, Func> {
 	map: Map,
 	func: Option<Func>,
-	slots: Vec<Entity>,
+	pub(super) slots: Vec<Entity>,
 	pub(crate) events: Vec<StreamEvent<DT>>,
 	entry_ids: IdAllocator<EntryId>,
 	entries: IdMap<EntryId, StreamParamEntry<Q, DT>>,
@@ -446,7 +448,7 @@ pub(crate) struct StreamPropagateScratch<Q: NodeQuery> {
 	slot_batches: Vec<Vec<Entity>>,
 	dirtied_per_node: Vec<Q::Dirtied>,
 	affected: FxHashMap<EntryId, (Option<DirtiedTick>, Option<DirtiedTick>)>,
-	to_mark_dirty: Vec<(Entity, ParamId, DirtiedTick)>,
+	to_mark_dirty: Vec<(Entity, ParamId)>,
 }
 
 impl<Q: NodeQuery> Default for StreamPropagateScratch<Q> {
@@ -463,7 +465,7 @@ impl<Q: NodeQuery> Default for StreamPropagateScratch<Q> {
 pub(crate) fn stream_propagate_dirty<C, DT, Q, Map, Func, Dirtier>(
 	params: &mut ParamSet<(Query<(Entity, &mut C)>, Q::Access, Dirtier)>, scratch: &mut StreamPropagateScratch<Q>,
 	core_ref: impl Fn(&C) -> &StreamCore<DT, Q, Map, Func>, mut core_mut: impl FnMut(&mut C) -> &mut StreamCore<DT, Q, Map, Func>,
-	mut mark_dirty: impl FnMut(&mut bevy::ecs::system::SystemParamItem<'_, '_, Dirtier>, &[(Entity, ParamId, DirtiedTick)]),
+	mut mark_dirty: impl FnMut(&mut bevy::ecs::system::SystemParamItem<'_, '_, Dirtier>, &[(Entity, ParamId)]),
 ) where
 	C: Component<Mutability = Mutable>,
 	DT: DataType,
@@ -526,8 +528,8 @@ pub(crate) fn stream_propagate_dirty<C, DT, Q, Map, Func, Dirtier>(
 						queue_evaluate(entry_id, entry, &mut core.to_evaluate);
 					}
 				}
-				if let Some(tick) = delivered_tick && entry.stream.should_notify_dirty() {
-					to_mark_dirty.push((entity, entry.param_id, tick));
+				if delivered_tick.is_some() && entry.stream.should_notify_dirty() {
+					to_mark_dirty.push((entity, entry.param_id));
 				}
 			}
 		}
@@ -1132,6 +1134,7 @@ where
 }
 
 fn propagate_dirty<DT, Q, Map, Func, Marker>(
+	work: Res<DirtyWork>,
 	mut params: ParamSet<(
 		Query<(Entity, &mut StreamAsyncNode<DT, Q, Map, Func, Marker>)>,
 		Q::Access,
@@ -1151,16 +1154,16 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 		|node| &node.core,
 		|node| &mut node.core,
 		|dirtier, entries| {
-			for &(entity, param_id, dirtied_tick) in entries {
-				dirtier.get_mut(entity).unwrap().dirtied.push(streaming_api::DirtyDataArgs { param_id, dirtied_tick, diff: None });
+			work.propagate_again();
+			for &(entity, param_id) in entries {
+				dirtier.get_mut(entity).unwrap().dirtied.push(streaming_api::DirtyDataArgs { param_id, diff: None });
 			}
 		},
 	);
 }
 
 fn update_requests<DT, Q, Map, Func, Marker>(
-	pending: Res<crate::Pending>, mut params: ParamSet<(Query<&mut StreamAsyncNode<DT, Q, Map, Func, Marker>>, Q::Access)>,
-	mut scratch: Local<StreamUpdateScratch<DT, Q>>,
+	mut params: ParamSet<(Query<&mut StreamAsyncNode<DT, Q, Map, Func, Marker>>, Q::Access)>, mut scratch: Local<StreamUpdateScratch<DT, Q>>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -1168,8 +1171,6 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	// Starting or releasing a run can queue upstream requests and cancels.
-	pending.wake();
 	stream_update_requests(&mut params, &mut scratch, |node| &node.core, |node| &mut node.core);
 }
 
@@ -1233,29 +1234,50 @@ impl<DT: DataType> ComputeTarget for StreamTarget<DT> {
 		));
 		register_node_once::<StreamAsyncNode<DT, Q, Map, Func, Marker>>(app, |app| {
 			app.add_systems(
-				Exchange,
+				crate::CancelSchedule,
+				handle::<DT, Q, Map, Func, Marker>.in_set(crate::streaming::CancelSet::<DT>::Handle).run_if(
+					|nodes: Query<&streaming_api::Fulfiller<DT>, With<StreamAsyncNode<DT, Q, Map, Func, Marker>>>| {
+						nodes.iter().any(|n| !n.cancels.is_empty())
+					},
+				),
+			);
+			app.add_systems(
+				RequestSchedule,
 				(
-					cost::<DT, Q, Map, Func, Marker>.in_set(ExchangeSet::Cost).run_if(crate::streaming::storage::Costs::<DT>::pending),
-					handle::<DT, Q, Map, Func, Marker>.in_set(ExchangeSet::Handle).run_if(
+					cost::<DT, Q, Map, Func, Marker>
+						.in_set(crate::streaming::RequestSet::<DT>::Cost)
+						.run_if(crate::streaming::storage::Costs::<DT>::pending),
+					handle::<DT, Q, Map, Func, Marker>.in_set(crate::streaming::RequestSet::<DT>::Handle).run_if(
 						|nodes: Query<&streaming_api::Fulfiller<DT>, With<StreamAsyncNode<DT, Q, Map, Func, Marker>>>| {
-							nodes.iter().any(|n| !n.requests.is_empty() || !n.cancels.is_empty())
+							nodes.iter().any(|n| !n.requests.is_empty())
 						},
 					),
-					propagate_dirty::<DT, Q, Map, Func, Marker>
-						.in_set(ExchangeSet::Propagate)
-						.run_if(|pending: Res<crate::Pending>| Q::SLOT_COUNT > 0 && pending.active()),
-					(update_requests::<DT, Q, Map, Func, Marker>, spawn_ready_tasks::<DT, Q, Map, Func, Marker>)
-						.chain()
-						.in_set(ExchangeSet::Compute)
-						.run_if(|nodes: Query<&StreamAsyncNode<DT, Q, Map, Func, Marker>>, pending: Res<crate::Pending>| {
-							(Q::SLOT_COUNT > 0 && pending.active()) || nodes.iter().any(|node| node.core.needs_update())
-						}),
+				),
+			);
+			app.add_systems(
+				PropagateDirtySchedule,
+				propagate_dirty::<DT, Q, Map, Func, Marker>.in_set(Propagate).run_if(
+					|nodes: Query<&StreamAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
+						nodes.iter().any(|node| node.core.slots.iter().any(|&id| slots.get(id).is_ok_and(|s| s.dirty)))
+					},
 				),
 			);
 			app.add_systems(
 				BileDataSchedule,
+				(update_requests::<DT, Q, Map, Func, Marker>, spawn_ready_tasks::<DT, Q, Map, Func, Marker>)
+					.chain()
+					.after(BileDataSystemSet::Request)
+					.before(BileDataSystemSet::PassData)
+					.run_if(|nodes: Query<&StreamAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
+						nodes
+							.iter()
+							.any(|node| node.core.needs_update() || node.core.slots.iter().any(|&id| slots.get(id).is_ok_and(|s| s.completed)))
+					}),
+			);
+			app.add_systems(
+				crate::PassDataSchedule,
 				pass_outputs::<DT, Q, Map, Func, Marker>
-					.in_set(BileDataSystemSet::PassData)
+					.in_set(crate::streaming::PassDataSet::<DT>::Produce)
 					.run_if(|nodes: Query<&StreamAsyncNode<DT, Q, Map, Func, Marker>>| nodes.iter().any(|node| node.core.has_output())),
 			);
 		});
