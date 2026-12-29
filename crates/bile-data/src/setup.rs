@@ -24,8 +24,6 @@ impl StateTick {
 	pub fn currently_clean_dirtied_tick(&self) -> DirtiedTick { DirtiedTick::from_last_clean_tick(self.current_tick) }
 }
 
-fn update_state_tick(mut state_tick: ResMut<StateTick>) { state_tick.current_tick += 1; }
-
 /// Stored on which tick data was changed/dirtied.
 ///
 /// The data is dirty for >= tick and clean for < tick.
@@ -118,15 +116,6 @@ pub trait DataType: 'static {
 #[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BileDataSchedule;
 
-#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BileDataSystemSet {
-	PropagateDirty,
-	Cancel,
-	Request,
-	PassData,
-	UpdateStateTick,
-}
-
 /// Each stage has its own schedule. The API for a data type orders its
 /// storage and nodes within that schedule, independently of other types.
 #[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -146,7 +135,7 @@ impl DirtyWork {
 	pub fn propagate_again(&self) { self.0.store(true, Ordering::Relaxed); }
 }
 
-pub fn propagate_dirty(world: &mut World) {
+fn propagate_dirty(world: &mut World) {
 	loop {
 		let _zone = tracy_client::span!("bile_data::propagate_dirty");
 		world.run_schedule(PropagateDirtySchedule);
@@ -156,32 +145,29 @@ pub fn propagate_dirty(world: &mut World) {
 	}
 }
 
-pub fn cancel(world: &mut World) { world.run_schedule(CancelSchedule); }
-pub fn request(world: &mut World) { world.run_schedule(RequestSchedule); }
-pub fn pass_data(world: &mut World) { world.run_schedule(PassDataSchedule); }
+fn cancel(world: &mut World) { world.run_schedule(CancelSchedule); }
+fn request(world: &mut World) { world.run_schedule(RequestSchedule); }
+fn pass_data(world: &mut World) { world.run_schedule(PassDataSchedule); }
+
+pub fn run(world: &mut World) {
+	propagate_dirty(world);
+	cancel(world);
+	request(world);
+	pass_data(world);
+	world.get_resource_mut::<StateTick>().unwrap().current_tick += 1;
+}
 
 pub struct BileDataDefaultPlugin;
 
 impl Plugin for BileDataDefaultPlugin {
 	fn build(&self, app: &mut App) {
-		use BileDataSystemSet::*;
 		app.init_resource::<StateTick>()
 			.init_resource::<DirtyWork>()
 			.init_schedule(PropagateDirtySchedule)
 			.init_schedule(CancelSchedule)
 			.init_schedule(RequestSchedule)
 			.init_schedule(PassDataSchedule)
-			.configure_sets(BileDataSchedule, (PropagateDirty, Cancel, Request, PassData, UpdateStateTick).chain())
-			.add_systems(
-				BileDataSchedule,
-				(
-					propagate_dirty.in_set(PropagateDirty),
-					cancel.in_set(Cancel),
-					request.in_set(Request),
-					pass_data.in_set(PassData),
-					update_state_tick.in_set(UpdateStateTick),
-				),
-			);
+			.add_systems(BileDataSchedule, run);
 		app.world_mut().resource_mut::<MainScheduleOrder>().insert_after(Update, BileDataSchedule);
 	}
 }

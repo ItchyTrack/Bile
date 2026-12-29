@@ -1,6 +1,6 @@
 use bevy::prelude::*;
 use bile_data::{
-	BileDataSchedule, BileDataSystemSet, DirtyState, IdAllocator, IdMap, cancel_range::CancelRange,
+	CancelSchedule, DirtyState, IdAllocator, IdMap, RequestSchedule, cancel_range::CancelRange,
 	streaming::{
 		requester_api::{self as streaming_api, CancelArgs, DirtyDataArgs, FinishArgs, PushArgs, RequestArgs, RequesterParamId, RequesterStreamId},
 		storage::BileAddStreamingStorage,
@@ -271,9 +271,13 @@ impl Plugin for SceneLoaderPlugin {
 			.add_streaming_storage::<SceneChildrenData>()
 			.add_scene_storage()
 			.add_observer(unload_removed)
-			.add_systems(BileDataSchedule, (
-				(update_wants, cancel_lists).chain().in_set(BileDataSystemSet::Cancel).before(bile_data::setup::cancel),
-				request_lists.in_set(BileDataSystemSet::Request).before(bile_data::setup::request),
-			));
+			.add_systems(
+				CancelSchedule,
+				(update_wants, cancel_lists).chain().before(bile_data::streaming::DataSet::<SceneNodesData>::Cancel),
+			)
+			.add_systems(
+				RequestSchedule,
+				request_lists.before(bile_data::streaming::DataSet::<SceneNodesData>::RequestCosts),
+			);
 	}
 }

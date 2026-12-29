@@ -16,7 +16,6 @@ use bevy::{
 };
 use rustc_hash::FxHashSet;
 
-use crate::{BileDataSchedule, BileDataSystemSet};
 
 /// [`SystemParam`] wrapper that lets a non-exclusive system extract `P` multiple times
 /// in sequence without taking `&mut World`.
@@ -142,8 +141,7 @@ struct RegisteredMainThreadParams(FxHashSet<TypeId>);
 ///
 /// `P` is a Bevy [`SystemParam`] (typically a `lifetimeless` param like `SResMut<Assets<Mesh>>`).
 /// The first time a system using `MainThread<P>` is initialized, it registers a parallel flush
-/// system in `BileDataSchedule` (ordered `.after(Request).before(PassData)`) whose only access
-/// is `P` and its own queue—without taking `&mut World`.
+/// system in `PostUpdate` whose only access is `P` and its own queue—without taking `&mut World`.
 pub struct MainThread<P: SystemParam + 'static> {
 	queue: Arc<MainThreadQueueInner<P>>,
 }
@@ -155,7 +153,7 @@ impl<P: SystemParam + 'static> Clone for MainThread<P> {
 }
 
 impl<P: SystemParam + 'static> MainThread<P> {
-	/// Queues `func` to run in `BileDataSchedule` before `PassData`.
+	/// Queues `func` to run in `PostUpdate`.
 	///
 	/// Queuing happens eagerly when called, so dropping the returned future still runs `func`
 	/// (allowing fire-and-forget hand-off with `sender.pass(...)`).
@@ -189,14 +187,11 @@ unsafe impl<P: SystemParam + 'static> SystemParam for MainThread<P> {
 			.0
 			.insert(TypeId::of::<P>());
 		if newly_registered {
-			let config = flush_main_thread::<P>
-				.after(BileDataSystemSet::Request)
-				.before(BileDataSystemSet::PassData);
 			if let Some(mut schedules) = world.get_resource_mut::<Schedules>() {
-				if let Some(schedule) = schedules.get_mut(BileDataSchedule) {
-					schedule.add_systems(config);
+				if let Some(schedule) = schedules.get_mut(PostUpdate) {
+					schedule.add_systems(flush_main_thread::<P>);
 				} else {
-					schedules.add_systems(BileDataSchedule, config);
+					schedules.add_systems(PostUpdate, flush_main_thread::<P>);
 				}
 			}
 		}

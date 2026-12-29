@@ -10,7 +10,7 @@
 
 use bevy::prelude::*;
 use bile_components::AddComponentData;
-use bile_data::{BileDataSchedule, BileDataSystemSet, async_compute::BileAddAsyncComputeSimple, simple::requester_api as simple_api};
+use bile_data::{CancelSchedule, PassDataSchedule, RequestSchedule, async_compute::BileAddAsyncComputeSimple, simple::requester_api as simple_api};
 use bile_scene::{SceneNodeId, store::SceneStorePlugin};
 
 mod camera;
@@ -63,7 +63,7 @@ impl Plugin for SceneryPlugin {
 			.compute_simple::<SceneryMesh>()
 			.run(build_scenery_mesh)
 			.add_systems(Startup, (add_materials, spawn_loader))
-			.add_systems(Update, (follow_camera, edit_scenery, draw_unloaded_nodes))
+			.add_systems(Update, (follow_camera, edit_scenery, draw_unloaded_nodes, want_meshes, dirty_lists))
 			.add_systems(PostUpdate, add_scenery_materials)
 			.add_systems(
 				bile_data::PropagateDirtySchedule,
@@ -73,12 +73,19 @@ impl Plugin for SceneryPlugin {
 					.before(bile_data::simple::DataSet::<bile_scene::SceneNodeData>::PropagateDirty),
 			)
 			.add_systems(
-				BileDataSchedule,
+				CancelSchedule,
+				cancel_ground.before(bile_data::simple::DataSet::<crate::heightmap::Heightmap>::Cancel),
+			)
+			.add_systems(
+				RequestSchedule,
+				restart_stale_ground.before(bile_data::simple::DataSet::<crate::heightmap::Heightmap>::RequestCosts),
+			)
+			.add_systems(
+				PassDataSchedule,
 				(
-					(want_meshes, dirty_lists).in_set(BileDataSystemSet::PropagateDirty).before(bile_data::setup::propagate_dirty),
-					cancel_ground.in_set(BileDataSystemSet::Cancel).before(bile_data::setup::cancel),
-					restart_stale_ground.in_set(BileDataSystemSet::Request).before(bile_data::setup::request),
-					(pass_lists, pass_children_lists, pass_nodes).in_set(BileDataSystemSet::PassData).before(bile_data::setup::pass_data),
+					pass_lists.before(bile_data::streaming::gather::collect::<bile_scene::SceneNodesData>),
+					pass_children_lists.before(bile_data::streaming::DataSet::<bile_scene::SceneChildrenData>::PassData),
+					pass_nodes.before(bile_data::simple::DataSet::<bile_scene::SceneNodeData>::PassData),
 				),
 			);
 		app.world_mut().spawn((Name::new("ScenerySource"), ScenerySource::new()));

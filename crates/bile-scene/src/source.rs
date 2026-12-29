@@ -28,11 +28,11 @@ impl SceneNodeRequest {
 /// All requests to a source see the same tree of nodes. If an unloaded node is too large for one of the requests that it
 /// overlaps, then the source splits it for all requests, also for those that would allow it. If none of the requests needs the
 /// split anymore, then it can be undone. The source sends these changes as diffs to all requests in the same
-/// [`PropagateDirty`](bile_data::BileDataSystemSet::PropagateDirty).
+/// [`PropagateDirtySchedule`](bile_data::PropagateDirtySchedule).
 ///
 /// Changing the owner of a node does not change which nodes exist. When a node without a parent is taken, the previous source
 /// stops listing it and its descendants, and the new source starts listing the same nodes. Neither of them dirties its list for
-/// that. The node has to be taken after `PropagateDirty` and before [`Cancel`](bile_data::BileDataSystemSet::Cancel), when both
+/// that. The node has to be taken after `PropagateDirtySchedule` and before [`CancelSchedule`](bile_data::CancelSchedule), when both
 /// sources have the same requests.
 ///
 /// There are two cases in which a list has to be dirtied, with `None` as the diff. The previous source does it if it listed an

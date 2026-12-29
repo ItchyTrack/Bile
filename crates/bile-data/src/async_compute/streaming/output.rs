@@ -19,8 +19,6 @@ use super::super::{
 	query::{NodeQuery, QueryMapper},
 };
 use crate::{
-	BileDataSchedule,
-	BileDataSystemSet,
 	DataType,
 	DirtyState,
 	DirtyWork,
@@ -89,7 +87,7 @@ impl<DT: DataType> StreamSender<DT> {
 		self.inner.cancelled.load(Ordering::Acquire)
 	}
 
-	/// Queues one streamed part to be delivered on the next `BileDataSchedule::PassData` run.
+	/// Queues one streamed part to be delivered on the next `PassDataSchedule` run.
 	pub fn push(&self, data: DT::Data) {
 		if !self.inner.cancelled.load(Ordering::Acquire) {
 			self.inner.inbox.lock().unwrap().push(StreamOutputMsg::Part {
@@ -371,6 +369,7 @@ impl<DT: DataType, Q: NodeQuery, Map, Func> StreamCore<DT, Q, Map, Func> {
 	}
 
 	pub(super) fn has_output(&self) -> bool { !self.pending_finishes.is_empty() || !self.output_inbox.lock().unwrap().is_empty() }
+	pub(super) fn has_pending_spawns(&self) -> bool { !self.pending_spawns.is_empty() }
 }
 
 impl<DT: DataType, Q: NodeQuery, Map, Func> StreamCore<DT, Q, Map, Func> {
@@ -1280,6 +1279,11 @@ impl<DT: DataType> ComputeTarget for StreamTarget<DT> {
 							nodes.iter().any(|n| !n.is_empty())
 						},
 					),
+					update_requests::<DT, Q, Map, Func, Marker>
+						.after(handle::<DT, Q, Map, Func, Marker>)
+						.run_if(|nodes: Query<&StreamAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
+							nodes.iter().any(|node| node.core.needs_update() || SlotActivity::any_completed(&node.core.slots, &slots))
+						}),
 				),
 			);
 			app.add_systems(
@@ -1291,14 +1295,10 @@ impl<DT: DataType> ComputeTarget for StreamTarget<DT> {
 				),
 			);
 			app.add_systems(
-				BileDataSchedule,
-				(update_requests::<DT, Q, Map, Func, Marker>, spawn_ready_tasks::<DT, Q, Map, Func, Marker>)
-					.chain()
-					.after(BileDataSystemSet::Request)
-					.before(BileDataSystemSet::PassData)
-					.run_if(|nodes: Query<&StreamAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
-						nodes.iter().any(|node| node.core.needs_update() || SlotActivity::any_completed(&node.core.slots, &slots))
-					}),
+				PostUpdate,
+				spawn_ready_tasks::<DT, Q, Map, Func, Marker>.run_if(|nodes: Query<&StreamAsyncNode<DT, Q, Map, Func, Marker>>| {
+					nodes.iter().any(|node| node.core.has_pending_spawns())
+				}),
 			);
 			app.add_systems(
 				crate::PassDataSchedule,

@@ -1,16 +1,16 @@
 //! Data with one owner at a time. The owner is the only fulfiller that accepts requests for the data.
 //!
-//! Ownership only defines the take step before [`BileDataSystemSet::PropagateDirty`] via [`OwnershipSet<DT>`]
+//! Ownership only defines the take step before [`BileDataSchedule`](crate::BileDataSchedule) via [`OwnershipSet<DT>`]
 //! and the [`Take<DT>`] column recording which parameters were taken and at what tick. How a source reacts to losing
-//! ownership (for example, failing outstanding requests after [`OwnershipSet<DT>`] and before `PropagateDirty`) is up to
+//! ownership (for example, failing outstanding requests after [`OwnershipSet<DT>`] and before `BileDataSchedule`) is up to
 //! the implementation.
 
 use std::marker::PhantomData;
 
-use crate::{BileDataSchedule, BileDataSystemSet, DataType, setup::DirtiedTick};
+use crate::{DataType, setup::DirtiedTick};
 use bevy::prelude::*;
 
-/// Single marker set for systems that take ownership of `DT` before `PropagateDirty`.
+/// Single marker set for systems that take ownership of `DT` before [`BileDataSchedule`](crate::BileDataSchedule).
 ///
 /// Systems reacting to [`Take<DT>`] order `.after(OwnershipSet::<DT>::default())`.
 #[derive(SystemSet)]
@@ -32,11 +32,6 @@ impl<DT: DataType> std::hash::Hash for OwnershipSet<DT> {
 }
 impl<DT: DataType> std::fmt::Debug for OwnershipSet<DT> {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(std::any::type_name::<Self>()) }
-}
-
-/// Order [`OwnershipSet<DT>`] before [`BileDataSystemSet::PropagateDirty`]. Safe to call multiple times.
-pub fn configure<DT: DataType>(app: &mut App) {
-	app.configure_sets(BileDataSchedule, OwnershipSet::<DT>::default().before(BileDataSystemSet::PropagateDirty));
 }
 
 /// Parameters taken from this fulfiller, each with the tick at which ownership transferred.

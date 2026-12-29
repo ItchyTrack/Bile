@@ -28,7 +28,6 @@ pub use id::{ArenaId, IdAllocator, IdMap};
 pub use params::{ParamId, ParamIdAllocator};
 pub use setup::{
 	BileDataSchedule,
-	BileDataSystemSet,
 	CancelSchedule,
 	DataType,
 	DirtyState,

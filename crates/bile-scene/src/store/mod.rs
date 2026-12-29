@@ -10,13 +10,13 @@
 
 use bevy::prelude::*;
 use bile_data::{
-	BileDataSchedule,
-	BileDataSystemSet,
+	CancelSchedule,
 	DirtyState,
 	IdMap,
 	ParamId,
 	PassDataSchedule,
 	PropagateDirtySchedule,
+	RequestSchedule,
 	simple::{DataSet as SimpleDataSet, ownership::OwnershipSet, requester_api as simple_api},
 	streaming::{DataSet as StreamingDataSet, fulfiller_api::StreamId, requester_api as streaming_api},
 };
@@ -229,17 +229,37 @@ impl Plugin for SceneStorePlugin {
 				),
 			);
 		app.add_systems(
-			BileDataSchedule,
+			Update,
 			(
+				take_nodes.in_set(OwnershipSet::<crate::SceneNodeData>::default()),
 				(apply_edits, update_lists, update_children_lists, dirty_nodes)
 					.chain()
-					.in_set(BileDataSystemSet::PropagateDirty)
-					.before(bile_data::setup::propagate_dirty),
-				take_nodes.in_set(OwnershipSet::<crate::SceneNodeData>::default()),
-				(cancel_foreign_nodes, cancel_foreign_children).in_set(BileDataSystemSet::Cancel).before(bile_data::setup::cancel),
-				(request_foreign_nodes, request_foreign_children).chain().in_set(BileDataSystemSet::Request).before(bile_data::setup::request),
-				(pass_lists, pass_children_lists, pass_nodes).in_set(BileDataSystemSet::PassData).before(bile_data::setup::pass_data),
-			));
+					.after(OwnershipSet::<crate::SceneNodeData>::default()),
+			),
+		)
+		.add_systems(
+			CancelSchedule,
+			(
+				cancel_foreign_nodes.before(SimpleDataSet::<crate::SceneNodeData>::Cancel),
+				cancel_foreign_children.before(StreamingDataSet::<crate::SceneChildrenData>::Cancel),
+			),
+		)
+		.add_systems(
+			RequestSchedule,
+			(
+				request_foreign_nodes.before(SimpleDataSet::<crate::SceneNodeData>::RequestCosts),
+				request_foreign_children.before(StreamingDataSet::<crate::SceneChildrenData>::RequestCosts),
+			)
+				.chain(),
+		)
+		.add_systems(
+			PassDataSchedule,
+			(
+				pass_lists.before(bile_data::streaming::gather::collect::<crate::SceneNodesData>),
+				pass_children_lists.before(StreamingDataSet::<crate::SceneChildrenData>::PassData),
+				pass_nodes.before(SimpleDataSet::<crate::SceneNodeData>::PassData),
+			),
+		);
 		app.world_mut().spawn((Name::new("SceneStore"), SceneStore::default()));
 	}
 }

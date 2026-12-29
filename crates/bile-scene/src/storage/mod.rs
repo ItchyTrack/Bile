@@ -2,7 +2,6 @@ use bevy::{ecs::system::SystemParam, prelude::*};
 use bile_components::storage::{CancelIo, DirtyEvent, DirtyIo, DispatchIo, Entry, PassIo, RequestIo, Storage};
 use bile_data::{
 	BileDataSchedule,
-	BileDataSystemSet,
 	CancelSchedule,
 	DirtyState,
 	PassDataSchedule,
@@ -25,7 +24,7 @@ use crate::{NodeBounds, SceneNodeData, SceneNodeEntry, SceneNodeId, UnloadedNode
 /// entity shows it, the entity still has the old data then.
 ///
 /// The storage is itself the requester of the nodes that the [`SceneLoader`](crate::SceneLoader)s want, and loads these nodes
-/// into the world in the storage step after [`PassData`](BileDataSystemSet::PassData). Nodes that only other requesters want are not loaded.
+/// into the world in [`BileDataSchedule`] after [`bile_data::setup::run`]. Nodes that only other requesters want are not loaded.
 #[derive(Resource)]
 pub struct SceneStorage {
 	entity: Entity, // the resource entity, is the requester of the nodes for the loaders
@@ -140,6 +139,9 @@ impl SceneNodes<'_, '_> {
 	}
 }
 
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct LoadSceneNodes;
+
 // ============================ Registering ============================
 
 pub(crate) trait AddSceneStorage {
@@ -164,13 +166,22 @@ impl AddSceneStorage for App {
 			)
 			.add_systems(
 				CancelSchedule,
-				cancels
-					.in_set(DataSet::<SceneNodeData>::Cancel)
-					.run_if(|requests: Query<&requester::Cancels<SceneNodeData>>| requests.iter().any(|r| !r.is_empty())),
+				(
+					loading::cancel_unwanted
+						.after(update_wants)
+						.before(DataSet::<SceneNodeData>::Cancel)
+						.run_if(|storage: Res<SceneStorage>| storage.needs_requests),
+					cancels
+						.in_set(DataSet::<SceneNodeData>::Cancel)
+						.run_if(|requests: Query<&requester::Cancels<SceneNodeData>>| requests.iter().any(|r| !r.is_empty())),
+				),
 			)
 			.add_systems(
 				RequestSchedule,
 				(
+					loading::request_wanted
+						.before(DataSet::<SceneNodeData>::RequestCosts)
+						.run_if(|storage: Res<SceneStorage>| storage.needs_requests),
 					requests
 						.in_set(DataSet::<SceneNodeData>::RequestCosts)
 						.run_if(|requests: Query<&requester::Requests<SceneNodeData>>| requests.iter().any(|r| !r.is_empty())),
@@ -185,21 +196,10 @@ impl AddSceneStorage for App {
 			)
 			.add_systems(
 				BileDataSchedule,
-				(
-					loading::cancel_unwanted
-						.after(update_wants)
-						.in_set(BileDataSystemSet::Cancel)
-						.before(bile_data::setup::cancel)
-						.run_if(|storage: Res<SceneStorage>| storage.needs_requests),
-					loading::request_wanted
-						.in_set(BileDataSystemSet::Request)
-						.before(bile_data::setup::request)
-						.run_if(|storage: Res<SceneStorage>| storage.needs_requests),
-					loading::load_nodes
-						.after(BileDataSystemSet::PassData)
-						.before(BileDataSystemSet::UpdateStateTick)
-						.run_if(|storage: Res<SceneStorage>| storage.needs_loading),
-				),
+				loading::load_nodes
+					.in_set(LoadSceneNodes)
+					.after(bile_data::setup::run)
+					.run_if(|storage: Res<SceneStorage>| storage.needs_loading),
 			)
 	}
 }

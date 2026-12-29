@@ -4,14 +4,12 @@ use bevy::{
 	prelude::*,
 };
 use bile_data::{
-	BileDataSchedule,
-	BileDataSystemSet,
 	DirtyState,
 	RequestSchedule,
 	simple,
 	simple::{
 		fulfiller_api as api,
-		ownership::{self, OwnershipSet, Take},
+		ownership::{OwnershipSet, Take},
 	},
 	streaming,
 	streaming::{
@@ -44,7 +42,6 @@ pub fn register_scene_source<C: Component, Cost, Cancel, Handle, Transfer>(
 	app: &mut App, cost: impl IntoScheduleConfigs<ScheduleSystem, Cost>, cancel: impl IntoScheduleConfigs<ScheduleSystem, Cancel>,
 	handle: impl IntoScheduleConfigs<ScheduleSystem, Handle>, transfer: impl IntoScheduleConfigs<ScheduleSystem, Transfer>,
 ) {
-	ownership::configure::<SceneNodeData>(app);
 	app.register_gather::<SceneNodesData>()
 		.register_required_components::<C, streaming::gather::ProducerPushes<SceneNodesData>>()
 		.register_required_components::<C, streaming::gather::ProducerFinishes<SceneNodesData>>()
@@ -63,10 +60,9 @@ pub fn register_scene_source<C: Component, Cost, Cancel, Handle, Transfer>(
 		.register_required_components::<C, api::Failures<SceneNodeData>>()
 		.register_required_components::<C, Take<SceneNodeData>>()
 		.add_systems(
-			BileDataSchedule,
+			Update,
 			transfer
 				.after(OwnershipSet::<SceneNodeData>::default())
-				.before(BileDataSystemSet::PropagateDirty)
 				.run_if(|nodes: Query<&Take<SceneNodeData>, With<C>>| nodes.iter().any(|n| !n.is_empty())),
 		)
 		.add_systems(

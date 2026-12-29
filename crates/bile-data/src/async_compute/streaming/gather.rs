@@ -24,8 +24,6 @@ use super::{
 	},
 };
 use crate::{
-	BileDataSchedule,
-	BileDataSystemSet,
 	DataType,
 	DirtyWork,
 	PropagateDirtySchedule,
@@ -184,9 +182,16 @@ impl<DT: DataType> ComputeTarget for GatherTarget<DT> {
 			);
 			app.add_systems(
 				RequestSchedule,
-				handle::<DT, Q, Map, Func, Marker>
-					.after(gather::distribute::<DT>)
-					.run_if(|shared: Res<gather::GatherRequests<DT>>| !shared.is_empty()),
+				(
+					handle::<DT, Q, Map, Func, Marker>
+						.after(gather::distribute::<DT>)
+						.run_if(|shared: Res<gather::GatherRequests<DT>>| !shared.is_empty()),
+					update_requests::<DT, Q, Map, Func, Marker>
+						.after(handle::<DT, Q, Map, Func, Marker>)
+						.run_if(|nodes: Query<&GatherAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
+							nodes.iter().any(|node| node.core.needs_update() || SlotActivity::any_completed(&node.core.slots, &slots))
+						}),
+				),
 			);
 			app.add_systems(
 				PropagateDirtySchedule,
@@ -197,14 +202,10 @@ impl<DT: DataType> ComputeTarget for GatherTarget<DT> {
 				),
 			);
 			app.add_systems(
-				BileDataSchedule,
-				(update_requests::<DT, Q, Map, Func, Marker>, spawn_ready_tasks::<DT, Q, Map, Func, Marker>)
-					.chain()
-					.after(BileDataSystemSet::Request)
-					.before(BileDataSystemSet::PassData)
-					.run_if(|nodes: Query<&GatherAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
-						nodes.iter().any(|node| node.core.needs_update() || SlotActivity::any_completed(&node.core.slots, &slots))
-					}),
+				PostUpdate,
+				spawn_ready_tasks::<DT, Q, Map, Func, Marker>.run_if(|nodes: Query<&GatherAsyncNode<DT, Q, Map, Func, Marker>>| {
+					nodes.iter().any(|node| node.core.has_pending_spawns())
+				}),
 			);
 			app.add_systems(
 				crate::PassDataSchedule,

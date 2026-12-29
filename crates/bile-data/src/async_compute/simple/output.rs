@@ -19,8 +19,6 @@ use super::super::{
 	query::{NodeQuery, QueryMapper},
 };
 use crate::{
-	BileDataSchedule,
-	BileDataSystemSet,
 	DataType,
 	DirtyState,
 	DirtyWork,
@@ -300,6 +298,7 @@ impl<DT: DataType, Q: NodeQuery, Map, Func, Marker> SimpleAsyncNode<DT, Q, Map, 
 	}
 
 	pub(super) fn has_output(&self) -> bool { !self.output_inbox.lock().unwrap().is_empty() }
+	pub(super) fn has_pending_spawns(&self) -> bool { !self.pending_spawns.is_empty() }
 }
 
 #[inline]
@@ -1100,6 +1099,11 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 							nodes.iter().any(|n| !n.is_empty())
 						},
 					),
+					update_requests::<DT, Q, Map, Func, Marker>
+						.after(handle::<DT, Q, Map, Func, Marker>)
+						.run_if(|nodes: Query<&SimpleAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
+							nodes.iter().any(|node| node.needs_update() || SlotActivity::any_completed(&node.slots, &slots))
+						}),
 				),
 			);
 			app.add_systems(
@@ -1111,14 +1115,10 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 				),
 			);
 			app.add_systems(
-				BileDataSchedule,
-				(update_requests::<DT, Q, Map, Func, Marker>, spawn_ready_tasks::<DT, Q, Map, Func, Marker>)
-					.chain()
-					.after(BileDataSystemSet::Request)
-					.before(BileDataSystemSet::PassData)
-					.run_if(|nodes: Query<&SimpleAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
-						nodes.iter().any(|node| node.needs_update() || SlotActivity::any_completed(&node.slots, &slots))
-					}),
+				PostUpdate,
+				spawn_ready_tasks::<DT, Q, Map, Func, Marker>.run_if(|nodes: Query<&SimpleAsyncNode<DT, Q, Map, Func, Marker>>| {
+					nodes.iter().any(|node| node.has_pending_spawns())
+				}),
 			);
 			app.add_systems(
 				crate::PassDataSchedule,

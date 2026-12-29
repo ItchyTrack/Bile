@@ -6,7 +6,7 @@ mod query;
 mod tile_management;
 
 use bevy::{app::MainScheduleOrder, ecs::{query::QueryFilter, schedule::ScheduleLabel}, prelude::*};
-use bile_data::{BileDataSchedule, BileDataSystemSet};
+use bile_data::BileDataSchedule;
 use bile_scene::SceneNodePlugin;
 pub use bvh::TileBvh;
 pub use components::{DesireForClass, DesiredComponents, TileClassReady};
@@ -85,7 +85,7 @@ impl RegisterTileBvh for App {
 	fn register_tile_bvh<F: QueryFilter + 'static>(&mut self) -> &mut Self {
 		self.add_systems(
 			BileDataSchedule,
-			bvh::update_tile_bvhs::<F>.after(bile_components::StoreComponents).before(BileDataSystemSet::UpdateStateTick),
+			bvh::update_tile_bvhs::<F>.after(bile_data::setup::run).after(bile_components::StoreComponents),
 		)
 	}
 }

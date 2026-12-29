@@ -4,7 +4,6 @@ use bevy::{
 };
 use bile_data::{
 	BileDataSchedule,
-	BileDataSystemSet,
 	CancelSchedule,
 	DataType,
 	DirtyState,
@@ -332,13 +331,21 @@ impl AddComponentData for App {
 			)
 			.add_systems(
 				CancelSchedule,
-				cancels::<DT>
-					.in_set(DataSet::<DT>::Cancel)
-					.run_if(|requests: Query<&requester::Cancels<DT>>| requests.iter().any(|r| !r.is_empty())),
+				(
+					cancel_unwanted::<DT>
+						.before(DataSet::<DT>::Cancel)
+						.run_if(|storage: Res<ComponentStorage<DT>>| !storage.released.is_empty()),
+					cancels::<DT>
+						.in_set(DataSet::<DT>::Cancel)
+						.run_if(|requests: Query<&requester::Cancels<DT>>| requests.iter().any(|r| !r.is_empty())),
+				),
 			)
 			.add_systems(
 				RequestSchedule,
 				(
+					request_wanted::<DT>
+						.before(DataSet::<DT>::RequestCosts)
+						.run_if(|storage: Res<ComponentStorage<DT>>| !storage.unsatisfied.is_empty()),
 					requests::<DT>
 						.in_set(DataSet::<DT>::RequestCosts)
 						.run_if(|requests: Query<&requester::Requests<DT>>| requests.iter().any(|r| !r.is_empty())),
@@ -355,21 +362,10 @@ impl AddComponentData for App {
 			.add_observer(want_discarded::<DT>)
 			.add_systems(
 				BileDataSchedule,
-				(
-					cancel_unwanted::<DT>
-						.in_set(BileDataSystemSet::Cancel)
-						.before(bile_data::setup::cancel)
-						.run_if(|storage: Res<ComponentStorage<DT>>| !storage.released.is_empty()),
-					request_wanted::<DT>
-						.in_set(BileDataSystemSet::Request)
-						.before(bile_data::setup::request)
-						.run_if(|storage: Res<ComponentStorage<DT>>| !storage.unsatisfied.is_empty()),
-					update_components::<DT>
-						.in_set(StoreComponents)
-						.after(BileDataSystemSet::PassData)
-						.before(BileDataSystemSet::UpdateStateTick)
-						.run_if(|storage: Res<ComponentStorage<DT>>| !storage.moved.is_empty()),
-				),
+				update_components::<DT>
+					.in_set(StoreComponents)
+					.after(bile_data::setup::run)
+					.run_if(|storage: Res<ComponentStorage<DT>>| !storage.moved.is_empty()),
 			)
 	}
 }

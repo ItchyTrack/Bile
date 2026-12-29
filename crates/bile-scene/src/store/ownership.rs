@@ -21,7 +21,7 @@ use crate::{SceneNodeAllocator, SceneNodeData, SceneNodeEntry, SceneNodeId, Scen
 
 // ============================ Taking ============================
 
-/// Runs in [`OwnershipSet`](bile_data::simple::ownership::OwnershipSet) before `PropagateDirty`, using the nodes prepared by
+/// Runs in [`OwnershipSet`](bile_data::simple::ownership::OwnershipSet) in `Update`, using the nodes prepared by
 /// the previous tick's `apply_edits` (re-validating them in case anything changed).
 pub(super) fn take_nodes(
 	store: Single<(Entity, &mut SceneStore, &ForeignNodes, &ForeignChildren)>,
