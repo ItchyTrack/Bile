@@ -116,11 +116,15 @@ impl<DT: DataType> Storage<DT> {
 	fn cancel(&mut self, fulfillers: &mut Query<&mut FulfillerCancels<DT>>, entity: Entity, cancel: CancelArgs) {
 		let CancelArgs { param_id, range } = cancel;
 		let Some(entry) = self.entries.get_mut(param_id) else { return };
-		let Some(interest) = entry.requesters.get_mut(&entity) else { return };
-		interest.waiting.retain(|tick| !range.contains(*tick));
-		interest.used.retain(|tick| !range.contains(*tick));
-		if interest.waiting.is_empty() && interest.used.is_empty() {
-			entry.requesters.remove(&entity);
+		// A failure may already have removed the last waiting interest.
+		if let Some(interest) = entry.requesters.get_mut(&entity) {
+			interest.waiting.retain(|tick| !range.contains(*tick));
+			interest.used.retain(|tick| !range.contains(*tick));
+			if interest.waiting.is_empty() && interest.used.is_empty() {
+				entry.requesters.remove(&entity);
+			}
+		} else if !entry.requesters.is_empty() {
+			return;
 		}
 		let mut send = |entity, range| {
 			if let Ok(mut inbox) = fulfillers.get_mut(entity) {
