@@ -8,6 +8,7 @@ use crate::{
 	CancelSchedule,
 	DataType,
 	DirtyState,
+	DirtyWork,
 	IdAllocator,
 	IdMap,
 	ParamId,
@@ -180,7 +181,8 @@ fn pass<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut nodes: Query<&mut Fu
 	}
 }
 
-fn dirty<DT: DataType>(storage: Res<Storage<DT>>, mut nodes: Query<&mut Fulfiller<DT>>, mut replies: Query<&mut Replies<DT>>) {
+fn dirty<DT: DataType>(storage: Res<Storage<DT>>, mut nodes: Query<&mut Fulfiller<DT>>, mut replies: Query<&mut Replies<DT>>, work: Res<DirtyWork>) {
+	let mut notified = false;
 	for mut node in &mut nodes {
 		for DirtyDataArgs { param_id, mut diff } in node.dirtied.drain(..) {
 			let Some(ids) = storage.by_param.get(param_id) else { continue };
@@ -196,9 +198,13 @@ fn dirty<DT: DataType>(storage: Res<Storage<DT>>, mut nodes: Query<&mut Fulfille
 				if let Ok(mut reply) = replies.get_mut(sub.entity) {
 					let diff = if readers.peek().is_none() { diff.take() } else { diff.clone() };
 					reply.dirtied.push(DirtyDataArgs { param_id: sub.param_id, diff });
+					notified = true;
 				}
 			}
 		}
+	}
+	if notified {
+		work.propagate_again();
 	}
 }
 

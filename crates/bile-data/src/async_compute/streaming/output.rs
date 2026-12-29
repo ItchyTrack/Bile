@@ -213,12 +213,18 @@ fn stream_push_part<DT: DataType>(
 	entry: &mut StreamEntryState,
 	data: DT::Data,
 	run_dirty: DirtyState,
+	started: bool,
 	pushes: &mut Vec<streaming_api::StoragePushArgs<DT>>,
 	finishes: &mut Vec<streaming_api::StreamId>,
 ) -> bool {
 	let mut touched = false;
 	let mut i = 0;
 	while i < entry.streams.len() {
+		// A stream that missed the first part needs a new run from the beginning.
+		if started && !entry.streams[i].passed {
+			i += 1;
+			continue;
+		}
 		if run_dirty.satisfies(entry.streams[i].allowed_tick) {
 			let stream_id = entry.streams[i].stream_id;
 			entry.streams[i].passed = true;
@@ -244,12 +250,13 @@ fn stream_push_part<DT: DataType>(
 fn stream_on_finish(
 	entry: &mut StreamEntryState,
 	run_dirty: DirtyState,
+	started: bool,
 	finishes: &mut Vec<streaming_api::StreamId>,
 ) -> bool {
 	let mut finished_any = false;
 	let mut i = 0;
 	while i < entry.streams.len() {
-		if run_dirty.satisfies(entry.streams[i].allowed_tick) || entry.streams[i].passed {
+		if entry.streams[i].passed || (!started && run_dirty.satisfies(entry.streams[i].allowed_tick)) {
 			let stream = entry.streams.swap_remove(i);
 			finishes.push(stream.stream_id);
 			entry.held.insert(stream.allowed_tick);
@@ -528,7 +535,11 @@ pub(crate) fn stream_propagate_dirty<C, DT, Q, Map, Func, Dirtier>(
 						queue_evaluate(entry_id, entry, &mut core.to_evaluate);
 					}
 				}
-				if delivered_tick.is_some() && entry.stream.should_notify_dirty() {
+				// Before the run finishes its dependencies are still active, even
+				// though subscribers may already hold part of the stream.
+				if (active_tick.is_some() && entry.stream.streams.iter().any(|stream| stream.passed))
+					|| (delivered_tick.is_some() && entry.stream.should_notify_dirty())
+				{
 					to_mark_dirty.push((entity, entry.param_id));
 				}
 			}
@@ -1063,7 +1074,7 @@ pub(crate) fn stream_poll_node<DT, Q, Map, Func>(
 				let Some(run) = &mut entry.active_run else { continue };
 				if run.run_id != run_id { continue; }
 				let StreamRunPhase::Running { delivered_in_flight, .. } = &mut run.phase else { continue };
-				if stream_push_part(&mut entry.stream, data, run.dirty_state, pushes, finishes) {
+				if stream_push_part(&mut entry.stream, data, run.dirty_state, *delivered_in_flight, pushes, finishes) {
 					*delivered_in_flight = true;
 				}
 			}
@@ -1076,7 +1087,7 @@ pub(crate) fn stream_poll_node<DT, Q, Map, Func>(
 				}
 				let StreamRunPhase::Running { query, delivered_in_flight, .. } = &run.phase else { unreachable!() };
 				Q::untrack_waiting(query, &entry_id, &mut core.dep_tracker);
-				let delivered = stream_on_finish(&mut entry.stream, run.dirty_state, finishes) || *delivered_in_flight;
+				let delivered = stream_on_finish(&mut entry.stream, run.dirty_state, *delivered_in_flight, finishes) || *delivered_in_flight;
 				if delivered {
 					Q::promote_held(&run.deps, &entry_id, &mut core.dep_tracker);
 					if let Some(old_deps) = entry.delivered_deps.replace(run.deps) {
@@ -1258,7 +1269,7 @@ impl<DT: DataType> ComputeTarget for StreamTarget<DT> {
 				PropagateDirtySchedule,
 				propagate_dirty::<DT, Q, Map, Func, Marker>.in_set(Propagate).run_if(
 					|nodes: Query<&StreamAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
-						nodes.iter().any(|node| node.core.slots.iter().any(|&id| slots.get(id).is_ok_and(|s| s.dirty)))
+						nodes.iter().any(|node| SlotActivity::any_dirty(&node.core.slots, &slots))
 					},
 				),
 			);
@@ -1269,9 +1280,7 @@ impl<DT: DataType> ComputeTarget for StreamTarget<DT> {
 					.after(BileDataSystemSet::Request)
 					.before(BileDataSystemSet::PassData)
 					.run_if(|nodes: Query<&StreamAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
-						nodes
-							.iter()
-							.any(|node| node.core.needs_update() || node.core.slots.iter().any(|&id| slots.get(id).is_ok_and(|s| s.completed)))
+						nodes.iter().any(|node| node.core.needs_update() || SlotActivity::any_completed(&node.core.slots, &slots))
 					}),
 			);
 			app.add_systems(

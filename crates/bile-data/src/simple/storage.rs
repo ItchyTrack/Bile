@@ -11,6 +11,7 @@ use crate::{
 	CancelSchedule,
 	DataType,
 	DirtyState,
+	DirtyWork,
 	IdMap,
 	ParamId,
 	ParamIdAllocator,
@@ -26,7 +27,7 @@ use crate::{
 struct Interest {
 	local: Option<ParamId>, // internal requests don't need a reply
 	waiting: SmallVec<[DirtyState; 2]>,
-	used: Option<DirtyState>,
+	used: SmallVec<[DirtyState; 1]>,
 }
 
 impl Interest {
@@ -35,8 +36,19 @@ impl Interest {
 		if count == 0 {
 			return false;
 		}
-		self.used = self.used.max(Some(self.waiting[count - 1]));
-		self.waiting.drain(..count);
+		// World-backed consumers replace their previous value on refresh.
+		if self.local.is_none() {
+			self.used.clear();
+			self.used.push(self.waiting[count - 1]);
+			self.waiting.drain(..count);
+			return true;
+		}
+		// A single answer may cover several independently cancellable holds.
+		for tick in self.waiting.drain(..count) {
+			if let Err(pos) = self.used.binary_search(&tick) {
+				self.used.insert(pos, tick);
+			}
+		}
 		true
 	}
 }
@@ -131,6 +143,7 @@ pub struct StorageIo<'w, 's, DT: DataType> {
 	appliers: Query<'w, 's, (Entity, &'static mut diff::Applier<DT>)>,
 	costs: ResMut<'w, Costs<DT>>,
 	tick: Res<'w, StateTick>,
+	work: Res<'w, DirtyWork>,
 }
 
 #[derive(SystemParam)]
@@ -204,10 +217,10 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 		let Some(entry) = self.entries.get_mut(param_id) else { return };
 		if let Some(interest) = entry.requesters.get_mut(&entity) {
 			interest.waiting.retain(|tick| !range.contains(*tick));
-			if !keep_used && interest.used.is_some_and(|tick| range.contains(tick)) {
-				interest.used = None;
+			if !keep_used {
+				interest.used.retain(|tick| !range.contains(*tick));
 			}
-			if interest.waiting.is_empty() && interest.used.is_none() {
+			if interest.waiting.is_empty() && interest.used.is_empty() {
 				entry.requesters.remove(&entity);
 			}
 		} else if !entry.requesters.is_empty() {
@@ -328,6 +341,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 		mut changed: impl FnMut(ParamId),
 	) {
 		let dirtied_tick = io.tick.dirtied_tick();
+		let mut notified = false;
 		let mut retries = Vec::new();
 		for (source, mut output) in &mut io.fulfillers {
 			let output = &mut *output;
@@ -369,9 +383,13 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 					if let Ok(mut replies) = io.replies.get_mut(entity) {
 						let diff = if readers.peek().is_none() { diff.take() } else { diff.clone() };
 						replies.dirtied.push(DirtyDataArgs { param_id, diff });
+						notified = true;
 					}
 				}
 			}
+		}
+		if notified {
+			io.work.propagate_again();
 		}
 		for (source, args, tick) in retries {
 			if !self.diffs.is_in_flight(args.param_id, tick) {

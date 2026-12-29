@@ -996,9 +996,10 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 					} else {
 						Q::untrack_held(&run.deps, &entry_id, false, &mut node.dep_tracker);
 						node.to_release.push(run.deps);
-						if entry.target_tick().is_some() {
-							queue_evaluate(entry_id, entry, &mut node.to_evaluate);
-						}
+					}
+					// A result may satisfy older requests while a fresher one is still waiting.
+					if entry.target_tick().is_some() {
+						queue_evaluate(entry_id, entry, &mut node.to_evaluate);
 					}
 				}
 				SimpleOutputMsg::DroppedWithoutPass { entry_id, run_id } => {
@@ -1087,7 +1088,7 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 				PropagateDirtySchedule,
 				propagate_dirty::<DT, Q, Map, Func, Marker>.in_set(Propagate).run_if(
 					|nodes: Query<&SimpleAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
-						nodes.iter().any(|node| node.slots.iter().any(|&id| slots.get(id).is_ok_and(|s| s.dirty)))
+						nodes.iter().any(|node| SlotActivity::any_dirty(&node.slots, &slots))
 					},
 				),
 			);
@@ -1098,7 +1099,7 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 					.after(BileDataSystemSet::Request)
 					.before(BileDataSystemSet::PassData)
 					.run_if(|nodes: Query<&SimpleAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
-						nodes.iter().any(|node| node.needs_update() || node.slots.iter().any(|&id| slots.get(id).is_ok_and(|s| s.completed)))
+						nodes.iter().any(|node| node.needs_update() || SlotActivity::any_completed(&node.slots, &slots))
 					}),
 			);
 			app.add_systems(

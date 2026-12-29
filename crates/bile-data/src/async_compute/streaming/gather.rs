@@ -182,7 +182,7 @@ impl<DT: DataType> ComputeTarget for GatherTarget<DT> {
 				PropagateDirtySchedule,
 				propagate_dirty::<DT, Q, Map, Func, Marker>.in_set(Propagate).run_if(
 					|nodes: Query<&GatherAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
-						nodes.iter().any(|node| node.core.slots.iter().any(|&id| slots.get(id).is_ok_and(|s| s.dirty)))
+						nodes.iter().any(|node| SlotActivity::any_dirty(&node.core.slots, &slots))
 					},
 				),
 			);
@@ -193,9 +193,7 @@ impl<DT: DataType> ComputeTarget for GatherTarget<DT> {
 					.after(BileDataSystemSet::Request)
 					.before(BileDataSystemSet::PassData)
 					.run_if(|nodes: Query<&GatherAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
-						nodes
-							.iter()
-							.any(|node| node.core.needs_update() || node.core.slots.iter().any(|&id| slots.get(id).is_ok_and(|s| s.completed)))
+						nodes.iter().any(|node| node.core.needs_update() || SlotActivity::any_completed(&node.core.slots, &slots))
 					}),
 			);
 			app.add_systems(

@@ -23,5 +23,17 @@ struct SlotActivity {
 	completed: bool,
 }
 
+impl SlotActivity {
+	// External QuerySource implementations don't have our private activity flags.
+	// Poll their slots so both deferred completions and invalidations are observed.
+	fn any_dirty(ids: &[Entity], slots: &Query<&Self>) -> bool {
+		ids.iter().any(|&id| slots.get(id).ok().is_none_or(|slot| slot.dirty))
+	}
+
+	fn any_completed(ids: &[Entity], slots: &Query<&Self>) -> bool {
+		ids.iter().any(|&id| slots.get(id).ok().is_none_or(|slot| slot.completed))
+	}
+}
+
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Propagate;

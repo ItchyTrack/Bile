@@ -142,7 +142,7 @@ pub struct PassDataSchedule;
 pub struct DirtyWork(AtomicBool);
 
 impl DirtyWork {
-	/// A downstream node emitted another invalidation after storage ran.
+	/// A receiver can forward a notification after downstream storage has already run.
 	pub fn propagate_again(&self) { self.0.store(true, Ordering::Relaxed); }
 }
 
