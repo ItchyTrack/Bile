@@ -268,7 +268,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 	pub fn receive_passes(&mut self, io: &mut PassIo<DT>, mut changed: impl FnMut(ParamId)) {
 		let mut delivered = Vec::new();
 		for (source, mut output) in &mut io.fulfillers {
-			for PassDataArgs { param_id, dirty_state, data } in output.passes.drain(..) {
+			for StoragePassDataArgs { param_id, dirty_state, data } in output.passes.drain(..) {
 				let Some(entry) = self.entries.get_mut(param_id) else { continue };
 				let Some(ticks) = entry.fulfillers.get_mut(&source) else { continue };
 				ticks.drain(..ticks.partition_point(|&w| w <= dirty_state));

@@ -206,7 +206,7 @@ fn passes<DT: DataType>(
 	let storage = &mut *storage;
 	let mut delivered = Vec::new();
 	for (source, mut output) in &mut fulfillers {
-		for PassDataArgs { param_id, dirty_state, data } in output.passes.drain(..) {
+		for StoragePassDataArgs { param_id, dirty_state, data } in output.passes.drain(..) {
 			let Some(entry) = storage.entries.get_mut(param_id) else { continue };
 			let Some(ticks) = entry.fulfillers.get_mut(&source) else { continue };
 			ticks.drain(..ticks.partition_point(|&w| w <= dirty_state));

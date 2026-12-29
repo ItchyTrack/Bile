@@ -108,6 +108,7 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 			return;
 		}
 		let (mut slot_data, _, mut output, ..) = access.get_mut(slot).expect("query slot missing");
+		let slot_data = &mut *slot_data;
 		for &(param_id, allowed_tick) in releases {
 			release_hold_id(&mut slot_data.active, param_id, allowed_tick, |range| {
 				if range.is_all() {
