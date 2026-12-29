@@ -217,21 +217,21 @@ fn request_wanted<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, 
 }
 
 // Right away, so a want that moves to another entity in the same frame keeps the data
-fn want_added<DT: ComponentData>(add: On<Add<Want<DT>>>, wants: Query<&Want<DT>>, mut storage: ResMut<ComponentStorage<DT>>) {
-	let params = &wants.get(add.entity).expect("It was just added").params;
+fn want_inserted<DT: ComponentData>(insert: On<Insert<Want<DT>>>, wants: Query<&Want<DT>>, mut storage: ResMut<ComponentStorage<DT>>) {
+	let params = &wants.get(insert.entity).expect("It was just inserted").params;
 	let storage = &mut *storage;
 	let (param_id, _) = storage.core.params.allocate(params);
 	let entry = storage.core.entries.get_or_default(param_id);
-	entry.extra.wanting.insert(add.entity);
+	entry.extra.wanting.insert(insert.entity);
 	entry.pinned = true;
 	storage.moved.insert(param_id);
 	storage.unsatisfied.insert(param_id);
 }
 
-fn unwant_removed<DT: ComponentData>(
-	remove: On<Remove<Want<DT>>>, wants: Query<(&Want<DT>, Option<&DT::Component>)>, mut storage: ResMut<ComponentStorage<DT>>,
+fn want_discarded<DT: ComponentData>(
+	discard: On<Discard<Want<DT>>>, wants: Query<(&Want<DT>, Option<&DT::Component>)>, mut storage: ResMut<ComponentStorage<DT>>,
 ) {
-	let (want, component) = wants.get(remove.entity).expect("The Want is only removed after this");
+	let (want, component) = wants.get(discard.entity).expect("The old Want is still present during Discard");
 	let storage = &mut *storage;
 	let Some(param_id) = storage.core.params.id(&want.params) else {
 		return;
@@ -239,10 +239,10 @@ fn unwant_removed<DT: ComponentData>(
 	let Some(entry) = storage.core.entries.get_mut(param_id) else {
 		return;
 	};
-	entry.extra.wanting.remove(&remove.entity);
+	entry.extra.wanting.remove(&discard.entity);
 	// The last holder takes the data with it, so it is moved back to the column.
 	entry.pinned = !entry.extra.wanting.is_empty();
-	if entry.extra.holders.remove(&remove.entity)
+	if entry.extra.holders.remove(&discard.entity)
 		&& entry.extra.holders.is_empty()
 		&& let Some(stored) = &mut entry.stored
 		&& stored.data.is_none()
@@ -334,8 +334,8 @@ impl AddComponentData for App {
 				),
 			)
 			.add_systems(PassDataSchedule, passes::<DT>.in_set(PassDataSet::<DT>::Storage).run_if(has_passes::<DT>))
-			.add_observer(want_added::<DT>)
-			.add_observer(unwant_removed::<DT>)
+			.add_observer(want_inserted::<DT>)
+			.add_observer(want_discarded::<DT>)
 			.add_systems(
 				BileDataSchedule,
 				(

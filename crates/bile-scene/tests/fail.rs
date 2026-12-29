@@ -778,3 +778,30 @@ test_storages!(
 	data_stays_when_there_is_no_newer,
 	requesters_fail_when_nothing_else_has_the_data,
 );
+
+#[test]
+fn replacing_a_want_cancels_the_old_request_and_loads_the_new_one() {
+	use bile_components::Want;
+
+	let mut test = Test::<Name>::new(1, |app| {
+		app.add_plugins(BileDataPlugin).add_component_data::<Name>();
+	});
+	let entity = test.app.world_mut().spawn(Want::<Name>::new(1)).id();
+	test.app.update();
+	let first = test.source(test.first).param_id.unwrap();
+	test.app.world_mut().entity_mut(entity).insert(Want::<Name>::new(2));
+	test.app.update();
+	let source = test.source(test.first);
+	assert_eq!(source.canceled, 1);
+	let second = source.param_id.unwrap();
+	assert_ne!(first, second);
+	let world = test.app.world_mut();
+	world.get_mut::<Fulfiller<Name>>(test.first).unwrap().passes.push(StoragePassDataArgs {
+		param_id: second,
+		dirty_state: UP_TO_DATE,
+		data: Some(NameComponent),
+	});
+	test.app.update();
+	assert!(test.app.world().get::<Want<Name>>(entity).unwrap().is_resolved());
+	assert!(test.app.world().get::<NameComponent>(entity).is_some());
+}
