@@ -25,7 +25,7 @@ use bile_data::{
 	},
 	streaming::{
 		api as stream,
-		gather::{BileRegisterGather, GatherCancels, GatherRequests, ProducerDirties, ProducerFinishes, ProducerPushes},
+		gather::{BileRegisterGather, GatherCancels, GatherRequests, ProducerDirties, ProducerFailures, ProducerFinishes, ProducerPushes},
 		storage::BileAddStreamingStorage,
 	},
 };
@@ -52,6 +52,7 @@ fn stream_reader<DT: DataType>(requests: stream::Requests<DT>) -> impl Bundle {
 		stream::Dirtied::<DT>::default(),
 		stream::Pushed::<DT>::default(),
 		stream::Finished::<DT>::default(),
+		stream::Failed::<DT>::default(),
 	)
 }
 
@@ -75,7 +76,12 @@ fn fulfiller<DT: DataType>() -> impl Bundle {
 }
 
 fn producer<DT: DataType>() -> impl Bundle {
-	(ProducerPushes::<DT>::default(), ProducerFinishes::<DT>::default(), ProducerDirties::<DT>::default())
+	(
+		ProducerPushes::<DT>::default(),
+		ProducerFinishes::<DT>::default(),
+		ProducerDirties::<DT>::default(),
+		ProducerFailures::<DT>::default(),
+	)
 }
 
 fn numbers() -> App {
@@ -806,4 +812,118 @@ fn bidding_only_marks_the_cost_column_changed() {
 	assert!(!source.get_ref::<Passes<Number>>().unwrap().is_changed());
 	assert!(!source.get_ref::<Dirties<Number>>().unwrap().is_changed());
 	assert!(!source.get_ref::<Failures<Number>>().unwrap().is_changed());
+}
+
+#[test]
+fn streaming_failures_respect_cutoffs_and_dirty_started_streams() {
+	use bile_data::setup::DirtiedTick;
+
+	let mut app = App::new();
+	app.add_plugins((MinimalPlugins, BileDataPlugin)).add_streaming_storage::<Number>();
+	app.add_systems(
+		RequestSchedule,
+		(|costs: Res<bile_data::streaming::storage::Costs<Number>>, mut source: Single<&mut stream::FulfillerCosts<Number>>| {
+			source.costs.resize(costs.requests.len(), Some(1.0));
+		})
+		.in_set(bile_data::streaming::DataSet::<Number>::ReturnCosts)
+		.run_if(bile_data::streaming::storage::Costs::<Number>::pending),
+	);
+	let source = app
+		.world_mut()
+		.spawn((
+			stream::FulfillerCosts::<Number>::default(),
+			stream::FulfillerRequests::<Number>::default(),
+			stream::FulfillerCancels::<Number>::default(),
+			stream::Dirties::<Number>::default(),
+			stream::Pushes::<Number>::default(),
+			stream::Finishes::<Number>::default(),
+			stream::Failures::<Number>::default(),
+		))
+		.id();
+
+	let before = DirtyState::Dirty(DirtiedTick(5));
+	let mut pids = IdAllocator::<stream::RequesterParamId>::default();
+	let mut sids = IdAllocator::<stream::RequesterStreamId>::default();
+	let old_param = pids.alloc();
+	let new_param = pids.alloc();
+	let mut old_reqs = stream::Requests::<Number>::default();
+	old_reqs.requests.push(stream::StorageRequestArgs { stream_id: sids.alloc(), param_id: old_param, params: 7, allowed_tick: before });
+	let mut new_reqs = stream::Requests::<Number>::default();
+	new_reqs.requests.push(stream::StorageRequestArgs { stream_id: sids.alloc(), param_id: new_param, params: 7, allowed_tick: DirtyState::UpToDate });
+	let old_reader = app.world_mut().spawn(stream_reader(old_reqs)).id();
+	let new_reader = app.world_mut().spawn(stream_reader(new_reqs)).id();
+	flush(app.world_mut());
+
+	let dispatched: Vec<_> = app.world_mut().get_mut::<stream::FulfillerRequests<Number>>(source).unwrap().requests.drain(..).collect();
+	let old_stream = dispatched.iter().find(|r| r.allowed_tick == before).unwrap();
+	let new_stream = dispatched.iter().find(|r| r.allowed_tick == DirtyState::UpToDate).unwrap();
+	// Start the newer stream so failing it also sends a dirty notification.
+	app.world_mut().get_mut::<stream::Pushes<Number>>(source).unwrap().pushes.push(stream::StoragePushArgs {
+		stream_id: new_stream.stream_id,
+		dirty_state: DirtyState::UpToDate,
+		data: 1,
+	});
+	flush(app.world_mut());
+
+	app.world_mut().get_mut::<stream::Failures<Number>>(source).unwrap().fails.push(stream::FailArgs {
+		param_id: new_stream.param_id,
+		oldest: Some(DirtiedTick(5)),
+	});
+	flush(app.world_mut());
+
+	assert!(app.world().get::<stream::Failed<Number>>(old_reader).unwrap().failed.is_empty());
+	assert!(app.world().get::<stream::Dirtied<Number>>(old_reader).unwrap().dirtied.is_empty());
+	assert_eq!(
+		app.world().get::<stream::Failed<Number>>(new_reader).unwrap().failed,
+		[stream::RequesterFailArgs { param_id: new_param, oldest: Some(DirtiedTick(5)) }],
+	);
+	assert_eq!(app.world().get::<stream::Dirtied<Number>>(new_reader).unwrap().dirtied.len(), 1);
+
+	// The older stream is unaffected and can still push and finish.
+	app.world_mut().get_mut::<stream::Pushes<Number>>(source).unwrap().pushes.push(stream::StoragePushArgs {
+		stream_id: old_stream.stream_id,
+		dirty_state: before,
+		data: 9,
+	});
+	app.world_mut().get_mut::<stream::Finishes<Number>>(source).unwrap().finishes.push(old_stream.stream_id);
+	flush(app.world_mut());
+	assert_eq!(app.world().get::<stream::Pushed<Number>>(old_reader).unwrap().pushes.len(), 1);
+	assert_eq!(app.world().get::<stream::Finished<Number>>(old_reader).unwrap().finishes.len(), 1);
+}
+
+#[test]
+fn gathered_stream_failure_drops_stream_and_ignores_late_producer_output() {
+	let mut app = App::new();
+	app.add_plugins((MinimalPlugins, BileDataPlugin)).add_streaming_storage::<Number>().register_gather::<Number>();
+	let a = app.world_mut().spawn(producer::<Number>()).id();
+	let b = app.world_mut().spawn(producer::<Number>()).id();
+	let mut pids = IdAllocator::<stream::RequesterParamId>::default();
+	let mut sids = IdAllocator::<stream::RequesterStreamId>::default();
+	let param_id = pids.alloc();
+	let mut reqs = stream::Requests::<Number>::default();
+	reqs.requests.push(stream_request(sids.alloc(), param_id, 5));
+	let reader = app.world_mut().spawn(stream_reader(reqs)).id();
+	flush(app.world_mut());
+
+	let upstream = app.world_mut().resource_mut::<GatherRequests<Number>>().requests.pop().unwrap();
+	app.world_mut().get_mut::<ProducerFailures<Number>>(a).unwrap().fails.push(stream::FailArgs {
+		param_id: upstream.param_id,
+		oldest: None,
+	});
+	flush(app.world_mut());
+	assert_eq!(
+		app.world().get::<stream::Failed<Number>>(reader).unwrap().failed,
+		[stream::RequesterFailArgs { param_id, oldest: None }],
+	);
+
+	// Late output from the other producer is dropped cleanly.
+	app.world_mut().get_mut::<ProducerPushes<Number>>(b).unwrap().pushes.push(stream::StoragePushArgs {
+		stream_id: upstream.stream_id,
+		dirty_state: DirtyState::UpToDate,
+		data: 123,
+	});
+	app.world_mut().get_mut::<ProducerFinishes<Number>>(b).unwrap().finishes.push(upstream.stream_id);
+	flush(app.world_mut());
+	assert!(app.world().get::<stream::Pushed<Number>>(reader).unwrap().pushes.is_empty());
+	assert!(app.world().get::<stream::Finished<Number>>(reader).unwrap().finishes.is_empty());
 }

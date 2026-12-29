@@ -1,6 +1,6 @@
 //! Streaming columns. Each requester owns its request, cancel, and reply columns using requester-local
 //! [`RequesterParamId`] and [`RequesterStreamId`]. Storage remaps them per requester entity to shared upstream work.
-use crate::{ArenaId, DataType, DirtyState, ParamId, cancel_range::CancelRange};
+use crate::{ArenaId, DataType, DirtyState, ParamId, cancel_range::CancelRange, setup::DirtiedTick};
 use bevy::prelude::*;
 
 // ============================ Requester ============================
@@ -67,11 +67,21 @@ pub struct FinishArgs {
 	pub param_id: RequesterParamId,
 }
 
+/// Failure delivered from storage to a requester.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequesterFailArgs {
+	pub param_id: RequesterParamId,
+	/// The oldest tick that clean data can not be provided for, so streams with `allowed_tick <= Dirty(oldest)`
+	/// are unaffected. None if all streams for this parameter failed.
+	pub oldest: Option<DirtiedTick>,
+}
+
 column!(Requests<DT>, pub requests: StorageRequestArgs<DT>);
 column!(Cancels<DT>, pub cancels: RequesterCancelArgs);
 column!(Dirtied<DT>, pub dirtied: RequesterDirtyDataArgs<DT>);
 column!(Pushed<DT>, pub pushes: PushArgs<DT>);
 column!(Finished<DT>, pub finishes: FinishArgs);
+column!(Failed<DT>, pub failed: RequesterFailArgs);
 
 /// Entities whose [`Requests<DT>`] component was despawned or replaced.
 #[derive(Resource)]
@@ -134,9 +144,24 @@ pub struct DirtyDataArgs<DT: DataType> {
 	pub diff: Option<DT::Diff>,
 }
 
+/// Failure sent from a fulfiller to storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FailArgs {
+	pub param_id: ParamId,
+	/// The oldest tick that clean data can not be provided for, so streams with `allowed_tick <= Dirty(oldest)`
+	/// are unaffected. None if all streams for this parameter failed.
+	pub oldest: Option<DirtiedTick>,
+}
+
+impl FailArgs {
+	/// Checks if a stream for data with this dirty state fails.
+	pub fn fails(&self, dirty_state: DirtyState) -> bool { self.oldest.is_none_or(|tick| dirty_state > DirtyState::Dirty(tick)) }
+}
+
 column!(FulfillerCosts<DT>, pub costs: Option<f32>);
 column!(FulfillerRequests<DT>, pub requests: RequestArgs<DT>);
 column!(FulfillerCancels<DT>, pub cancels: CancelArgs);
 column!(Pushes<DT>, pub pushes: StoragePushArgs<DT>);
 column!(Finishes<DT>, pub finishes: StreamId);
 column!(Dirties<DT>, pub dirtied: DirtyDataArgs<DT>);
+column!(Failures<DT>, pub fails: FailArgs);

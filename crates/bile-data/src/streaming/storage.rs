@@ -29,6 +29,7 @@ struct Subscriber {
 struct Stream {
 	param_id: ParamId,
 	allowed_tick: DirtyState,
+	source: Option<Entity>,
 	subscribers: SmallVec<[Subscriber; 2]>,
 	started: bool,
 	finished: bool,
@@ -68,7 +69,10 @@ impl<DT: DataType> Storage<DT> {
 		self.requester_params.entry(entity).or_default().insert(local_param, param_id);
 		let stream_id = *self.open.entry((param_id, allowed_tick)).or_insert_with(|| {
 			let stream_id = self.ids.alloc();
-			self.streams.insert(stream_id, Stream { param_id, allowed_tick, subscribers: default(), started: false, finished: false });
+			self.streams.insert(
+				stream_id,
+				Stream { param_id, allowed_tick, source: None, subscribers: default(), started: false, finished: false },
+			);
 			self.by_param.get_or_default(param_id).push(stream_id);
 			costs.requests.push(RequestArgs { stream_id, param_id, params: params.clone(), allowed_tick });
 			stream_id
@@ -192,9 +196,13 @@ fn pass<DT: DataType>(
 	}
 }
 
-fn dirty<DT: DataType>(storage: Res<Storage<DT>>, mut nodes: Query<&mut Dirties<DT>>, mut replies: Query<&mut Dirtied<DT>>, work: Res<DirtyWork>) {
+fn dirty<DT: DataType>(
+	mut storage: ResMut<Storage<DT>>, mut dirties: Query<&mut Dirties<DT>>, mut failures: Query<(Entity, &mut Failures<DT>)>,
+	mut replies: Query<&mut Dirtied<DT>>, mut failed_replies: Query<&mut Failed<DT>>, work: Res<DirtyWork>,
+) {
+	let storage = &mut *storage;
 	let mut notified = false;
-	for mut node in &mut nodes {
+	for mut node in &mut dirties {
 		for DirtyDataArgs { param_id, mut diff } in node.dirtied.drain(..) {
 			let Some(ids) = storage.by_param.get(param_id) else { continue };
 			let mut seen = FxSmallSet::<4, Entity>::default();
@@ -214,13 +222,66 @@ fn dirty<DT: DataType>(storage: Res<Storage<DT>>, mut nodes: Query<&mut Dirties<
 			}
 		}
 	}
+	for (source, mut failures) in &mut failures {
+		failures.fails.sort_by_key(|args| (args.param_id, args.oldest));
+		failures.fails.dedup_by_key(|args| args.param_id);
+		for args in failures.fails.drain(..) {
+			let param_id = args.param_id;
+			let Some(ids) = storage.by_param.get_mut(param_id) else { continue };
+			let mut failed_subs: FxHashMap<(Entity, RequesterParamId), DirtyState> = default();
+			ids.retain(|&mut id| {
+				let stream = &storage.streams[id];
+				if stream.source != Some(source) || !args.fails(stream.allowed_tick) {
+					return true;
+				}
+				if !stream.started {
+					storage.open.remove(&(param_id, stream.allowed_tick));
+				}
+				for sub in &stream.subscribers {
+					if stream.started
+						&& let Ok(mut reply) = replies.get_mut(sub.entity)
+					{
+						reply.dirtied.push(RequesterDirtyDataArgs { param_id: sub.param_id, diff: None });
+						notified = true;
+					}
+					failed_subs
+						.entry((sub.entity, sub.param_id))
+						.and_modify(|first| *first = (*first).min(stream.allowed_tick))
+						.or_insert(stream.allowed_tick);
+				}
+				storage.streams.remove(id);
+				storage.ids.free(id);
+				false
+			});
+			for ((entity, local), first_failed) in failed_subs {
+				let max_kept_below = ids
+					.iter()
+					.map(|&id| &storage.streams[id])
+					.filter(|stream| stream.allowed_tick < first_failed && stream.subscribers.iter().any(|sub| sub.entity == entity && sub.param_id == local))
+					.filter_map(|stream| match stream.allowed_tick {
+						DirtyState::Dirty(t) => Some(t),
+						DirtyState::UpToDate => None,
+					})
+					.max();
+				let oldest = args.oldest.max(max_kept_below);
+				if let Ok(mut out) = failed_replies.get_mut(entity) {
+					out.failed.push(RequesterFailArgs { param_id: local, oldest });
+				}
+			}
+			if ids.is_empty() {
+				storage.by_param.remove(param_id);
+				storage.params.remove(param_id);
+			}
+		}
+	}
 	if notified {
 		work.propagate_again();
 	}
 }
 
 fn dispatch<DT: DataType>(
-	mut costs: ResMut<Costs<DT>>, mut nodes: Query<(Entity, &mut FulfillerCosts<DT>)>, mut requests: Query<&mut FulfillerRequests<DT>>,
+	mut storage: ResMut<Storage<DT>>, mut costs: ResMut<Costs<DT>>, mut nodes: Query<(Entity, &mut FulfillerCosts<DT>)>,
+	mut requests: Query<&mut FulfillerRequests<DT>>,
 ) {
 	for (_, node) in &nodes {
 		assert_eq!(node.costs.len(), costs.requests.len(), "expected one cost per stream");
@@ -228,6 +289,9 @@ fn dispatch<DT: DataType>(
 	for (i, request) in costs.requests.drain(..).enumerate() {
 		let winner = nodes.iter().filter_map(|(entity, node)| Some((node.costs[i]?, entity))).min_by(|a, b| a.0.total_cmp(&b.0));
 		let (_, entity) = winner.unwrap_or_else(|| panic!("No fulfiller of {} can fulfill the request", std::any::type_name::<DT>()));
+		if let Some(stream) = storage.streams.get_mut(request.stream_id) {
+			stream.source = Some(entity);
+		}
 		requests.get_mut(entity).unwrap().requests.push(request);
 	}
 	for (_, mut node) in &mut nodes {
@@ -261,9 +325,9 @@ impl BileAddStreamingStorage for App {
 			)
 			.add_systems(
 				PropagateDirtySchedule,
-				dirty::<DT>
-					.in_set(DataSet::<DT>::PropagateDirty)
-					.run_if(|nodes: Query<&Dirties<DT>>| nodes.iter().any(|node| !node.dirtied.is_empty())),
+				dirty::<DT>.in_set(DataSet::<DT>::PropagateDirty).run_if(|dirties: Query<&Dirties<DT>>, failures: Query<&Failures<DT>>| {
+					dirties.iter().any(|d| !d.dirtied.is_empty()) || failures.iter().any(|f| !f.fails.is_empty())
+				}),
 			)
 			.add_systems(
 				PassDataSchedule,

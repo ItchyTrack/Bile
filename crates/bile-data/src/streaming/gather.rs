@@ -9,6 +9,7 @@ use smallvec::SmallVec;
 column!(ProducerPushes<DT>, pub pushes: StoragePushArgs<DT>);
 column!(ProducerFinishes<DT>, pub finishes: StreamId);
 column!(ProducerDirties<DT>, pub dirtied: DirtyDataArgs<DT>);
+column!(ProducerFailures<DT>, pub fails: FailArgs);
 
 resource_column!(GatherRequests<DT>, pub requests: RequestArgs<DT>);
 resource_column!(GatherCancels<DT>, pub cancels: CancelArgs);
@@ -122,6 +123,37 @@ pub fn dirty<DT: DataType>(mut node: Single<&mut Dirties<DT>, With<Gather<DT>>>,
 	}
 }
 
+/// Forward producer failures to streaming storage and drop affected active streams.
+pub fn fail<DT: DataType>(
+	gather: Single<(&mut Gather<DT>, &mut Failures<DT>)>, mut producers: Query<(Entity, &mut ProducerFailures<DT>)>,
+) {
+	let (mut gather, mut node) = gather.into_inner();
+	let gather = &mut *gather;
+	for (entity, mut producer) in &mut producers {
+		producer.fails.sort_by_key(|args| (args.param_id, args.oldest));
+		producer.fails.dedup_by_key(|args| args.param_id);
+		for args in producer.fails.drain(..) {
+			let Some(ids) = gather.by_param.get_mut(&args.param_id) else { continue };
+			let mut failed = false;
+			ids.retain(|id| {
+				let stream = &gather.streams[id];
+				if !stream.remaining.contains(&entity) || !args.fails(stream.tick) {
+					return true;
+				}
+				gather.streams.remove(id);
+				failed = true;
+				false
+			});
+			if ids.is_empty() {
+				gather.by_param.remove(&args.param_id);
+			}
+			if failed {
+				node.fails.push(args);
+			}
+		}
+	}
+}
+
 pub trait BileRegisterGather {
 	fn register_gather<DT: DataType>(&mut self) -> &mut Self;
 }
@@ -138,6 +170,7 @@ impl BileRegisterGather for App {
 			FulfillerRequests::<DT>::default(),
 			FulfillerCancels::<DT>::default(),
 			Dirties::<DT>::default(),
+			Failures::<DT>::default(),
 			Pushes::<DT>::default(),
 			Finishes::<DT>::default(),
 		));
@@ -162,9 +195,14 @@ impl BileRegisterGather for App {
 		)
 		.add_systems(
 			PropagateDirtySchedule,
-			dirty::<DT>
-				.before(DataSet::<DT>::PropagateDirty)
-				.run_if(|nodes: Query<&ProducerDirties<DT>>| nodes.iter().any(|n| !n.dirtied.is_empty())),
+			(
+				dirty::<DT>
+					.before(DataSet::<DT>::PropagateDirty)
+					.run_if(|nodes: Query<&ProducerDirties<DT>>| nodes.iter().any(|n| !n.dirtied.is_empty())),
+				fail::<DT>
+					.before(DataSet::<DT>::PropagateDirty)
+					.run_if(|nodes: Query<&ProducerFailures<DT>>| nodes.iter().any(|n| !n.fails.is_empty())),
+			),
 		)
 		.add_systems(
 			PassDataSchedule,
