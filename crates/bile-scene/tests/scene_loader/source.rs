@@ -37,7 +37,7 @@ pub struct TestSource {
 	pub passing: Vec<TestGiven>,
 	pub awaited: HashMap<SceneNodeId, DirtyState>, // taken, but the previous source did not pass them yet
 	pub own_requests: HashMap<simple_api::RequesterParamId, SceneNodeId>, // for what it takes
-	own_ids: IdAllocator<simple_api::RequesterParamId>,
+	pub(super) own_ids: IdAllocator<simple_api::RequesterParamId>,
 	pub slow: HashSet<SceneNodeId>, // not passed yet
 	pub slow_lists: bool,
 	pub slow_children: bool,
@@ -149,7 +149,13 @@ impl TestSource {
 impl TestSource {
 	fn request_nodes(&mut self, requests: &mut Vec<simple_api::RequestArgs<SceneNodeData>>) {
 		for simple_api::RequestArgs { param_id, params: id, allowed_tick } in requests.drain(..) {
-			if self.lost.contains_key(&id) && self.passing.iter().any(|p| p.id == id) { continue; }
+			if let Some(&dirty_state) = self.lost.get(&id) {
+				// An earlier handoff of this node may still be waiting for its own snapshot.
+				if !self.passing.iter().any(|p| p.id == id && p.dirty_state >= allowed_tick) {
+					self.queue_handoff(id, param_id, dirty_state);
+				}
+				continue;
+			}
 			let reader = self.readers.entry(id).or_default();
 			reader.param_id = Some(param_id);
 			reader.waiting.insert(allowed_tick);
@@ -168,6 +174,12 @@ impl TestSource {
 }
 
 impl TestSource {
+	fn queue_handoff(&mut self, id: SceneNodeId, param_id: ParamId, dirty_state: DirtyState) {
+		let entry = self.entries.get(&id).copied();
+		let awaited = self.awaited.remove(&id);
+		self.passing.push(TestGiven { id, param_id, entry, dirty_state, awaited });
+	}
+
 	fn lose_ownership(&mut self, params: &[SceneNodeId], tick: DirtiedTick) -> SmallVec<[ParamId; 4]> {
 		let dirty_state = DirtyState::Dirty(tick);
 		let mut requested = SmallVec::new();
@@ -182,10 +194,11 @@ impl TestSource {
 				if !list.unanswered.is_empty() { list.lost = Some((id, dirty_state)); }
 				self.lists.insert(param_id, list);
 			}
-			let awaited = self.awaited.remove(&id);
 			let Some(TestReader { param_id: Some(param_id), waiting, .. }) = self.readers.remove(&id) else { continue };
 			requested.push(param_id);
-			if waiting.iter().any(|&allowed_tick| allowed_tick <= dirty_state) { self.passing.push(TestGiven { id, param_id, entry: self.entries.get(&id).copied(), dirty_state, awaited }); }
+			if waiting.iter().any(|&allowed_tick| allowed_tick <= dirty_state) {
+				self.queue_handoff(id, param_id, dirty_state);
+			}
 		}
 		requested
 	}
@@ -280,15 +293,6 @@ pub fn pass_test_data(
 	let mut passes: Vec<_> = source.passing.extract_if(.., |lost| lost.awaited.is_none() && !source.slow.contains(&lost.id))
 		.map(|TestGiven { param_id, entry, dirty_state, .. }| simple_api::StoragePassDataArgs { param_id, dirty_state, data: entry })
 		.collect();
-	let lost_ids: Vec<SceneNodeId> = source.readers.iter()
-		.filter(|(id, reader)| !reader.waiting.is_empty() && !source.slow.contains(*id) && !source.awaited.contains_key(*id))
-		.filter_map(|(&id, _)| source.lost.contains_key(&id).then_some(id))
-		.collect();
-	for id in lost_ids {
-		let reader = source.readers.remove(&id).unwrap();
-		let dirty_state = source.lost[&id];
-		passes.push(simple_api::StoragePassDataArgs { param_id: reader.param_id.unwrap(), dirty_state, data: source.entries.get(&id).copied() });
-	}
 	for (id, reader) in &mut source.readers {
 		if reader.waiting.is_empty() || source.slow.contains(id) || source.awaited.contains_key(id) { continue; }
 		reader.waiting.clear();

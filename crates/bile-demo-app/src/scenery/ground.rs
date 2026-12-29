@@ -74,17 +74,16 @@ impl GroundTile {
 
 impl RockGround {
 	pub(super) fn request(&mut self, requests: &mut simple_api::Requests<Heightmap>, tile_key: TileKey, allowed_tick: DirtyState) {
-		let has = |tile: &GroundTile| {
-			tile.requested >= Some(allowed_tick) || tile.heights.as_ref().is_some_and(|(_, dirty_state)| *dirty_state >= allowed_tick)
-		};
-		if self.tiles.get(&tile_key).is_some_and(has) {
+		let tile = self.tiles.entry(tile_key).or_insert_with(|| {
+			let param_id = self.ids.alloc();
+			self.by_param.insert(param_id, tile_key);
+			GroundTile { param_id, requested: None, heights: None }
+		});
+		if tile.requested >= Some(allowed_tick) || tile.heights.as_ref().is_some_and(|(_, dirty_state)| *dirty_state >= allowed_tick) {
 			return;
 		}
-		let param_id = self.ids.alloc();
-		requests.requests.push(simple_api::StorageRequestArgs { param_id, params: tile_key, allowed_tick });
-		self.by_param.insert(param_id, tile_key);
-		let tile = self.tiles.entry(tile_key).or_insert(GroundTile { param_id, requested: None, heights: None });
-		(tile.param_id, tile.requested) = (param_id, Some(allowed_tick));
+		requests.requests.push(simple_api::StorageRequestArgs { param_id: tile.param_id, params: tile_key, allowed_tick });
+		tile.requested = Some(allowed_tick);
 	}
 
 	pub(super) fn heights(&self, tile_key: TileKey) -> Option<&(Arc<Heights>, DirtyState)> {
@@ -113,5 +112,25 @@ pub(super) fn restart_stale_ground(source: Single<(&mut ScenerySource, &mut simp
 		let SceneryNode::Rock { cell, index } = reader.node else { continue };
 		let Some(&allowed_tick) = reader.waiting.iter().max() else { continue };
 		ground.request(&mut requests, rock_tile(cell, index), allowed_tick);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use bile_data::setup::DirtiedTick;
+	use bile_math::NonZeroRegion;
+
+	#[test]
+	fn requesting_fresher_heights_reuses_the_tile_subscription() {
+		let tile = TileKey::new(NonZeroRegion::new(IVec3::ZERO, UVec3::ONE).unwrap(), 0);
+		let mut ground = RockGround::default();
+		let mut requests = simple_api::Requests::default();
+		ground.request(&mut requests, tile, DirtyState::Dirty(DirtiedTick(1)));
+		ground.request(&mut requests, tile, DirtyState::UpToDate);
+
+		assert_eq!(requests.requests.len(), 2);
+		assert_eq!(requests.requests[0].param_id, requests.requests[1].param_id);
+		assert_eq!(ground.by_param.len(), 1);
 	}
 }

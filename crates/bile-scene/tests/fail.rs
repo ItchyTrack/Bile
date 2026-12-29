@@ -164,7 +164,7 @@ impl<DT: DataType<Data: Default>> Test<DT> {
 	fn request(&mut self, reader: Option<Entity>, allowed_tick: DirtyState) -> Entity {
 		let reader = reader.unwrap_or_else(|| self.app.world_mut().spawn(Reader::default()).id());
 		let world = self.app.world_mut();
-		let mut reader_comp = world.get_mut::<Reader>(reader).unwrap();
+		let reader_comp = world.get_mut::<Reader>(reader).unwrap().into_inner();
 		let param_id = *reader_comp.param_id.get_or_insert_with(|| reader_comp.ids.alloc());
 		world.get_mut::<Requests<DT>>(reader).unwrap().requests.push(StorageRequestArgs {
 			param_id,
@@ -235,7 +235,7 @@ fn failed_requests_notify_requesters_and_ignore_stale_passes<DT: DataType<Data: 
 	test.request(Some(reader), UP_TO_DATE);
 	assert_eq!(test.source(second).requested, [UP_TO_DATE]);
 	test.pass(second, UP_TO_DATE);
-	let Reader { passed, dirtied, failed } = test.reader(reader);
+	let Reader { passed, dirtied, failed, .. } = test.reader(reader);
 	assert_eq!((&passed[..], *dirtied, failed.len()), (&[UP_TO_DATE][..], 0, 1));
 }
 

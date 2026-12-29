@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use bevy::prelude::*;
-use bile_data::{DirtyState, ParamId};
+use bile_data::{DirtyState, simple::api::RequesterParamId};
 use bile_scene::{LoaderNodes, SceneNodeEntry, SceneNodeId, UnloadedNode};
 
 use crate::{readers::{Reader, cancel_read, read}, setup::*};
@@ -20,7 +20,7 @@ fn edit_randomly(seed: u64) {
 	let mut app = app();
 	let mut expected = ExpectedScene(source(&mut app).entries.iter().filter(|(_, entry)| !entry.unloaded).map(|(&id, &entry)| (id, entry)).collect());
 	let reader = app.world_mut().spawn(Reader::default()).id();
-	let mut read_params: HashMap<SceneNodeId, ParamId> = HashMap::new();
+	let mut read_params: HashMap<SceneNodeId, RequesterParamId> = HashMap::new();
 	let mut other_loaders: Vec<(Entity, Request)> = Vec::new();
 	for step in 0..25 {
 		edit(&mut app, &mut expected, &mut random);

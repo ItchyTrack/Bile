@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use bevy::prelude::*;
-use bile_data::{DirtyState, IdAllocator, cancel_range::CancelRange, simple::api as simple_api, streaming::api as streaming_api};
+use bile_data::{DirtyState, IdAllocator, ParamIdAllocator, cancel_range::CancelRange, simple::api as simple_api, streaming::api as streaming_api};
 use bile_scene::{SceneChildrenData, SceneNodeData, SceneNodeId, SceneNodesData, SceneNodesDiff};
 
 use crate::setup::{Request, scene_request};
@@ -11,7 +11,7 @@ use crate::setup::{Request, scene_request};
 /// Counts what it is told about the nodes it requested.
 #[derive(Component, Default)]
 pub struct Reader {
-	ids: IdAllocator<simple_api::RequesterParamId>,
+	ids: ParamIdAllocator<SceneNodeId>,
 	pub dirtied: usize,
 }
 
@@ -24,7 +24,8 @@ impl Reader {
 }
 
 pub fn read(app: &mut App, reader: Entity, id: SceneNodeId, allowed_tick: DirtyState) -> simple_api::RequesterParamId {
-	let param_id = app.world_mut().get_mut::<Reader>(reader).unwrap().ids.alloc();
+	let (id_for_request, _) = app.world_mut().get_mut::<Reader>(reader).unwrap().ids.allocate(&id);
+	let param_id = simple_api::RequesterParamId(id_for_request);
 	app.world_mut().get_mut::<simple_api::Requests<SceneNodeData>>(reader).unwrap().requests.push(simple_api::StorageRequestArgs {
 		param_id,
 		params: id,
@@ -35,7 +36,7 @@ pub fn read(app: &mut App, reader: Entity, id: SceneNodeId, allowed_tick: DirtyS
 }
 
 pub fn cancel_read(app: &mut App, reader: Entity, param_id: simple_api::RequesterParamId) {
-	app.world_mut().get_mut::<Reader>(reader).unwrap().ids.free(param_id);
+	app.world_mut().get_mut::<Reader>(reader).unwrap().ids.remove(param_id.0);
 	app.world_mut().get_mut::<simple_api::Cancels<SceneNodeData>>(reader).unwrap().cancels.push(simple_api::RequesterCancelArgs {
 		param_id,
 		range: CancelRange::ALL,

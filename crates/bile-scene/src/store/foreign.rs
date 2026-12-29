@@ -17,7 +17,7 @@ pub(super) struct ForeignNodes {
 	pub wanted: FxHashSet<SceneNodeId>,
 	pub changed: bool, // if new data was passed, reset by apply_edits
 	pub failed: Vec<SceneNodeId>, // the requests for these nodes failed, cleared by apply_edits
-	pub ids: IdAllocator<RequesterParamId>,
+	ids: IdAllocator<RequesterParamId>,
 	requested: FxHashMap<SceneNodeId, ForeignNode>,
 	by_param: IdMap<RequesterParamId, SceneNodeId>,
 }
@@ -79,18 +79,29 @@ pub(super) fn cancel_foreign_nodes(store: Single<(&mut ForeignNodes, &mut Cancel
 	}
 }
 
-pub(super) fn request_foreign_nodes(store: Single<(&mut ForeignNodes, &mut Requests<SceneNodeData>)>, tick: Res<StateTick>) {
-	let (mut foreign, mut requests) = store.into_inner();
+pub(super) fn request_foreign_nodes(
+	store: Single<(&super::SceneStore, &mut ForeignNodes, &mut Requests<SceneNodeData>)>, tick: Res<StateTick>,
+) {
+	let (store, mut foreign, mut requests) = store.into_inner();
 	let ForeignNodes { wanted, ids, requested, by_param, .. } = &mut *foreign;
-	let missing: Vec<SceneNodeId> = wanted.iter().copied().filter(|id| requested.get(id).is_none_or(|node| node.stale && !node.waiting)).collect();
-	if missing.is_empty() { return; }
-	let allowed_tick = DirtyState::Dirty(tick.currently_clean_dirtied_tick());
-	for id in missing {
-		let param_id = ids.alloc();
-		requests.requests.push(StorageRequestArgs { param_id, params: id, allowed_tick });
-		by_param.insert(param_id, id);
-		let was_known = requested.get(&id).is_some_and(|node| node.known);
-		requested.insert(id, ForeignNode { param_id, known: was_known, waiting: true, stale: false });
+	let now = DirtyState::Dirty(tick.dirtied_tick());
+	for &id in wanted.iter() {
+		// A handoff needs the previous owner's snapshot. Queue it only if the store still awaits it after cancellation.
+		let allowed_tick = if let Some(&awaited) = store.awaited.get(&id) {
+			if awaited != now { continue; }
+			awaited
+		} else {
+			if requested.get(&id).is_some_and(|node| node.waiting || !node.stale) { continue; }
+			DirtyState::Dirty(tick.currently_clean_dirtied_tick())
+		};
+		let node = requested.entry(id).or_insert_with(|| {
+			let param_id = ids.alloc();
+			by_param.insert(param_id, id);
+			ForeignNode { param_id, known: false, waiting: false, stale: false }
+		});
+		node.waiting = true;
+		node.stale = false;
+		requests.requests.push(StorageRequestArgs { param_id: node.param_id, params: id, allowed_tick });
 	}
 }
 

@@ -4,7 +4,7 @@ use bile_data::{
 	ParamId,
 	StateTick,
 	setup::DirtiedTick,
-	simple::{api as simple_api, ownership::Take},
+	simple::ownership::Take,
 };
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
@@ -24,23 +24,16 @@ use crate::{SceneNodeAllocator, SceneNodeData, SceneNodeEntry, SceneNodeId, Scen
 /// Runs in [`OwnershipSet`](bile_data::simple::ownership::OwnershipSet) before `PropagateDirty`, using the nodes prepared by
 /// the previous tick's `apply_edits` (re-validating them in case anything changed).
 pub(super) fn take_nodes(
-	store: Single<(Entity, &mut SceneStore, &mut ForeignNodes, &ForeignChildren, &mut simple_api::Requests<SceneNodeData>)>,
+	store: Single<(Entity, &mut SceneStore, &ForeignNodes, &ForeignChildren)>,
 	scene: SceneNodes,
 	mut allocator: ResMut<SceneNodeAllocator>,
 	mut takes: Query<(Entity, &mut Take<SceneNodeData>)>,
 	tick: Res<StateTick>,
 	streams: Res<bile_data::streaming::storage::Storage<crate::SceneChildrenData>>,
 ) {
-	let (store_entity, mut store, mut foreign, children, mut node_requests) = store.into_inner();
-	let missing: FxHashSet<SceneNodeId> = store.missing.iter().flatten().copied().collect();
-	if missing.is_empty() { return; }
-	// Requested for Dirty(N) before the previous owners drop ownership; finish_taking reads the answers from storage.
+	let (store_entity, mut store, foreign, children) = store.into_inner();
+	if store.missing.is_empty() { return; }
 	let now = DirtyState::Dirty(tick.dirtied_tick());
-	for &id in &missing {
-		let param_id = foreign.ids.alloc();
-		node_requests.requests.push(simple_api::StorageRequestArgs { param_id, params: id, allowed_tick: now });
-	}
-
 	let store = &mut *store;
 	let mut taken = Vec::new();
 	for mut missing in std::mem::take(&mut store.missing) {
@@ -52,7 +45,7 @@ pub(super) fn take_nodes(
 			(is_parent_stored && all_have_parent(&scene, node_children, id)).then_some((id, entry, node_children))
 		}).collect();
 		let Some(entries) = entries else { continue }; // it changed after the edit was prepared, apply_edits prepares it again
-		store.continue_lists(&entries, &scene, &foreign, children);
+		store.continue_lists(&entries, &scene, foreign, children);
 		for (id, entry, node_children) in entries {
 			if let Some(param_id) = streams.param_id(&id) {
 				store.continue_children_list(param_id, id, node_children);
