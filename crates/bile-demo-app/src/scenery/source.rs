@@ -36,7 +36,6 @@ use crate::heightmap::Heightmap;
 /// The source of the generated [`SceneryNode`]s, except for those that another source has taken.
 #[derive(Component)]
 pub(super) struct ScenerySource {
-	pub self_entity: Entity,
 	pub ground: RockGround,
 	lost: HashMap<SceneNodeId, DirtyState>, // the nodes that another source has taken, dirty from its first tick on
 	lists: IdMap<ParamId, NodesList>,
@@ -74,9 +73,8 @@ pub(super) struct Reader {
 }
 
 impl ScenerySource {
-	pub(super) fn new(self_entity: Entity) -> Self {
+	pub(super) fn new() -> Self {
 		Self {
-			self_entity,
 			ground: RockGround::default(),
 			lost: HashMap::new(),
 			lists: IdMap::default(),

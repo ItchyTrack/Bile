@@ -47,7 +47,7 @@ impl ScenerySource {
 		let dirtied_tick = tick.dirtied_tick();
 		let dirtied = replies.dirtied.drain(..);
 		for simple_api::RequesterDirtyDataArgs { param_id, .. } in dirtied {
-			let RockGround { tiles, by_param, dirtied } = &mut source.ground;
+			let RockGround { tiles, by_param, dirtied, .. } = &mut source.ground;
 			let Some(&tile_key) = by_param.get(param_id) else { continue };
 			let Some(tile) = tiles.get_mut(&tile_key) else { continue };
 			tile.requested = None; // the requested heights can be older than this, so they do not count anymore
