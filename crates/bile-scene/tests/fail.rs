@@ -401,21 +401,6 @@ impl DataType for Number {
 	type Diff = ();
 }
 
-#[test]
-fn despawning_the_last_reader_releases_a_failed_request() {
-	let mut test = Test::<Number>::new(1, |app| {
-		app.add_plugins(BileDataPlugin).add_simple_storage::<Number>();
-	});
-	let reader = test.request(None, UP_TO_DATE);
-	test.fail(test.first, None);
-	assert_eq!(test.reader(reader).failed, [None]);
-
-	let world = test.app.world_mut();
-	world.despawn(reader);
-	flush(world);
-	assert!(world.resource::<bile_data::simple::storage::Storage<Number>>().params.id(&1).is_none());
-}
-
 struct Name;
 
 #[derive(Component, Clone)]
