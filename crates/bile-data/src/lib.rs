@@ -37,7 +37,6 @@ pub use setup::{
 	PropagateDirtySchedule,
 	RequestSchedule,
 	StateTick,
-	flush,
 };
 
 #[derive(Default)]

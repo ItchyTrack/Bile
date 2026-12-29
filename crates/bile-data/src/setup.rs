@@ -160,14 +160,6 @@ pub fn cancel(world: &mut World) { world.run_schedule(CancelSchedule); }
 pub fn request(world: &mut World) { world.run_schedule(RequestSchedule); }
 pub fn pass_data(world: &mut World) { world.run_schedule(PassDataSchedule); }
 
-/// Process pending columns once without running application systems or advancing the clock.
-pub fn flush(world: &mut World) {
-	propagate_dirty(world);
-	cancel(world);
-	request(world);
-	pass_data(world);
-}
-
 pub struct BileDataDefaultPlugin;
 
 impl Plugin for BileDataDefaultPlugin {
