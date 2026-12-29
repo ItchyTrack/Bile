@@ -113,18 +113,6 @@ pub struct FailArgs {
 impl FailArgs {
 	/// Checks if a request for data with this dirty state fails.
 	pub fn fails(&self, dirty_state: DirtyState) -> bool { self.oldest.is_none_or(|tick| dirty_state > DirtyState::Dirty(tick)) }
-
-	/// What fails for one requester, after a fulfiller failed with these args. The requester has the `waiting` requests, and no
-	/// other fulfiller can fulfill the `unfulfilled` ones. The oldest `unfulfilled` request of the requester fails, and every
-	/// newer request, even if it still has a fulfiller. The older requests do not fail. `None` if nothing fails.
-	pub fn for_requester(self, waiting: &[DirtyState], unfulfilled: &[DirtyState]) -> Option<Self> {
-		let oldest_unfulfilled = waiting.iter().filter(|dirty_state| unfulfilled.contains(dirty_state)).min()?;
-		let oldest = match waiting.iter().filter(|dirty_state| *dirty_state < oldest_unfulfilled).max() {
-			Some(&DirtyState::Dirty(tick)) => self.oldest.max(Some(tick)),
-			_ => self.oldest,
-		};
-		Some(Self { oldest, ..self })
-	}
 }
 
 column!(FulfillerCosts<DT>, pub costs: Option<f32>);

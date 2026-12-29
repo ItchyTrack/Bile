@@ -5,6 +5,7 @@ use bile_components::{AddComponentData, ComponentData, WantCommands};
 use bile_data::{
 	ArenaId,
 	BileDataPlugin,
+	CancelSchedule,
 	DataType,
 	DirtyState,
 	IdAllocator,
@@ -17,9 +18,8 @@ use bile_data::{
 	simple::{
 		DataSet,
 		api::{self, DirtyDataArgs, FailArgs, Requests, StoragePassDataArgs, StorageRequestArgs},
-		cost::Costs,
 		diff::{self, StorageDiffPassDataArgs},
-		storage::BileAddSimpleStorage,
+		storage::{BileAddSimpleStorage, Costs},
 	},
 };
 use bile_scene::{SceneLoaderPlugin, SceneNodeData, SceneNodeId};
@@ -82,9 +82,9 @@ struct Applier {
 	last_applied_ticks: Vec<DirtiedTick>,
 }
 
-fn diff_cost<DT: DataType>(costs: Res<Costs<DT>>, nodes: Query<(&Applier, &mut diff::Costs<DT>)>) {
+fn diff_cost<DT: DataType>(diff_costs: Res<diff::CostRequests<DT>>, nodes: Query<(&Applier, &mut diff::Costs<DT>)>) {
 	for (applier, mut node) in nodes {
-		node.costs.resize(costs.diffs.len(), (!applier.busy).then_some(10.0));
+		node.costs.resize(diff_costs.requests.len(), (!applier.busy).then_some(10.0));
 	}
 }
 
@@ -142,12 +142,13 @@ impl<DT: DataType<Data: Default>> Test<DT> {
 			.register_required_components::<Applier, diff::Costs<DT>>()
 			.register_required_components::<Applier, diff::Requests<DT>>()
 			.register_required_components::<Applier, diff::Passes<DT>>()
+			.add_systems(CancelSchedule, cancel::<DT>.after(DataSet::<DT>::Cancel))
 			.add_systems(
 				RequestSchedule,
 				(
 					cost::<DT>.in_set(DataSet::<DT>::ReturnCosts),
 					diff_cost::<DT>.in_set(DataSet::<DT>::ReturnCosts),
-					(cancel::<DT>, handle::<DT>).chain().after(DataSet::<DT>::RequestData),
+					handle::<DT>.after(DataSet::<DT>::RequestData),
 					apply::<DT>.after(DataSet::<DT>::RequestData),
 				),
 			);
@@ -222,17 +223,20 @@ impl<DT: DataType<Data: Default>> Test<DT> {
 	fn reader(&self, reader: Entity) -> &Reader { self.app.world().get(reader).unwrap() }
 }
 
-fn waiting_requests_go_to_another_fulfiller<DT: DataType<Data: Default>>(mut test: Test<DT>) {
+fn failed_requests_notify_requesters_and_ignore_stale_passes<DT: DataType<Data: Default>>(mut test: Test<DT>) {
 	let (first, second) = (test.first, test.second);
 	let reader = test.request(None, UP_TO_DATE);
 	assert_eq!(test.source(first).requested, [UP_TO_DATE]);
 	test.fail(first, None);
-	assert_eq!((test.source(first).requested.len(), &test.source(second).requested[..]), (1, &[UP_TO_DATE][..]));
+	assert_eq!((test.source(second).requested.len(), &test.reader(reader).failed[..]), (0, &[None][..]));
 	test.pass(first, UP_TO_DATE); // does not provide it anymore
 	assert!(test.reader(reader).passed.is_empty());
+	test.set_cost(first, None);
+	test.request(Some(reader), UP_TO_DATE);
+	assert_eq!(test.source(second).requested, [UP_TO_DATE]);
 	test.pass(second, UP_TO_DATE);
 	let Reader { passed, dirtied, failed } = test.reader(reader);
-	assert_eq!((&passed[..], *dirtied, failed.len()), (&[UP_TO_DATE][..], 0, 0));
+	assert_eq!((&passed[..], *dirtied, failed.len()), (&[UP_TO_DATE][..], 0, 1));
 }
 
 fn older_requests_do_not_fail<DT: DataType<Data: Default>>(mut test: Test<DT>) {
@@ -240,9 +244,13 @@ fn older_requests_do_not_fail<DT: DataType<Data: Default>>(mut test: Test<DT>) {
 	let older = test.request(None, BEFORE);
 	let newer = test.request(None, UP_TO_DATE);
 	test.fail(first, Some(DirtiedTick(5)));
-	assert_eq!(test.source(second).requested, [UP_TO_DATE]);
+	assert_eq!((test.source(second).requested.len(), test.reader(older).failed.len()), (0, 0));
+	assert_eq!(test.reader(newer).failed, [Some(DirtiedTick(5))]);
 	test.pass(first, BEFORE);
 	assert_eq!((&test.reader(older).passed[..], test.reader(newer).passed.len()), (&[BEFORE][..], 0));
+	test.set_cost(first, None);
+	test.request(Some(newer), UP_TO_DATE);
+	assert_eq!(test.source(second).requested, [UP_TO_DATE]);
 	test.pass(second, UP_TO_DATE);
 	assert_eq!(test.reader(newer).passed, [UP_TO_DATE]);
 }
@@ -277,17 +285,18 @@ fn dirty_data_gets_dirty_again<DT: DataType<Data: Default>>(mut test: Test<DT>) 
 	assert_eq!(test.reader(reader).dirtied, 2);
 }
 
-fn only_what_fails_is_requested_again<DT: DataType<Data: Default>>(mut test: Test<DT>) {
+fn only_failing_fulfiller_requests_fail<DT: DataType<Data: Default>>(mut test: Test<DT>) {
 	let (first, second) = (test.first, test.second);
 	let reader = test.request(None, BEFORE);
 	test.set_cost(first, Some(3.0));
 	test.request(Some(reader), UP_TO_DATE);
 	assert_eq!([first, second].map(|source| &test.source(source).requested[..]), [&[BEFORE][..], &[UP_TO_DATE][..]]);
 	test.fail(first, None);
-	assert_eq!(test.source(second).requested, [UP_TO_DATE, BEFORE]);
+	assert_eq!((&test.reader(reader).failed[..], &test.source(second).requested[..]), (&[None][..], &[UP_TO_DATE][..]));
 
-	// Data from the other source is not dirtied
+	// Data from the other source is not dirtied; retrying BEFORE goes to second
 	test.request(Some(reader), BEFORE);
+	assert_eq!(test.source(second).requested, [UP_TO_DATE, BEFORE]);
 	test.pass(second, UP_TO_DATE);
 	assert_eq!((test.reader(reader).passed.len(), test.reader(reader).dirtied), (1, 0));
 }
@@ -300,23 +309,27 @@ fn data_of_another_fulfiller_stays_clean<DT: DataType<Data: Default>>(mut test: 
 	test.pass(second, BEFORE);
 	test.fail(first, Some(DirtiedTick(3)));
 	assert_eq!((test.reader(reader).passed.len(), test.reader(reader).dirtied), (1, 0));
+	assert_eq!(test.reader(reader).failed, [Some(DirtiedTick(3))]);
+	test.request(Some(reader), UP_TO_DATE);
 	assert_eq!(test.source(second).requested, [BEFORE, UP_TO_DATE]);
 }
 
-fn only_requests_without_a_fulfiller_fail<DT: DataType<Data: Default>>(mut test: Test<DT>) {
+fn kept_older_requests_raise_the_failure_cutoff<DT: DataType<Data: Default>>(mut test: Test<DT>) {
 	let (first, second) = (test.first, test.second);
 	let newer = DirtyState::Dirty(DirtiedTick(6));
-	test.app.world_mut().get_mut::<Source>(second).unwrap().newest = newer;
+	test.set_cost(first, Some(3.0));
 	let reader = test.request(None, newer);
+	test.set_cost(first, Some(1.0));
 	test.request(Some(reader), UP_TO_DATE);
+	assert_eq!([first, second].map(|source| &test.source(source).requested[..]), [&[UP_TO_DATE][..], &[newer][..]]);
 	test.fail(first, Some(DirtiedTick(5)));
 	assert_eq!((&test.reader(reader).failed[..], &test.source(second).requested[..]), (&[Some(DirtiedTick(6))][..], &[newer][..]));
 	test.pass(second, newer);
 	assert_eq!(test.reader(reader).passed, [newer]);
 }
 
-/// The newer one would have a fulfiller, but the requester can not know that the older one waits for it too.
-fn nothing_waits_without_a_fulfiller<DT: DataType<Data: Default>>(mut test: Test<DT>) {
+/// Storage does not cancel another fulfiller's in-flight request when one fulfiller fails.
+fn failing_one_fulfiller_does_not_cancel_another<DT: DataType<Data: Default>>(mut test: Test<DT>) {
 	let (first, second) = (test.first, test.second);
 	let reader = test.request(None, BEFORE);
 	test.set_cost(first, Some(3.0));
@@ -324,23 +337,7 @@ fn nothing_waits_without_a_fulfiller<DT: DataType<Data: Default>>(mut test: Test
 	test.set_cost(second, None);
 	test.fail(first, None);
 	assert_eq!(test.reader(reader).failed, [None]);
-	assert_eq!(test.source(second).canceled, 1);
-}
-
-fn what_failed_is_canceled_for_readers_of_older_data<DT: DataType<Data: Default>>(mut test: Test<DT>) {
-	let (first, second) = (test.first, test.second);
-	let older = DirtyState::Dirty(DirtiedTick(3));
-	let reader = test.request(None, older);
-	test.pass(first, older);
-	test.request(Some(reader), BEFORE);
-	test.set_cost(first, Some(3.0));
-	test.request(Some(reader), UP_TO_DATE);
-	test.set_cost(second, None);
-	test.fail(first, None);
-	assert_eq!((&test.reader(reader).failed[..], test.source(second).canceled), (&[None][..], 1));
-	test.set_cost(second, Some(1.0));
-	test.request(Some(reader), UP_TO_DATE);
-	assert_eq!(test.source(second).requested, [UP_TO_DATE; 2]);
+	assert_eq!(test.source(second).canceled, 0);
 }
 
 fn the_earliest_failure_counts<DT: DataType<Data: Default>>(mut test: Test<DT>) {
@@ -358,64 +355,12 @@ fn the_earliest_failure_counts<DT: DataType<Data: Default>>(mut test: Test<DT>) 
 		flush(world);
 	};
 	fail(&mut test);
-	assert_eq!(test.source(second).requested, [UP_TO_DATE]); // only once
+	assert_eq!((&test.reader(reader).failed[..], test.source(second).requested.len()), (&[Some(DirtiedTick(5))][..], 0));
 	test.request(Some(reader), DirtyState::Dirty(DirtiedTick(9)));
 	assert_eq!(test.source(first).requested.len(), 3);
 	test.pass(first, DirtyState::Dirty(DirtiedTick(9)));
 	fail(&mut test);
 	assert_eq!(test.reader(reader).dirtied, 1);
-}
-
-fn fulfillers_do_not_wait_for_themselves<DT: DataType<Data: Default>>(mut test: Test<DT>) {
-	let (first, second) = (test.first, test.second);
-	test.app.world_mut().entity_mut(second).insert(Reader::default());
-	test.request(Some(second), BEFORE);
-	test.fail(first, None);
-	assert_eq!((test.source(second).requested.len(), &test.reader(second).failed[..]), (0, &[None][..]));
-	test.set_cost(first, None);
-	test.request(Some(second), BEFORE); // it can still ask itself
-	assert_eq!(test.source(second).requested, [BEFORE]);
-}
-
-/// The first one still owes the second one older data, that waits for it to pass newer data to the third one.
-fn fulfillers_do_not_wait_for_each_other<DT: DataType<Data: Default>>(mut test: Test<DT>) {
-	let (first, second) = (test.first, test.second);
-	test.app.world_mut().entity_mut(second).insert(Reader::default());
-	test.request(Some(second), BEFORE);
-	test.set_cost(first, None);
-	let third = test.app.world_mut().spawn((Source { cost: None, newest: UP_TO_DATE, requested: Vec::new(), param_id: None, canceled: 0 }, Reader::default())).id();
-	test.request(Some(third), UP_TO_DATE);
-	test.set_cost(second, None);
-	test.set_cost(third, Some(1.0));
-	test.fail(first, None);
-	assert_eq!((test.source(third).requested.len(), &test.reader(second).failed[..]), (0, &[None][..]));
-	assert_eq!(test.reader(third).failed, []);
-}
-
-/// The first one fails for both at once, and each of them could ask the other one.
-fn fulfillers_that_fail_together_do_not_wait_for_each_other<DT: DataType<Data: Default>>(mut test: Test<DT>) {
-	let (first, second) = (test.first, test.second);
-	test.app.world_mut().entity_mut(second).insert(Reader::default());
-	let third = test.app.world_mut().spawn((Source { cost: Some(3.0), newest: BEFORE, requested: Vec::new(), param_id: None, canceled: 0 }, Reader::default())).id();
-	test.request(Some(second), BEFORE);
-	test.request(Some(third), UP_TO_DATE);
-	test.fail(first, None);
-	assert_eq!((&test.source(second).requested[..], &test.source(third).requested[..]), (&[UP_TO_DATE][..], &[][..]));
-	assert_eq!((&test.reader(second).failed[..], &test.reader(third).failed[..]), (&[None][..], &[][..]));
-}
-
-fn fulfillers_can_wait_for_newer_data_of_another_one<DT: DataType<Data: Default>>(mut test: Test<DT>) {
-	let (first, second) = (test.first, test.second);
-	test.app.world_mut().entity_mut(second).insert(Reader::default());
-	test.set_cost(second, None);
-	let third = test.app.world_mut().spawn(Source { cost: Some(0.0), newest: UP_TO_DATE, requested: Vec::new(), param_id: None, canceled: 0 }).id();
-	test.request(Some(second), UP_TO_DATE);
-	test.set_cost(third, None);
-	test.set_cost(second, Some(2.0));
-	let reader = test.request(None, BEFORE);
-	test.fail(first, None);
-	assert_eq!((test.source(third).requested.len(), &test.source(second).requested[..]), (1, &[BEFORE][..]));
-	assert_eq!(test.reader(reader).failed, []);
 }
 
 fn data_stays_when_there_is_no_newer<DT: DataType<Data: Default>>(mut test: Test<DT>) {
@@ -800,20 +745,15 @@ macro_rules! test_storages {
 }
 
 test_storages!(
-	waiting_requests_go_to_another_fulfiller,
+	failed_requests_notify_requesters_and_ignore_stale_passes,
 	older_requests_do_not_fail,
 	passed_data_gets_dirty,
 	dirty_data_gets_dirty_again,
-	only_what_fails_is_requested_again,
+	only_failing_fulfiller_requests_fail,
 	data_of_another_fulfiller_stays_clean,
-	only_requests_without_a_fulfiller_fail,
-	nothing_waits_without_a_fulfiller,
-	what_failed_is_canceled_for_readers_of_older_data,
+	kept_older_requests_raise_the_failure_cutoff,
+	failing_one_fulfiller_does_not_cancel_another,
 	the_earliest_failure_counts,
-	fulfillers_do_not_wait_for_themselves,
-	fulfillers_do_not_wait_for_each_other,
-	fulfillers_that_fail_together_do_not_wait_for_each_other,
-	fulfillers_can_wait_for_newer_data_of_another_one,
 	data_stays_when_there_is_no_newer,
 	requesters_fail_when_nothing_else_has_the_data,
 );

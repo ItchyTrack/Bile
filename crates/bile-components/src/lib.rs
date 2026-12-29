@@ -16,8 +16,8 @@ use bile_data::{
 	simple::{
 		DataSet,
 		api::{CancelArgs, Cancels, Dirties, Failures, Passes, Removed, Requests},
-		cost::Costs,
 		diff,
+		storage::Costs,
 	},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -154,7 +154,7 @@ fn read<DT: ComponentData>(holders: &Holders, components: &Query<&DT::Component>
 }
 
 fn dirty<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: DirtyIo<DT>, components: Query<&DT::Component>) {
-	let ComponentStorage { core, moved, unsatisfied, .. } = &mut *storage;
+	let ComponentStorage { entity, core, moved, unsatisfied, .. } = &mut *storage;
 	core.receive_dirty(
 		&mut io,
 		|h| read::<DT>(h, &components),
@@ -162,6 +162,11 @@ fn dirty<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: D
 		|id| {
 			moved.insert(id);
 			unsatisfied.insert(id);
+		},
+		|requester, id| {
+			if requester == *entity {
+				unsatisfied.insert(id);
+			}
 		},
 	);
 }
@@ -188,16 +193,7 @@ fn requests<DT: ComponentData>(
 }
 
 fn dispatch<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: DispatchIo<DT>, components: Query<&DT::Component>) {
-	let ComponentStorage { entity, core, unsatisfied, .. } = &mut *storage;
-	core.dispatch(
-		&mut io,
-		|h| read::<DT>(h, &components),
-		|requester, id| {
-			if requester == *entity {
-				unsatisfied.insert(id);
-			}
-		},
-	);
+	storage.core.dispatch(&mut io, |h| read::<DT>(h, &components));
 }
 
 fn cancel_unwanted<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: CancelIo<DT>) {
@@ -209,13 +205,15 @@ fn cancel_unwanted<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>,
 	}
 }
 
-fn request_wanted<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut costs: ResMut<Costs<DT>>) {
+fn request_wanted<DT: ComponentData>(
+	mut storage: ResMut<ComponentStorage<DT>>, mut costs: ResMut<Costs<DT>>, mut diff_costs: ResMut<diff::CostRequests<DT>>,
+) {
 	let storage = &mut *storage;
 	for id in storage.unsatisfied.drain() {
 		if !storage.core.entries.get(id).is_some_and(|e| !e.extra.wanting.is_empty()) {
 			continue;
 		}
-		storage.core.request_internal(&mut costs, storage.entity, id, DirtyState::UpToDate);
+		storage.core.request_internal(&mut costs, &mut diff_costs, storage.entity, id, DirtyState::UpToDate);
 	}
 }
 
@@ -327,10 +325,11 @@ impl AddComponentData for App {
 		self.world_mut().resource_mut::<ComponentStorage<DT>>().entity = entity;
 		self.add_message::<ComponentResolved>()
 			.init_resource::<Costs<DT>>()
+			.init_resource::<diff::CostRequests<DT>>()
 			.add_systems(
 				PropagateDirtySchedule,
-				dirty::<DT>.in_set(DataSet::<DT>::PropagateDirty).run_if(|nodes: Query<(&Dirties<DT>, &Failures<DT>)>| {
-					nodes.iter().any(|(d, f)| !d.dirtied.is_empty() || !f.fails.is_empty())
+				dirty::<DT>.in_set(DataSet::<DT>::PropagateDirty).run_if(|dirties: Query<&Dirties<DT>>, failures: Query<&Failures<DT>>| {
+					dirties.iter().any(|d| !d.dirtied.is_empty()) || failures.iter().any(|f| !f.fails.is_empty())
 				}),
 			)
 			.add_systems(

@@ -21,8 +21,7 @@ use bile_data::{
 	simple::{
 		DataSet,
 		api::*,
-		cost::Costs,
-		storage::{BileAddSimpleStorage, Storage},
+		storage::{BileAddSimpleStorage, Costs, Storage},
 	},
 	streaming::{
 		api as stream,

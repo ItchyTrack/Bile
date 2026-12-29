@@ -81,6 +81,7 @@ impl Plugin for SceneryPlugin {
 					(pass_lists, pass_children_lists, pass_nodes).in_set(BileDataSystemSet::PassData).before(bile_data::setup::pass_data),
 				),
 			);
-		app.world_mut().spawn((Name::new("ScenerySource"), ScenerySource::new()));
+		let source = app.world_mut().spawn(Name::new("ScenerySource")).id();
+		app.world_mut().entity_mut(source).insert(ScenerySource::new(source));
 	}
 }

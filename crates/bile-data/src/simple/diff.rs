@@ -6,13 +6,13 @@ use smallvec::SmallVec;
 column!(Costs<DT>, pub costs: Option<f32>);
 column!(Requests<DT>, pub requests: DiffApplyArgs<DT>);
 column!(Passes<DT>, pub passes: StorageDiffPassDataArgs<DT>);
+resource_column!(CostRequests<DT>, pub requests: CostArgs<DT>);
 
 pub struct CostArgs<DT: DataType> {
 	pub param_id: ParamId,
 	pub params: DT::Params,
 	pub allowed_tick: DirtyState,
 	pub diffs: SmallVec<[DT::Diff; 1]>,
-	pub(crate) index: usize,
 	pub(crate) last_applied_tick: DirtiedTick,
 }
 
@@ -142,14 +142,13 @@ impl<DT: DataType> DiffManager<DT> {
 		Some(dirty_state)
 	}
 
-	pub(super) fn candidate(&self, index: usize, arg: &super::api::CostArgs<DT>) -> Option<CostArgs<DT>> {
+	pub fn candidate(&self, arg: &super::api::CostArgs<DT>) -> Option<CostArgs<DT>> {
 		let entry = self.entries.get(arg.param_id)?;
 		let count = entry.breaks.first().map_or(entry.diffs.len(), |&(idx, ..)| idx);
 		if count == 0 || !entry.state_after(count).satisfies(arg.allowed_tick) {
 			return None;
 		}
 		Some(CostArgs {
-			index,
 			param_id: arg.param_id,
 			params: arg.params.clone(),
 			allowed_tick: arg.allowed_tick,

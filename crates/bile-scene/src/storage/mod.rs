@@ -11,8 +11,8 @@ use bile_data::{
 	simple::{
 		DataSet,
 		api::{Cancels, Dirties, Failures, Passes, Removed, Requests},
-		cost::Costs,
 		diff,
+		storage::Costs,
 	},
 };
 
@@ -52,7 +52,7 @@ fn read_node(nodes: &NodeQuery, node: Entity) -> SceneNodeEntry {
 fn read(node: &Option<Entity>, nodes: &NodeQuery) -> Option<SceneNodeEntry> { node.map(|entity| read_node(nodes, entity)) }
 
 fn dirty(mut storage: ResMut<SceneStorage>, mut io: DirtyIo<SceneNodeData>, nodes: NodeQuery) {
-	let SceneStorage { core, needs_loading, needs_requests, .. } = &mut *storage;
+	let SceneStorage { entity, core, needs_loading, needs_requests, .. } = &mut *storage;
 	core.receive_dirty(
 		&mut io,
 		|node| read(node, &nodes),
@@ -65,6 +65,7 @@ fn dirty(mut storage: ResMut<SceneStorage>, mut io: DirtyIo<SceneNodeData>, node
 			*needs_loading = true;
 			*needs_requests = true;
 		},
+		|requester, _| *needs_requests |= *entity == requester,
 	);
 }
 
@@ -91,8 +92,7 @@ fn requests(
 }
 
 fn dispatch(mut storage: ResMut<SceneStorage>, mut io: DispatchIo<SceneNodeData>, nodes: NodeQuery) {
-	let SceneStorage { core, entity, needs_requests, .. } = &mut *storage;
-	core.dispatch(&mut io, |node| read(node, &nodes), |requester, _| *needs_requests |= *entity == requester);
+	storage.core.dispatch(&mut io, |node| read(node, &nodes));
 }
 
 impl SceneStorage {
@@ -152,11 +152,14 @@ impl AddSceneStorage for App {
 		let entity = self.world().resource_entity::<SceneStorage>().expect("It was just inserted");
 		self.world_mut().resource_mut::<SceneStorage>().entity = entity;
 		self.init_resource::<Costs<SceneNodeData>>()
+			.init_resource::<diff::CostRequests<SceneNodeData>>()
 			.add_systems(
 				PropagateDirtySchedule,
-				dirty.in_set(DataSet::<SceneNodeData>::PropagateDirty).run_if(|nodes: Query<(&Dirties<SceneNodeData>, &Failures<SceneNodeData>)>| {
-					nodes.iter().any(|(d, f)| !d.dirtied.is_empty() || !f.fails.is_empty())
-				}),
+				dirty.in_set(DataSet::<SceneNodeData>::PropagateDirty).run_if(
+					|dirties: Query<&Dirties<SceneNodeData>>, failures: Query<&Failures<SceneNodeData>>| {
+						dirties.iter().any(|d| !d.dirtied.is_empty()) || failures.iter().any(|f| !f.fails.is_empty())
+					},
+				),
 			)
 			.add_systems(
 				CancelSchedule,

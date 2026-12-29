@@ -15,9 +15,8 @@ use bile_data::{
 	simple::{
 		DataSet,
 		api::{self, CancelArgs, DirtyDataArgs, RequestArgs, StoragePassDataArgs},
-		cost::Costs,
 		diff::{self as diff_api, DiffApplyArgs},
-		storage::BileAddSimpleStorage,
+		storage::{BileAddSimpleStorage, Costs},
 	},
 };
 use bile_tiles::TileKey;
@@ -173,9 +172,12 @@ impl HeightmapSource {
 	}
 }
 
-fn cost(costs: Res<Costs<Heightmap>>, mut node: Single<&mut api::FulfillerCosts<Heightmap>>, mut applier: Single<&mut diff_api::Costs<Heightmap>>) {
+fn cost(
+	costs: Res<Costs<Heightmap>>, diff_costs: Res<diff_api::CostRequests<Heightmap>>, mut node: Single<&mut api::FulfillerCosts<Heightmap>>,
+	mut applier: Single<&mut diff_api::Costs<Heightmap>>,
+) {
 	node.costs.resize(costs.requests.len(), Some(1.0));
-	applier.costs.resize(costs.diffs.len(), Some(0.5));
+	applier.costs.resize(diff_costs.requests.len(), Some(0.5));
 }
 
 fn cancel(mut source: Single<&mut HeightmapSource>, mut node: Single<&mut api::FulfillerCancels<Heightmap>>) {

@@ -11,8 +11,8 @@ use bile_data::{
 	simple,
 	simple::{
 		api,
-		cost::Costs,
 		ownership::{self, OwnershipSet, Take},
+		storage::Costs,
 	},
 	streaming,
 	streaming::{
