@@ -17,8 +17,8 @@ impl<Index: Copy + Debug + PartialEq> BVH<Index> {
 	///
 	/// # Example
 	/// ```
-	/// # use bevy::math::Vec3;
-	/// # use crate::bile_math::bvh::BVH;
+	/// # use bevy_math::Vec3;
+	/// # use bile_math::bvh::BVH;
 	/// #
 	/// let item0 = (0u32, (Vec3::ZERO, Vec3::ONE));
 	/// let item1 = (1u32, (Vec3::splat(2.0), Vec3::splat(3.0)));
@@ -87,7 +87,8 @@ impl<Index: Copy + Debug + PartialEq> BVH<Index> {
 	/// # Example
 	/// ```
 	/// # use approx::assert_relative_eq;
-	/// # use bevy::prelude::{Transform, Vec3};
+	/// # use bevy_transform::components::Transform;
+	/// # use bevy_math::Vec3;
 	/// # use bile_math::bvh::BVH;
 	/// #
 	/// let item0 = (0u32, (Vec3::ZERO, Vec3::ONE));
@@ -103,7 +104,7 @@ impl<Index: Copy + Debug + PartialEq> BVH<Index> {
 	///
 	/// let (id, dist) = hits.next().unwrap();
 	/// assert_eq!(id, 1);
-	/// assert_relative_eq!(dist, 3.46410161d);
+	/// assert_relative_eq!(dist, 3.464_101_6);
 	///
 	/// assert_eq!(hits.next(), None);
 	/// ```

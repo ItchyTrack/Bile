@@ -9,18 +9,16 @@
 //! - `foreign` requests the nodes of other sources that the store has to know.
 
 use bevy::prelude::*;
-use bevy_trait_query::RegisterExt;
 use bile_data::{
-	BileDataSchedule, BileDataSystemSet, DirtyState, IdMap, ParamId,
-	dyn_system_params::RegisterDynParam,
-	simple::{
-		api as simple_api,
-		ownership::{BileRegisterOwnershipFulfiller, OwnershipFulfillerParams},
-	},
-	streaming::{
-		api::{self as streaming_api, StreamId},
-		gather::BileRegisterGather,
-	},
+	BileDataSchedule,
+	BileDataSystemSet,
+	DirtyState,
+	IdMap,
+	ParamId,
+	PassDataSchedule,
+	PropagateDirtySchedule,
+	simple::{DataSet as SimpleDataSet, api as simple_api, ownership::OwnershipSet},
+	streaming::{DataSet as StreamingDataSet, api::{self as streaming_api, StreamId}},
 };
 use bile_math::NonZeroRegion;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -34,15 +32,15 @@ mod ownership;
 mod search;
 mod source;
 
-use crate::{SceneChildrenData, SceneLoaderPlugin, SceneNodeData, SceneNodeDiff, SceneNodeEntry, SceneNodeId, SceneNodeRequest, SceneNodesData};
 use self::{
 	edits::apply_edits,
 	foreign::{ForeignChildren, ForeignNodes, cancel_foreign_children, cancel_foreign_nodes, request_foreign_children, request_foreign_nodes},
 	groups::NodeGroups,
-	ownership::{StoreOwnershipParams, take_nodes},
+	ownership::take_nodes,
 	search::{ListedNodes, Needed},
 	source::{dirty_nodes, pass_children_lists, pass_lists, pass_nodes, update_children_lists, update_lists},
 };
+use crate::{SceneLoaderPlugin, SceneNodeDiff, SceneNodeEntry, SceneNodeId, SceneNodeRequest};
 
 /// The source of the nodes that were edited. The nodes are only kept in memory.
 ///
@@ -68,6 +66,7 @@ pub struct SceneStore {
 	diffs: Diffs, // for the readers
 	awaited: FxHashMap<SceneNodeId, DirtyState>, // the taken nodes that the store still waits for, with the dirty state that it requested
 	lost: Vec<LostNode>,
+	handoff: FxHashMap<SceneNodeId, (Option<SceneNodeEntry>, DirtyState, Option<DirtyState>)>, // lost this tick, dropped after PassData if unrequested
 	changed: bool, // if nodes changed, so the lists have to be updated
 	requests_changed: bool, // if the requests for lists changed, each can split unloaded nodes for all others
 }
@@ -153,18 +152,93 @@ impl Plugin for SceneStorePlugin {
 		if !app.is_plugin_added::<SceneLoaderPlugin>() {
 			app.add_plugins(SceneLoaderPlugin);
 		}
-		app.register_producer_gather::<SceneNodesData, SceneStore>()
-			.register_component_as::<dyn streaming_api::FulfillerAPI<SceneChildrenData>, SceneStore>()
-			.register_ownership_fulfiller::<SceneNodeData, SceneStore>()
-			.register_dyn_param::<OwnershipFulfillerParams<SceneNodeData>, StoreOwnershipParams>()
-			.register_component_as::<dyn streaming_api::RequesterAPI<SceneChildrenData>, ForeignChildren>()
-			.register_component_as::<dyn simple_api::RequesterAPI<SceneNodeData>, ForeignNodes>()
-			.add_systems(BileDataSchedule, (
-				(apply_edits, update_lists, update_children_lists, dirty_nodes).chain().in_set(BileDataSystemSet::PropagateDirty),
-				take_nodes.after(BileDataSystemSet::PropagateDirty).before(BileDataSystemSet::Cancel),
-				(cancel_foreign_nodes, cancel_foreign_children).in_set(BileDataSystemSet::Cancel),
-				(request_foreign_nodes, request_foreign_children).chain().in_set(BileDataSystemSet::Request),
-				(pass_lists, pass_children_lists, pass_nodes).in_set(BileDataSystemSet::PassData),
+		SceneStore::register(app);
+		app.register_required_components::<ForeignNodes, simple_api::Requests<crate::SceneNodeData>>()
+			.register_required_components::<ForeignNodes, simple_api::Cancels<crate::SceneNodeData>>()
+			.register_required_components::<ForeignNodes, simple_api::Dirtied<crate::SceneNodeData>>()
+			.register_required_components::<ForeignNodes, simple_api::Passed<crate::SceneNodeData>>()
+			.register_required_components::<ForeignNodes, simple_api::Failed<crate::SceneNodeData>>()
+			.register_required_components::<ForeignChildren, streaming_api::Requests<crate::SceneChildrenData>>()
+			.register_required_components::<ForeignChildren, streaming_api::Cancels<crate::SceneChildrenData>>()
+			.register_required_components::<ForeignChildren, streaming_api::Dirtied<crate::SceneChildrenData>>()
+			.register_required_components::<ForeignChildren, streaming_api::Pushed<crate::SceneChildrenData>>()
+			.register_required_components::<ForeignChildren, streaming_api::Finished<crate::SceneChildrenData>>()
+			.add_systems(
+				PassDataSchedule,
+				(
+					(|mut nodes: Query<(&mut ForeignNodes, &mut simple_api::Passed<crate::SceneNodeData>, &mut simple_api::Failed<crate::SceneNodeData>)>| {
+						for (mut node, mut data, mut end) in &mut nodes {
+							if !data.passed.is_empty() {
+								node.pass_data(&data.passed);
+								data.passed.clear();
+							}
+							if !end.failed.is_empty() {
+								node.fail(&end.failed);
+								end.failed.clear();
+							}
+						}
+					})
+					.after(SimpleDataSet::<crate::SceneNodeData>::PassData)
+					.run_if(|nodes: Query<(&simple_api::Passed<crate::SceneNodeData>, &simple_api::Failed<crate::SceneNodeData>), With<ForeignNodes>>| {
+						nodes.iter().any(|(a, b)| !a.passed.is_empty() || !b.failed.is_empty())
+					}),
+					(|mut nodes: Query<(&mut ForeignChildren, &mut streaming_api::Pushed<crate::SceneChildrenData>, &mut streaming_api::Finished<crate::SceneChildrenData>)>| {
+						for (mut node, mut data, mut end) in &mut nodes {
+							if !data.pushes.is_empty() {
+								node.push(&mut data.pushes);
+							}
+							if !end.finishes.is_empty() {
+								node.finish(&end.finishes);
+								end.finishes.clear();
+							}
+						}
+					})
+					.after(StreamingDataSet::<crate::SceneChildrenData>::PassData)
+					.run_if(|nodes: Query<(&streaming_api::Pushed<crate::SceneChildrenData>, &streaming_api::Finished<crate::SceneChildrenData>), With<ForeignChildren>>| {
+						nodes.iter().any(|(a, b)| !a.pushes.is_empty() || !b.finishes.is_empty())
+					}),
+				),
+			)
+			.add_systems(
+				PropagateDirtySchedule,
+				(
+					(|mut nodes: Query<(&mut ForeignNodes, &mut simple_api::Dirtied<crate::SceneNodeData>)>| {
+						for (mut node, mut data) in &mut nodes {
+							if !data.dirtied.is_empty() {
+								node.dirty_data(&data.dirtied);
+								data.dirtied.clear();
+							}
+						}
+					})
+					.after(SimpleDataSet::<crate::SceneNodeData>::PropagateDirty)
+					.run_if(|nodes: Query<&simple_api::Dirtied<crate::SceneNodeData>, With<ForeignNodes>>| {
+						nodes.iter().any(|r| !r.dirtied.is_empty())
+					}),
+					(|mut nodes: Query<(&mut ForeignChildren, &mut streaming_api::Dirtied<crate::SceneChildrenData>)>| {
+						for (mut node, mut data) in &mut nodes {
+							if !data.dirtied.is_empty() {
+								node.dirty_data(&data.dirtied);
+								data.dirtied.clear();
+							}
+						}
+					})
+					.after(StreamingDataSet::<crate::SceneChildrenData>::PropagateDirty)
+					.run_if(|nodes: Query<&streaming_api::Dirtied<crate::SceneChildrenData>, With<ForeignChildren>>| {
+						nodes.iter().any(|r| !r.dirtied.is_empty())
+					}),
+				),
+			);
+		app.add_systems(
+			BileDataSchedule,
+			(
+				(apply_edits, update_lists, update_children_lists, dirty_nodes)
+					.chain()
+					.in_set(BileDataSystemSet::PropagateDirty)
+					.before(bile_data::setup::propagate_dirty),
+				take_nodes.in_set(OwnershipSet::<crate::SceneNodeData>::default()),
+				(cancel_foreign_nodes, cancel_foreign_children).in_set(BileDataSystemSet::Cancel).before(bile_data::setup::cancel),
+				(request_foreign_nodes, request_foreign_children).chain().in_set(BileDataSystemSet::Request).before(bile_data::setup::request),
+				(pass_lists, pass_children_lists, pass_nodes).in_set(BileDataSystemSet::PassData).before(bile_data::setup::pass_data),
 			));
 		app.world_mut().spawn((Name::new("SceneStore"), SceneStore::default()));
 	}

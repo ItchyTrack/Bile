@@ -1,23 +1,40 @@
 use std::marker::PhantomData;
 
 use bevy::{ecs::system::SystemParam, prelude::*};
-use smallvec::SmallVec;
 
+use super::{
+	super::{
+		builder::{AsyncComputeBuilder, ComputeTarget, register_node_once},
+		main_thread::BatchParam,
+		param::NodeFunction,
+		query::{NodeQuery, QueryMapper},
+	},
+	output::{
+		StreamCore,
+		StreamEvent,
+		StreamPollScratch,
+		StreamPropagateScratch,
+		StreamSender,
+		StreamSpawnScratch,
+		StreamUpdateScratch,
+		stream_poll_node,
+		stream_propagate_dirty,
+		stream_spawn_ready_tasks,
+		stream_update_requests,
+	},
+};
 use crate::{
-	BileDataSchedule, BileDataSystemSet, DataType, dyn_system_params::DynSystemParams,
-	streaming::{api as streaming_api, gather::{self, BileRegisterGather}},
-};
-use super::super::{
-	builder::{AsyncComputeBuilder, ComputeTarget, register_node_once},
-	main_thread::BatchParam,
-	param::NodeFunction,
-	query::{NodeQuery, QueryMapper},
-	query_source::NodeQueryParams,
-};
-use super::output::{
-	StreamCore, StreamEvent, StreamPollScratch, StreamPropagateScratch, StreamSender,
-	StreamSpawnScratch, StreamUpdateScratch, stream_poll_node, stream_propagate_dirty,
-	stream_spawn_ready_tasks, stream_update_requests,
+	BileDataSchedule,
+	BileDataSystemSet,
+	DataType,
+	DirtyWork,
+	PropagateDirtySchedule,
+	RequestSchedule,
+	async_compute::{Propagate, SlotActivity},
+	streaming::{
+		api as streaming_api,
+		gather::{self, BileRegisterGather},
+	},
 };
 
 #[derive(Component)]
@@ -26,8 +43,7 @@ pub struct GatherAsyncNode<DT: DataType, Q: NodeQuery, Map, Func, Marker> {
 	_marker: PhantomData<fn() -> Marker>,
 }
 
-impl<DT, Q, Map, Func, Marker> gather::ProducingNodeAPI<DT>
-	for GatherAsyncNode<DT, Q, Map, Func, Marker>
+fn cancel<DT, Q, Map, Func, Marker>(mut nodes: Query<&mut GatherAsyncNode<DT, Q, Map, Func, Marker>>, shared: Res<gather::GatherCancels<DT>>)
 where
 	DT: DataType,
 	Q: NodeQuery,
@@ -35,24 +51,34 @@ where
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	fn request(&mut self, requests: &[streaming_api::RequestArgs<DT>]) {
-		for req in requests {
-			self.core.events.push(StreamEvent::Request(req.stream_id, req.param_id, req.params.clone(), req.allowed_tick));
+	for mut node in &mut nodes {
+		for &cancel in &shared.cancels {
+			node.core.events.push(StreamEvent::Cancel(cancel.param_id, cancel.range));
 		}
 	}
+}
 
-	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
-		for cancel in cancels {
-			self.core.events.push(StreamEvent::Cancel(cancel.param_id, cancel.range));
+fn handle<DT, Q, Map, Func, Marker>(mut nodes: Query<&mut GatherAsyncNode<DT, Q, Map, Func, Marker>>, shared: Res<gather::GatherRequests<DT>>)
+where
+	DT: DataType,
+	Q: NodeQuery,
+	Map: QueryMapper<DT::Params, Q>,
+	Func: Send + Sync + 'static,
+	Marker: 'static,
+{
+	for mut node in &mut nodes {
+		for request in &shared.requests {
+			node.core.events.push(StreamEvent::Request(request.stream_id, request.param_id, request.params.clone(), request.allowed_tick));
 		}
 	}
 }
 
 fn propagate_dirty<DT, Q, Map, Func, Marker>(
+	work: Res<DirtyWork>,
 	mut params: ParamSet<(
-		Query<&mut GatherAsyncNode<DT, Q, Map, Func, Marker>>,
-		DynSystemParams<NodeQueryParams<Q>>,
-		gather::DataDirtier<'static, 'static, DT>,
+		Query<(Entity, &mut GatherAsyncNode<DT, Q, Map, Func, Marker>)>,
+		Q::DirtyAccess,
+		Query<'static, 'static, &'static mut gather::ProducerDirties<DT>>,
 	)>,
 	mut scratch: Local<StreamPropagateScratch<Q>>,
 ) where
@@ -68,20 +94,16 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 		|node| &node.core,
 		|node| &mut node.core,
 		|dirtier, entries| {
-			let dirtied: SmallVec<[streaming_api::DirtyDataArgs<'_, DT>; 8]> = entries.iter()
-				.map(|&(param_id, tick)| streaming_api::DirtyDataArgs { param_id, dirtied_tick: tick, diff: None })
-				.collect();
-			dirtier.mark_dirty(&dirtied);
+			work.propagate_again();
+			for &(entity, param_id) in entries {
+				dirtier.get_mut(entity).unwrap().dirtied.push(streaming_api::DirtyDataArgs { param_id, diff: None });
+			}
 		},
 	);
 }
 
 fn update_requests<DT, Q, Map, Func, Marker>(
-	mut params: ParamSet<(
-		Query<&mut GatherAsyncNode<DT, Q, Map, Func, Marker>>,
-		DynSystemParams<NodeQueryParams<Q>>,
-	)>,
-	mut scratch: Local<StreamUpdateScratch<DT, Q>>,
+	mut params: ParamSet<(Query<&mut GatherAsyncNode<DT, Q, Map, Func, Marker>>, Q::Access)>, mut scratch: Local<StreamUpdateScratch<DT, Q>>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -108,34 +130,9 @@ fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
 	stream_spawn_ready_tasks(&mut params, &mut scratch, |node| &mut node.core);
 }
 
-struct GatherPassScratch<DT: DataType> {
-	poll: StreamPollScratch<DT>,
-	pushes: Vec<streaming_api::StoragePushArgs<DT>>,
-	push_batch: Vec<streaming_api::StoragePushArgs<DT>>,
-	finishes: Vec<streaming_api::StreamId>,
-	push_batches: Vec<(Entity, std::ops::Range<usize>)>,
-	finish_batches: Vec<(Entity, std::ops::Range<usize>)>,
-}
-
-impl<DT: DataType> Default for GatherPassScratch<DT> {
-	fn default() -> Self {
-		Self {
-			poll: StreamPollScratch::default(),
-			pushes: Vec::new(),
-			push_batch: Vec::new(),
-			finishes: Vec::new(),
-			push_batches: Vec::new(),
-			finish_batches: Vec::new(),
-		}
-	}
-}
-
 fn pass_outputs<DT, Q, Map, Func, Marker>(
-	mut params: ParamSet<(
-		Query<(Entity, &mut GatherAsyncNode<DT, Q, Map, Func, Marker>)>,
-		gather::DataPasser<'static, 'static, DT>,
-	)>,
-	mut scratch: Local<GatherPassScratch<DT>>,
+	mut nodes: Query<(&mut GatherAsyncNode<DT, Q, Map, Func, Marker>, &mut gather::ProducerPushes<DT>, &mut gather::ProducerFinishes<DT>)>,
+	mut scratch: Local<StreamPollScratch<DT>>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -143,38 +140,9 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	let GatherPassScratch { poll, pushes, push_batch, finishes, push_batches, finish_batches } = &mut *scratch;
-	pushes.clear();
-	finishes.clear();
-	push_batches.clear();
-	finish_batches.clear();
-	{
-		let mut nodes = params.p0();
-		for (node_entity, mut node) in &mut nodes {
-			let push_start = pushes.len();
-			let finish_start = finishes.len();
-			stream_poll_node(&mut node.core, poll, pushes, finishes);
-			if pushes.len() > push_start {
-				push_batches.push((node_entity, push_start..pushes.len()));
-			}
-			if finishes.len() > finish_start {
-				finish_batches.push((node_entity, finish_start..finishes.len()));
-			}
-		}
+	for (mut node, mut output, mut finished) in &mut nodes {
+		stream_poll_node(&mut node.core, &mut scratch, &mut output.pushes, &mut finished.finishes);
 	}
-	if push_batches.is_empty() && finish_batches.is_empty() { return; }
-
-	let mut passer = params.p1();
-	for (source_entity, range) in push_batches.drain(..).rev() {
-		push_batch.extend(pushes.drain(range));
-		passer.push(source_entity, push_batch);
-		push_batch.clear();
-	}
-	for (source_entity, range) in finish_batches.drain(..) {
-		passer.finish(source_entity, &finishes[range]);
-	}
-	pushes.clear();
-	finishes.clear();
 }
 
 /// [`ComputeTarget`] for `bile_data::streaming::gather` async compute producers.
@@ -198,21 +166,52 @@ impl<DT: DataType> ComputeTarget for GatherTarget<DT> {
 		let _ = Func::SysParam::init_state(app.world_mut());
 		app.world_mut().spawn((
 			Name::new(std::any::type_name::<DT>()),
+			gather::ProducerPushes::<DT>::default(),
+			gather::ProducerFinishes::<DT>::default(),
+			gather::ProducerDirties::<DT>::default(),
 			GatherAsyncNode::<DT, Q, Map, Func, Marker> {
 				core,
 				_marker: PhantomData,
 			},
 		));
 		register_node_once::<GatherAsyncNode<DT, Q, Map, Func, Marker>>(app, |app| {
-			app.register_producer_gather::<DT, GatherAsyncNode<DT, Q, Map, Func, Marker>>();
-			app.add_systems(BileDataSchedule, (
-				propagate_dirty::<DT, Q, Map, Func, Marker>.in_set(BileDataSystemSet::PropagateDirty),
-				(
-					update_requests::<DT, Q, Map, Func, Marker>,
-					spawn_ready_tasks::<DT, Q, Map, Func, Marker>,
-				).chain().in_set(BileDataSystemSet::Request),
-				pass_outputs::<DT, Q, Map, Func, Marker>.in_set(BileDataSystemSet::PassData),
-			));
+			app.register_gather::<DT>();
+			app.add_systems(
+				crate::CancelSchedule,
+				cancel::<DT, Q, Map, Func, Marker>
+					.after(gather::cancel::<DT>)
+					.run_if(|shared: Res<gather::GatherCancels<DT>>| !shared.cancels.is_empty()),
+			);
+			app.add_systems(
+				RequestSchedule,
+				handle::<DT, Q, Map, Func, Marker>
+					.after(gather::distribute::<DT>)
+					.run_if(|shared: Res<gather::GatherRequests<DT>>| !shared.requests.is_empty()),
+			);
+			app.add_systems(
+				PropagateDirtySchedule,
+				propagate_dirty::<DT, Q, Map, Func, Marker>.in_set(Propagate).run_if(
+					|nodes: Query<&GatherAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
+						nodes.iter().any(|node| SlotActivity::any_dirty(&node.core.slots, &slots))
+					},
+				),
+			);
+			app.add_systems(
+				BileDataSchedule,
+				(update_requests::<DT, Q, Map, Func, Marker>, spawn_ready_tasks::<DT, Q, Map, Func, Marker>)
+					.chain()
+					.after(BileDataSystemSet::Request)
+					.before(BileDataSystemSet::PassData)
+					.run_if(|nodes: Query<&GatherAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
+						nodes.iter().any(|node| node.core.needs_update() || SlotActivity::any_completed(&node.core.slots, &slots))
+					}),
+			);
+			app.add_systems(
+				crate::PassDataSchedule,
+				pass_outputs::<DT, Q, Map, Func, Marker>
+					.before(gather::collect::<DT>)
+					.run_if(|nodes: Query<&GatherAsyncNode<DT, Q, Map, Func, Marker>>| nodes.iter().any(|node| node.core.has_output())),
+			);
 		});
 	}
 }

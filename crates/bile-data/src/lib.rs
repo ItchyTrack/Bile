@@ -1,27 +1,44 @@
-//! Dynamic data loader for Bevy
+//! Data loading pipelines for Bevy.
 //!
-//! The goal is to create a way for data loading pipelines to be built and extended without coupling code.
+//! A requester queues work in a `Requests` component and drains separate reply components.
+//! Parameter and stream IDs in those columns are local to the requester. Storage
+//! maps them to shared work and sends the original IDs back with each reply.
 //!
-//! This is a good fit if:
-//! - You have mutiple diffrent ways of getting, proccessing, or useing data.
-//! - Need to be able extend data loading without touching old code.
-//! - Loaded data is non static, i.g., modifying terrain or building vehicles
-//!
-//! This is a bad fit if:
-//! - You only load pre-processed assets.
-//! - Data pipelines have only one way of doing things.
-//! - Data is not modifyed after its loaded.
-//!
-//! This create defines a pattern of implementing interfaces that allow requesting and producing data.
-//! It defines a few APIs ([`simple::api`], [`streaming::api`], [`streaming::gather`]) and implemntations for them that work in most cases but defining more APIs is totally possible.
-//!
+//! Each API orders its storage and node systems per data type. For example,
+//! [`simple::DataSet`] orders cost collection, bidding and dispatch.
+//! Only [`PropagateDirtySchedule`] repeats. Cancellation, requests and delivery
+//! run once, then [`StateTick`] advances. See [`simple::api`] and [`streaming::api`].
 
+// Each queue has its own component identity, even when the element type is shared.
+macro_rules! column {
+	($name:ident<$dt:ident>, $vis:vis $field:ident: $item:ty) => {
+		#[derive(Component)]
+		pub struct $name<$dt: crate::DataType> {
+			$vis $field: Vec<$item>,
+			marker: std::marker::PhantomData<fn() -> $dt>,
+		}
+		impl<$dt: crate::DataType> Default for $name<$dt> {
+			fn default() -> Self { Self { $field: Vec::new(), marker: default() } }
+		}
+	};
+}
 
-#![allow(type_alias_bounds)]
+// Singleton broadcast queue shared across entities, even when the element type is shared.
+macro_rules! resource_column {
+	($name:ident<$dt:ident>, $vis:vis $field:ident: $item:ty) => {
+		#[derive(Resource)]
+		pub struct $name<$dt: crate::DataType> {
+			$vis $field: Vec<$item>,
+			marker: std::marker::PhantomData<fn() -> $dt>,
+		}
+		impl<$dt: crate::DataType> Default for $name<$dt> {
+			fn default() -> Self { Self { $field: Vec::new(), marker: default() } }
+		}
+	};
+}
 
 pub mod async_compute;
 pub mod setup;
-pub mod dyn_system_params;
 pub mod btree_drain;
 pub mod cancel_range;
 pub mod id;
@@ -29,20 +46,29 @@ pub mod params;
 pub mod simple;
 pub mod streaming;
 
-
 use bevy::prelude::*;
 
-use crate::{setup::BileDataDefaultPlugin};
+use crate::setup::BileDataDefaultPlugin;
 
 pub use id::{ArenaId, IdAllocator, IdMap};
 pub use params::{ParamId, ParamIdAllocator};
-pub use setup::{StateTick, DirtyState, DataType, BileDataSchedule, BileDataSystemSet};
+pub use setup::{
+	BileDataSchedule,
+	BileDataSystemSet,
+	CancelSchedule,
+	DataType,
+	DirtyState,
+	DirtyWork,
+	PassDataSchedule,
+	PropagateDirtySchedule,
+	RequestSchedule,
+	StateTick,
+	flush,
+};
 
 #[derive(Default)]
 pub struct BileDataPlugin;
 
 impl Plugin for BileDataPlugin {
-	fn build(&self, app: &mut App) {
-		app.add_plugins(BileDataDefaultPlugin);
-	}
+	fn build(&self, app: &mut App) { app.add_plugins(BileDataDefaultPlugin); }
 }

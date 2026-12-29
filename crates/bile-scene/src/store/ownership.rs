@@ -1,42 +1,39 @@
 use bevy::prelude::*;
 use bile_data::{
-	DirtyState, ParamId, StateTick,
-	dyn_system_params::DynParam,
-	simple::{
-		api as simple_api,
-		ownership::{DynOwnershipFulfillerParams, OwnershipFulfillerAPI, OwnershipFulfillerParams, OwnershipTaker},
-	},
+	DirtyState,
+	ParamId,
+	StateTick,
 	setup::DirtiedTick,
+	simple::ownership::Take,
 };
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
+use super::{
+	ChildrenList,
+	LostNode,
+	SceneStore,
+	foreign::{ForeignChildren, ForeignNodes},
+	nodes::all_have_parent,
+	search::{ListedNodes, Needed, Search},
+};
 use crate::{SceneNodeAllocator, SceneNodeData, SceneNodeEntry, SceneNodeId, SceneNodeRequest, SceneNodes};
-use super::{ChildrenList, LostNode, SceneStore, foreign::{ForeignChildren, ForeignNodes}, nodes::all_have_parent, search::{ListedNodes, Needed, Search}};
 
 // ============================ Taking ============================
 
-/// Runs after [`PropagateDirty`](bile_data::BileDataSystemSet::PropagateDirty), so that the previous owner and the store have both
-/// updated their lists for the same requests, see [`SceneNodesData`](crate::SceneNodesData).
+/// Runs in [`OwnershipSet`](bile_data::simple::ownership::OwnershipSet) before `PropagateDirty`, using the nodes prepared by
+/// the previous tick's `apply_edits` (re-validating them in case anything changed).
 pub(super) fn take_nodes(
-	mut params: ParamSet<(
-		(Single<(Entity, &mut SceneStore, &ForeignNodes, &ForeignChildren)>, SceneNodes, ResMut<SceneNodeAllocator>),
-		simple_api::Requester<SceneNodeData>,
-		OwnershipTaker<SceneNodeData>,
-	)>,
+	store: Single<(Entity, &mut SceneStore, &ForeignNodes, &ForeignChildren)>,
+	scene: SceneNodes,
+	mut allocator: ResMut<SceneNodeAllocator>,
+	mut takes: Query<(Entity, &mut Take<SceneNodeData>)>,
 	tick: Res<StateTick>,
+	streams: Res<bile_data::streaming::storage::Storage<crate::SceneChildrenData>>,
 ) {
-	let (store, ..) = params.p0();
-	let (store_entity, store, ..) = store.into_inner();
-	let missing: FxHashSet<SceneNodeId> = store.missing.iter().flatten().copied().collect();
-	if missing.is_empty() { return; }
-	// Requested before the previous owners lose the nodes. finish_taking reads the answers from the storage
-	let now = DirtyState::Dirty(tick.currently_clean_dirtied_tick());
-	let requests: Vec<_> = missing.iter().map(|id| simple_api::StorageRequestArgs { params: id, allowed_tick: now }).collect();
-	params.p1().request(store_entity, &requests);
-
-	let (store, scene, mut allocator) = params.p0();
-	let (_, mut store, foreign, children) = store.into_inner();
+	let (store_entity, mut store, foreign, children) = store.into_inner();
+	if store.missing.is_empty() { return; }
+	let now = DirtyState::Dirty(tick.dirtied_tick());
 	let store = &mut *store;
 	let mut taken = Vec::new();
 	for mut missing in std::mem::take(&mut store.missing) {
@@ -50,13 +47,22 @@ pub(super) fn take_nodes(
 		let Some(entries) = entries else { continue }; // it changed after the edit was prepared, apply_edits prepares it again
 		store.continue_lists(&entries, &scene, foreign, children);
 		for (id, entry, node_children) in entries {
-			if let Some(param_id) = children.param_id(id) { store.continue_children_list(param_id, id, node_children); }
+			if let Some(param_id) = streams.param_id(&id) {
+				store.continue_children_list(param_id, id, node_children);
+			}
 			store.store(id, entry, node_children.iter().filter_map(|&child| Some((child, scene.data(child)??))), &mut allocator);
 			store.awaited.insert(id, now);
 			taken.push(id);
 		}
 	}
-	if !taken.is_empty() { params.p2().take(store_entity, &taken); }
+	if !taken.is_empty() {
+		let dirtied_tick = tick.dirtied_tick();
+		for (entity, mut column) in &mut takes {
+			if entity != store_entity {
+				column.entries.extend(taken.iter().map(|&id| (id, dirtied_tick)));
+			}
+		}
+	}
 }
 
 impl SceneStore {
@@ -116,20 +122,8 @@ impl SceneStore {
 
 // ============================ Losing ============================
 
-pub(super) struct StoreOwnershipParams;
-
-impl DynParam<OwnershipFulfillerParams<SceneNodeData>> for StoreOwnershipParams {
-	type Param = ResMut<'static, SceneNodeAllocator>;
-}
-
-impl OwnershipFulfillerAPI<SceneNodeData> for SceneStore {
-	fn lose_ownership(
-		&mut self,
-		ownership_params: &mut DynOwnershipFulfillerParams<SceneNodeData>,
-		params: &[SceneNodeId],
-		tick: DirtiedTick,
-	) -> SmallVec<[ParamId; 4]> {
-		let mut allocator = ownership_params.get::<StoreOwnershipParams>();
+impl SceneStore {
+	pub(super) fn lose_ownership(&mut self, allocator: &mut SceneNodeAllocator, params: &[SceneNodeId], tick: DirtiedTick) -> SmallVec<[ParamId; 4]> {
 		let dirty_state = DirtyState::Dirty(tick);
 		let mut requested = SmallVec::new();
 		for &id in params {
@@ -142,7 +136,11 @@ impl OwnershipFulfillerAPI<SceneNodeData> for SceneStore {
 				requested.push(param_id);
 				if reader.waiting.iter().any(|allowed_tick| *allowed_tick <= dirty_state) {
 					self.lost.push(LostNode { id, param_id, entry: node.entry, dirty_state, awaited });
+				} else {
+					self.handoff.insert(id, (node.entry, dirty_state, awaited));
 				}
+			} else {
+				self.handoff.insert(id, (node.entry, dirty_state, awaited));
 			}
 			for (_, list) in self.children_lists.iter_mut().filter(|(_, list)| list.id == id) { list.dirty_state = dirty_state; }
 			for (_, list) in self.lists.iter_mut() {
@@ -154,8 +152,12 @@ impl OwnershipFulfillerAPI<SceneNodeData> for SceneStore {
 			}
 			// Without the node the store does not need the places of its children. A stored parent still needs the place of the node
 			// itself, and then the store still lists the node and its descendants. Without a parent the new source lists them.
-			for child in self.groups.children(id) { self.groups.remove(child, &mut self.diffs, &mut allocator); }
-			if self.groups.parent(id) == Some(None) { self.groups.remove(id, &mut self.diffs, &mut allocator); }
+			for child in self.groups.children(id) {
+				self.groups.remove(child, &mut self.diffs, allocator);
+			}
+			if self.groups.parent(id) == Some(None) {
+				self.groups.remove(id, &mut self.diffs, allocator);
+			}
 			self.changed = true;
 		}
 		requested

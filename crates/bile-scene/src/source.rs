@@ -57,7 +57,7 @@ impl DataType for SceneNodesData {
 /// Changing the owner of a node does not change its children, so this is not dirtied for that. The new source has requested the
 /// children before it took the node (see [`SceneNodeData`]). It keeps that request, because it needs the
 /// [`ParamId`](bile_data::ParamId) to dirty the children when they change. If the previous source still has to answer a
-/// request, then it passes the children as [`DirtyState::Dirty`], with the first tick of the new source.
+/// request, then it passes the children as [`DirtyState::Dirty`](bile_data::DirtyState::Dirty), with the first tick of the new source.
 pub struct SceneChildrenData;
 
 impl DataType for SceneChildrenData {

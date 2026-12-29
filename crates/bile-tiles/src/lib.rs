@@ -85,9 +85,7 @@ impl RegisterTileBvh for App {
 	fn register_tile_bvh<F: QueryFilter + 'static>(&mut self) -> &mut Self {
 		self.add_systems(
 			BileDataSchedule,
-			bvh::update_tile_bvhs::<F>
-				.after(BileDataSystemSet::Store)
-				.before(BileDataSystemSet::UpdateStateTick),
+			bvh::update_tile_bvhs::<F>.after(bile_components::StoreComponents).before(BileDataSystemSet::UpdateStateTick),
 		)
 	}
 }
