@@ -3,11 +3,6 @@ use crate::{DataType, DirtyState, ParamId, id::IdMap, setup::DirtiedTick};
 use bevy::prelude::*;
 use smallvec::SmallVec;
 
-column!(Costs<DT>, pub costs: Option<f32>);
-column!(Requests<DT>, pub requests: DiffApplyArgs<DT>);
-column!(Passes<DT>, pub passes: StorageDiffPassDataArgs<DT>);
-resource_column!(CostRequests<DT>, pub requests: CostArgs<DT>);
-
 pub struct CostArgs<DT: DataType> {
 	pub param_id: ParamId,
 	pub params: DT::Params,
@@ -15,6 +10,9 @@ pub struct CostArgs<DT: DataType> {
 	pub diffs: SmallVec<[DT::Diff; 1]>,
 	pub(crate) last_applied_tick: DirtiedTick,
 }
+resource_column!(CostRequests<DT>, CostArgs<DT>);
+
+column!(Costs<DT>, Option<f32>);
 
 pub struct DiffApplyArgs<DT: DataType> {
 	pub param_id: ParamId,
@@ -23,12 +21,14 @@ pub struct DiffApplyArgs<DT: DataType> {
 	pub diffs: SmallVec<[DT::Diff; 1]>,
 	pub last_applied_tick: DirtiedTick,
 }
+column!(Requests<DT>, DiffApplyArgs<DT>);
 
 pub struct StorageDiffPassDataArgs<DT: DataType> {
 	pub param_id: ParamId,
 	pub last_applied_tick: DirtiedTick,
 	pub data: DT::Data,
 }
+column!(Passes<DT>, StorageDiffPassDataArgs<DT>);
 
 struct InFlight {
 	fulfiller: Entity,
@@ -142,7 +142,7 @@ impl<DT: DataType> DiffManager<DT> {
 		Some(dirty_state)
 	}
 
-	pub fn candidate(&self, arg: &super::api::CostArgs<DT>) -> Option<CostArgs<DT>> {
+	pub fn candidate(&self, arg: &super::fulfiller_api::CostArgs<DT>) -> Option<CostArgs<DT>> {
 		let entry = self.entries.get(arg.param_id)?;
 		let count = entry.breaks.first().map_or(entry.diffs.len(), |&(idx, ..)| idx);
 		if count == 0 || !entry.state_after(count).satisfies(arg.allowed_tick) {

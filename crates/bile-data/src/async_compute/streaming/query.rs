@@ -15,7 +15,7 @@ use crate::{
 	cancel_range::{CancelRange, unheld_range_around},
 	id::IdMap,
 	setup::DirtiedTick,
-	streaming::api as streaming_api,
+	streaming::requester_api as streaming_api,
 };
 
 /// Queries a `bile_data::streaming` [`DataType`] by collecting its streamed parts until completion.
@@ -103,7 +103,7 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 					(With<StreamQuerySlot<DT>>, Changed<streaming_api::Dirtied<DT>>),
 				>| {
 					for (replies, mut slot) in &mut slots {
-						slot.dirty = !replies.dirtied.is_empty();
+						slot.dirty = !replies.is_empty();
 					}
 				})
 				.after(crate::streaming::DataSet::<DT>::PropagateDirty)
@@ -116,7 +116,7 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 					(With<StreamQuerySlot<DT>>, Or<(Changed<streaming_api::Pushed<DT>>, Changed<streaming_api::Finished<DT>>)>),
 				>| {
 					for (replies, end, mut slot) in &mut slots {
-						slot.completed = !replies.pushes.is_empty() || !end.finishes.is_empty();
+						slot.completed = !replies.is_empty() || !end.is_empty();
 					}
 				})
 				.after(crate::streaming::DataSet::<DT>::PassData),
@@ -178,7 +178,7 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 			for ((params, allowed_tick), count) in miss_reqs.into_iter().zip(miss_counts) {
 				let (param_id, _) = slot_data.ids.allocate(params);
 				let stream_id = slot_data.streams.alloc();
-				requester.requests.push(streaming_api::StorageRequestArgs {
+				requester.push(streaming_api::RequestArgs {
 					stream_id,
 					param_id: streaming_api::RequesterParamId(param_id),
 					params: params.clone(),
@@ -237,9 +237,9 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 			if entry.ticks.is_empty() {
 				slot_data.holds.remove(param_id);
 				slot_data.ids.remove(param_id);
-				output.cancels.push(streaming_api::RequesterCancelArgs { param_id: streaming_api::RequesterParamId(param_id), range: CancelRange::ALL });
+				output.push(streaming_api::CancelArgs { param_id: streaming_api::RequesterParamId(param_id), range: CancelRange::ALL });
 			} else if let Some(range) = unheld_range_around(entry.ticks.iter().map(|(&tick, _)| tick), allowed_tick) {
-				output.cancels.push(streaming_api::RequesterCancelArgs { param_id: streaming_api::RequesterParamId(param_id), range });
+				output.push(streaming_api::CancelArgs { param_id: streaming_api::RequesterParamId(param_id), range });
 			}
 		}
 	}
@@ -248,7 +248,7 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 		out.clear();
 		let (mut slot_data, mut replies) = access.1.get_mut(slot).expect("query slot missing");
 		let slot_data = &mut *slot_data;
-		for dirty in replies.dirtied.drain(..) {
+		for dirty in replies.drain(..) {
 			let param_id = dirty.param_id.0;
 			if let Some(streams) = slot_data.in_flight_by_param.get(param_id) {
 				for &stream_id in streams {
@@ -265,13 +265,13 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 		out.clear();
 		let (mut slot_data, mut requester, _, mut replies, mut end) = access.get_mut(slot).expect("query slot missing");
 		let slot_data = &mut *slot_data;
-		for push in replies.pushes.drain(..) {
+		for push in replies.drain(..) {
 			let Some(gathering) = slot_data.in_flight.get_mut(&push.stream_id) else { continue };
 			gathering.min_dirty = gathering.min_dirty.min(push.dirty_state);
 			gathering.parts.push(push.data);
 		}
 		let mut retry_items: SmallVec<[(ParamId, DirtyState); 4]> = SmallVec::new();
-		for streaming_api::FinishArgs { stream_id, .. } in end.finishes.drain(..) {
+		for streaming_api::FinishArgs { stream_id, .. } in end.drain(..) {
 			slot_data.streams.free(stream_id);
 			let Some(gathering) = slot_data.in_flight.remove(&stream_id) else { continue };
 			remove_in_flight_param(&mut slot_data.in_flight_by_param, gathering.param_id, stream_id);
@@ -291,7 +291,7 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 		for (param_id, allowed_tick) in retry_items {
 			let new_id = slot_data.streams.alloc();
 			let params = slot_data.holds[param_id].params.clone();
-			requester.requests.push(streaming_api::StorageRequestArgs {
+			requester.push(streaming_api::RequestArgs {
 				stream_id: new_id,
 				param_id: streaming_api::RequesterParamId(param_id),
 				params,

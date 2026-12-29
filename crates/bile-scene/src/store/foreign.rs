@@ -1,8 +1,8 @@
 use bevy::prelude::*;
 use bile_data::{
 	DirtyState, IdAllocator, IdMap, StateTick, cancel_range::CancelRange,
-	simple::api::{Cancels, PassDataArgs, RequesterCancelArgs, RequesterDirtyDataArgs, RequesterFailArgs, RequesterParamId, Requests, StorageRequestArgs},
-	streaming::api::{self as streaming_api, RequesterStreamId},
+	simple::requester_api::{CancelArgs, Cancels, DirtyDataArgs, FailArgs, PassDataArgs, RequestArgs, RequesterParamId, Requests},
+	streaming::requester_api::{self as streaming_api, RequesterStreamId},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -53,14 +53,14 @@ impl ForeignNodes {
 		}
 	}
 
-	pub(super) fn dirty_data(&mut self, dirtied: &[RequesterDirtyDataArgs<SceneNodeData>]) {
-		for &RequesterDirtyDataArgs { param_id, .. } in dirtied {
+	pub(super) fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<SceneNodeData>]) {
+		for &DirtyDataArgs { param_id, .. } in dirtied {
 			if let Some(node) = self.get_mut(param_id) { node.stale = true; }
 		}
 	}
 
-	pub(super) fn fail(&mut self, fails: &[RequesterFailArgs]) {
-		for &RequesterFailArgs { param_id, .. } in fails {
+	pub(super) fn fail(&mut self, fails: &[FailArgs]) {
+		for &FailArgs { param_id, .. } in fails {
 			let Some(&id) = self.by_param.get(param_id) else { continue };
 			let Some(node) = self.requested.get_mut(&id) else { continue };
 			(node.waiting, node.stale) = (false, true);
@@ -75,7 +75,7 @@ pub(super) fn cancel_foreign_nodes(store: Single<(&mut ForeignNodes, &mut Cancel
 	for (_, node) in requested.extract_if(|id, _| !wanted.contains(id)) {
 		by_param.remove(node.param_id);
 		ids.free(node.param_id);
-		output.cancels.push(RequesterCancelArgs { param_id: node.param_id, range: CancelRange::ALL });
+		output.push(CancelArgs { param_id: node.param_id, range: CancelRange::ALL });
 	}
 }
 
@@ -101,7 +101,7 @@ pub(super) fn request_foreign_nodes(
 		});
 		node.waiting = true;
 		node.stale = false;
-		requests.requests.push(StorageRequestArgs { param_id: node.param_id, params: id, allowed_tick });
+		requests.push(RequestArgs { param_id: node.param_id, params: id, allowed_tick });
 	}
 }
 
@@ -159,8 +159,8 @@ impl ForeignChildren {
 		}
 	}
 
-	pub(super) fn dirty_data(&mut self, dirtied: &[streaming_api::RequesterDirtyDataArgs<SceneChildrenData>]) {
-		for &streaming_api::RequesterDirtyDataArgs { param_id, diff, .. } in dirtied {
+	pub(super) fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<SceneChildrenData>]) {
+		for &streaming_api::DirtyDataArgs { param_id, diff, .. } in dirtied {
 			let Some(node) = self.by_param.get(param_id).and_then(|id| self.requested.get_mut(id)) else { continue };
 			node.stale |= node.streaming || diff.is_none(); // it is not known if the stream already includes the diff
 			let Some(children) = &mut node.children else { continue };
@@ -188,7 +188,7 @@ pub(super) fn cancel_foreign_children(store: Single<(&mut ForeignChildren, &mut 
 			if node.streaming {
 				stream_ids.free(node.stream_id);
 			}
-			output.cancels.push(streaming_api::RequesterCancelArgs { param_id: node.param_id, range: CancelRange::ALL });
+			output.push(streaming_api::CancelArgs { param_id: node.param_id, range: CancelRange::ALL });
 		}
 		is_wanted
 	});
@@ -202,7 +202,7 @@ pub(super) fn request_foreign_children(store: Single<(&mut ForeignChildren, &mut
 	for id in missing {
 		let param_id = ids.alloc();
 		let stream_id = stream_ids.alloc();
-		requests.requests.push(streaming_api::StorageRequestArgs { stream_id, param_id, params: id, allowed_tick: DirtyState::UpToDate });
+		requests.push(streaming_api::RequestArgs { stream_id, param_id, params: id, allowed_tick: DirtyState::UpToDate });
 		by_param.insert(param_id, id);
 		let children = requested.remove(&id).and_then(|node| node.children);
 		requested.insert(id, RequestedChildren { param_id, stream_id, children, incoming: Vec::new(), streaming: true, stale: false });

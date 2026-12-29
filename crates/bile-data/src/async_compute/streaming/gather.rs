@@ -32,7 +32,7 @@ use crate::{
 	RequestSchedule,
 	async_compute::{Propagate, SlotActivity},
 	streaming::{
-		api as streaming_api,
+		fulfiller_api as streaming_api,
 		gather::{self, BileRegisterGather},
 	},
 };
@@ -52,7 +52,7 @@ where
 	Marker: 'static,
 {
 	for mut node in &mut nodes {
-		for &cancel in &shared.cancels {
+		for &cancel in shared.iter() {
 			node.core.events.push(StreamEvent::Cancel(cancel.param_id, cancel.range));
 		}
 	}
@@ -67,7 +67,7 @@ where
 	Marker: 'static,
 {
 	for mut node in &mut nodes {
-		for request in &shared.requests {
+		for request in shared.iter() {
 			node.core.events.push(StreamEvent::Request(request.stream_id, request.param_id, request.params.clone(), request.allowed_tick));
 		}
 	}
@@ -96,7 +96,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 		|dirtier, entries| {
 			work.propagate_again();
 			for &(entity, param_id) in entries {
-				dirtier.get_mut(entity).unwrap().dirtied.push(streaming_api::DirtyDataArgs { param_id, diff: None });
+				dirtier.get_mut(entity).unwrap().push(streaming_api::DirtyDataArgs { param_id, diff: None });
 			}
 		},
 	);
@@ -141,7 +141,7 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 	Marker: 'static,
 {
 	for (mut node, mut output, mut finished) in &mut nodes {
-		stream_poll_node(&mut node.core, &mut scratch, &mut output.pushes, &mut finished.finishes);
+		stream_poll_node(&mut node.core, &mut scratch, &mut *output, &mut *finished);
 	}
 }
 
@@ -180,13 +180,13 @@ impl<DT: DataType> ComputeTarget for GatherTarget<DT> {
 				crate::CancelSchedule,
 				cancel::<DT, Q, Map, Func, Marker>
 					.after(gather::cancel::<DT>)
-					.run_if(|shared: Res<gather::GatherCancels<DT>>| !shared.cancels.is_empty()),
+					.run_if(|shared: Res<gather::GatherCancels<DT>>| !shared.is_empty()),
 			);
 			app.add_systems(
 				RequestSchedule,
 				handle::<DT, Q, Map, Func, Marker>
 					.after(gather::distribute::<DT>)
-					.run_if(|shared: Res<gather::GatherRequests<DT>>| !shared.requests.is_empty()),
+					.run_if(|shared: Res<gather::GatherRequests<DT>>| !shared.is_empty()),
 			);
 			app.add_systems(
 				PropagateDirtySchedule,

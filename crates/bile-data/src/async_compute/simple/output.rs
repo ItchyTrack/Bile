@@ -31,7 +31,7 @@ use crate::{
 	cancel_range::CancelRange,
 	id::{EntryId, IdAllocator, IdMap},
 	setup::DirtiedTick,
-	simple::api as simple_api,
+	simple::fulfiller_api as simple_api,
 };
 
 enum SimpleOutputMsg<DT: DataType> {
@@ -356,8 +356,8 @@ fn discard_simple_delivered<Q: NodeQuery>(
 }
 
 fn cost<DT, Q, Map, Func, Marker>(
-	costs: Res<crate::simple::storage::Costs<DT>>,
-	mut nodes: Query<&mut simple_api::FulfillerCosts<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>,
+	costs: Res<simple_api::CostRequests<DT>>,
+	mut nodes: Query<&mut simple_api::Costs<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -366,11 +366,11 @@ fn cost<DT, Q, Map, Func, Marker>(
 	Marker: 'static,
 {
 	for mut node in &mut nodes {
-		node.costs.resize(costs.requests.len(), Some(1.0));
+		node.resize(costs.len(), Some(1.0));
 	}
 }
 
-fn cancel<DT, Q, Map, Func, Marker>(mut nodes: Query<(&mut SimpleAsyncNode<DT, Q, Map, Func, Marker>, &mut simple_api::FulfillerCancels<DT>)>)
+fn cancel<DT, Q, Map, Func, Marker>(mut nodes: Query<(&mut SimpleAsyncNode<DT, Q, Map, Func, Marker>, &mut simple_api::Cancels<DT>)>)
 where
 	DT: DataType,
 	Q: NodeQuery,
@@ -379,13 +379,13 @@ where
 	Marker: 'static,
 {
 	for (mut node, mut input) in &mut nodes {
-		for cancel in input.cancels.drain(..) {
+		for cancel in input.drain(..) {
 			node.events.push(SimpleEvent::Cancel(cancel.param_id, cancel.range));
 		}
 	}
 }
 
-fn handle<DT, Q, Map, Func, Marker>(mut nodes: Query<(&mut SimpleAsyncNode<DT, Q, Map, Func, Marker>, &mut simple_api::FulfillerRequests<DT>)>)
+fn handle<DT, Q, Map, Func, Marker>(mut nodes: Query<(&mut SimpleAsyncNode<DT, Q, Map, Func, Marker>, &mut simple_api::Requests<DT>)>)
 where
 	DT: DataType,
 	Q: NodeQuery,
@@ -394,7 +394,7 @@ where
 	Marker: 'static,
 {
 	for (mut node, mut input) in &mut nodes {
-		for request in input.requests.drain(..) {
+		for request in input.drain(..) {
 			node.events.push(SimpleEvent::Request(request.param_id, request.params, request.allowed_tick));
 		}
 	}
@@ -500,7 +500,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 		work.propagate_again();
 		let mut dirtier = params.p2();
 		for (entity, param_id) in to_mark_dirty.drain(..) {
-			dirtier.get_mut(entity).unwrap().dirtied.push(simple_api::DirtyDataArgs { param_id, diff: None });
+			dirtier.get_mut(entity).unwrap().push(simple_api::DirtyDataArgs { param_id, diff: None });
 		}
 	}
 }
@@ -1005,7 +1005,7 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 						if let Some(old_deps) = entry.delivered_deps.replace(run.deps) {
 							discard_simple_delivered::<Q>(entry_id, old_deps, &mut node.dep_tracker, &mut node.to_release);
 						}
-						output.passes.push(simple_api::StoragePassDataArgs { param_id: entry.param_id, dirty_state: run.dirty_state, data });
+						output.push(simple_api::PassDataArgs { param_id: entry.param_id, dirty_state: run.dirty_state, data });
 					} else {
 						Q::untrack_held(&run.deps, &entry_id, false, &mut node.dep_tracker);
 						node.to_release.push(run.deps);
@@ -1055,9 +1055,9 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 		let _ = Func::SysParam::init_state(app.world_mut());
 		app.world_mut().spawn((
 			Name::new(std::any::type_name::<DT>()),
-			simple_api::FulfillerCosts::<DT>::default(),
-			simple_api::FulfillerRequests::<DT>::default(),
-			simple_api::FulfillerCancels::<DT>::default(),
+			simple_api::Costs::<DT>::default(),
+			simple_api::Requests::<DT>::default(),
+			simple_api::Cancels::<DT>::default(),
 			simple_api::Dirties::<DT>::default(),
 			simple_api::Passes::<DT>::default(),
 			simple_api::Failures::<DT>::default(),
@@ -1084,8 +1084,8 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 			app.add_systems(
 				crate::CancelSchedule,
 				cancel::<DT, Q, Map, Func, Marker>.after(crate::simple::DataSet::<DT>::Cancel).run_if(
-					|nodes: Query<&simple_api::FulfillerCancels<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>| {
-						nodes.iter().any(|n| !n.cancels.is_empty())
+					|nodes: Query<&simple_api::Cancels<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>| {
+						nodes.iter().any(|n| !n.is_empty())
 					},
 				),
 			);
@@ -1094,10 +1094,10 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 				(
 					cost::<DT, Q, Map, Func, Marker>
 						.in_set(crate::simple::DataSet::<DT>::ReturnCosts)
-						.run_if(crate::simple::storage::Costs::<DT>::pending),
+						.run_if(simple_api::CostRequests::<DT>::pending),
 					handle::<DT, Q, Map, Func, Marker>.after(crate::simple::DataSet::<DT>::RequestData).run_if(
-						|nodes: Query<&simple_api::FulfillerRequests<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>| {
-							nodes.iter().any(|n| !n.requests.is_empty())
+						|nodes: Query<&simple_api::Requests<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>| {
+							nodes.iter().any(|n| !n.is_empty())
 						},
 					),
 				),

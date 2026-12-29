@@ -10,9 +10,9 @@ use bile_data::{
 	RequestSchedule,
 	simple::{
 		DataSet,
-		api::{Cancels, Dirties, Failures, Passes, Requests},
 		diff,
-		storage::Costs,
+		fulfiller_api as fulfiller,
+		requester_api as requester,
 	},
 };
 
@@ -80,13 +80,13 @@ fn passes(mut storage: ResMut<SceneStorage>, mut io: PassIo<SceneNodeData>) {
 }
 
 fn cancels(
-	mut storage: ResMut<SceneStorage>, mut io: CancelIo<SceneNodeData>, mut requests: Query<(Entity, &mut Cancels<SceneNodeData>)>,
+	mut storage: ResMut<SceneStorage>, mut io: CancelIo<SceneNodeData>, mut requests: Query<(Entity, &mut requester::Cancels<SceneNodeData>)>,
 ) {
 	storage.core.receive_cancels(&mut io, &mut requests);
 }
 
 fn requests(
-	mut storage: ResMut<SceneStorage>, mut io: RequestIo<SceneNodeData>, mut requests: Query<(Entity, &mut Requests<SceneNodeData>)>,
+	mut storage: ResMut<SceneStorage>, mut io: RequestIo<SceneNodeData>, mut requests: Query<(Entity, &mut requester::Requests<SceneNodeData>)>,
 	nodes: NodeQuery,
 ) {
 	storage.core.receive_requests(&mut io, &mut requests, |h| read(h, &nodes));
@@ -152,13 +152,13 @@ impl AddSceneStorage for App {
 		self.insert_resource(SceneStorage { entity: Entity::PLACEHOLDER, core: default(), needs_loading: false, needs_requests: false });
 		let entity = self.world().resource_entity::<SceneStorage>().expect("It was just inserted");
 		self.world_mut().resource_mut::<SceneStorage>().entity = entity;
-		self.init_resource::<Costs<SceneNodeData>>()
+		self.init_resource::<fulfiller::CostRequests<SceneNodeData>>()
 			.init_resource::<diff::CostRequests<SceneNodeData>>()
 			.add_systems(
 				PropagateDirtySchedule,
 				dirty.in_set(DataSet::<SceneNodeData>::PropagateDirty).run_if(
-					|dirties: Query<&Dirties<SceneNodeData>>, failures: Query<&Failures<SceneNodeData>>| {
-						dirties.iter().any(|d| !d.dirtied.is_empty()) || failures.iter().any(|f| !f.fails.is_empty())
+					|dirties: Query<&fulfiller::Dirties<SceneNodeData>>, failures: Query<&fulfiller::Failures<SceneNodeData>>| {
+						dirties.iter().any(|d| !d.is_empty()) || failures.iter().any(|f| !f.is_empty())
 					},
 				),
 			)
@@ -166,21 +166,21 @@ impl AddSceneStorage for App {
 				CancelSchedule,
 				cancels
 					.in_set(DataSet::<SceneNodeData>::Cancel)
-					.run_if(|requests: Query<&Cancels<SceneNodeData>>| requests.iter().any(|r| !r.cancels.is_empty())),
+					.run_if(|requests: Query<&requester::Cancels<SceneNodeData>>| requests.iter().any(|r| !r.is_empty())),
 			)
 			.add_systems(
 				RequestSchedule,
 				(
 					requests
 						.in_set(DataSet::<SceneNodeData>::RequestCosts)
-						.run_if(|requests: Query<&Requests<SceneNodeData>>| requests.iter().any(|r| !r.requests.is_empty())),
-					dispatch.in_set(DataSet::<SceneNodeData>::RequestData).run_if(Costs::<SceneNodeData>::pending),
+						.run_if(|requests: Query<&requester::Requests<SceneNodeData>>| requests.iter().any(|r| !r.is_empty())),
+					dispatch.in_set(DataSet::<SceneNodeData>::RequestData).run_if(fulfiller::CostRequests::<SceneNodeData>::pending),
 				),
 			)
 			.add_systems(
 				PassDataSchedule,
-				passes.in_set(DataSet::<SceneNodeData>::PassData).run_if(|nodes: Query<&Passes<SceneNodeData>>, appliers: Query<&diff::Passes<SceneNodeData>>| {
-					nodes.iter().any(|n| !n.passes.is_empty()) || appliers.iter().any(|a| !a.passes.is_empty())
+				passes.in_set(DataSet::<SceneNodeData>::PassData).run_if(|nodes: Query<&fulfiller::Passes<SceneNodeData>>, appliers: Query<&diff::Passes<SceneNodeData>>| {
+					nodes.iter().any(|n| !n.is_empty()) || appliers.iter().any(|a| !a.is_empty())
 				}),
 			)
 			.add_systems(

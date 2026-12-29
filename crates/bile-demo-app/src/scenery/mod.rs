@@ -10,7 +10,7 @@
 
 use bevy::prelude::*;
 use bile_components::AddComponentData;
-use bile_data::{BileDataSchedule, BileDataSystemSet, async_compute::BileAddAsyncComputeSimple, simple::api as simple_api};
+use bile_data::{BileDataSchedule, BileDataSystemSet, async_compute::BileAddAsyncComputeSimple, simple::requester_api as simple_api};
 use bile_scene::{SceneNodeId, store::SceneStorePlugin};
 
 mod camera;
@@ -42,19 +42,19 @@ impl Plugin for SceneryPlugin {
 				bile_data::PassDataSchedule,
 				(|mut nodes: Query<(&mut ScenerySource, &mut simple_api::Passed<crate::heightmap::Heightmap>, &mut simple_api::Failed<crate::heightmap::Heightmap>)>| {
 					for (mut node, mut data, mut end) in &mut nodes {
-						if !data.passed.is_empty() {
-							node.pass_data(&data.passed);
-							data.passed.clear();
+						if !data.is_empty() {
+							node.pass_data(&*data);
+							data.clear();
 						}
-						if !end.failed.is_empty() {
-							node.fail(&end.failed);
-							end.failed.clear();
+						if !end.is_empty() {
+							node.fail(&*end);
+							end.clear();
 						}
 					}
 				})
 				.after(bile_data::simple::DataSet::<crate::heightmap::Heightmap>::PassData)
 				.run_if(|nodes: Query<(&simple_api::Passed<crate::heightmap::Heightmap>, &simple_api::Failed<crate::heightmap::Heightmap>), With<ScenerySource>>| {
-					nodes.iter().any(|(a, b)| !a.passed.is_empty() || !b.failed.is_empty())
+					nodes.iter().any(|(a, b)| !a.is_empty() || !b.is_empty())
 				}),
 			);
 		app.init_resource::<SceneryIds>()

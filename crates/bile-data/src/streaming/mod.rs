@@ -1,5 +1,6 @@
-pub mod api;
+pub mod fulfiller_api;
 pub mod gather;
+pub mod requester_api;
 pub mod storage;
 
 use crate::{DataType, setup::data_set};

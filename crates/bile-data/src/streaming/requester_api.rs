@@ -1,0 +1,82 @@
+//! Streaming columns for requesters. Each requester owns its request, cancel, and reply columns using requester-local
+//! [`RequesterParamId`] and [`RequesterStreamId`]. Storage remaps them per requester entity to shared upstream work.
+use super::fulfiller_api::StreamId;
+use crate::{ArenaId, DataType, DirtyState, ParamId, cancel_range::CancelRange, setup::DirtiedTick};
+use bevy::prelude::*;
+
+/// Requester-local parameter ID, remapped per requester entity inside storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RequesterParamId(pub ParamId);
+
+impl ArenaId for RequesterParamId {
+	#[inline]
+	fn from_parts(index: u32, generation: u32) -> Self { Self(ParamId::from_parts(index, generation)) }
+	#[inline]
+	fn index(self) -> usize { self.0.index() }
+	#[inline]
+	fn generation(self) -> u32 { self.0.generation() }
+}
+
+/// Requester-local stream ID, echoed back by storage with each push and finish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RequesterStreamId(pub StreamId);
+
+impl ArenaId for RequesterStreamId {
+	#[inline]
+	fn from_parts(index: u32, generation: u32) -> Self { Self(StreamId::from_parts(index, generation)) }
+	#[inline]
+	fn index(self) -> usize { self.0.index() }
+	#[inline]
+	fn generation(self) -> u32 { self.0.generation() }
+}
+
+/// Request sent from a requester to storage.
+pub struct RequestArgs<DT: DataType> {
+	pub stream_id: RequesterStreamId,
+	pub param_id: RequesterParamId,
+	pub params: DT::Params,
+	pub allowed_tick: DirtyState,
+}
+column!(Requests<DT>, RequestArgs<DT>);
+
+/// Cancellation sent from a requester to storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CancelArgs {
+	pub param_id: RequesterParamId,
+	pub range: CancelRange,
+}
+column!(Cancels<DT>, CancelArgs);
+
+/// Invalidation sent from storage to a requester. Always applies to the current state tick.
+pub struct DirtyDataArgs<DT: DataType> {
+	pub param_id: RequesterParamId,
+	pub diff: Option<DT::Diff>,
+}
+column!(Dirtied<DT>, DirtyDataArgs<DT>);
+
+/// Push delivered from storage to a requester.
+pub struct PushArgs<DT: DataType> {
+	pub stream_id: RequesterStreamId,
+	pub param_id: RequesterParamId,
+	pub dirty_state: DirtyState,
+	pub data: DT::Data,
+}
+column!(Pushed<DT>, PushArgs<DT>);
+
+/// Finish delivered from storage to a requester.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FinishArgs {
+	pub stream_id: RequesterStreamId,
+	pub param_id: RequesterParamId,
+}
+column!(Finished<DT>, FinishArgs);
+
+/// Failure delivered from storage to a requester.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FailArgs {
+	pub param_id: RequesterParamId,
+	/// The oldest tick that clean data can not be provided for, so streams with `allowed_tick <= Dirty(oldest)`
+	/// are unaffected. None if all streams for this parameter failed.
+	pub oldest: Option<DirtiedTick>,
+}
+column!(Failed<DT>, FailArgs);

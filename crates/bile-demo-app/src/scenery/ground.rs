@@ -7,7 +7,7 @@ use bile_data::{
 	IdMap,
 	StateTick,
 	cancel_range::CancelRange,
-	simple::api as simple_api,
+	simple::requester_api as simple_api,
 };
 use bile_tiles::TileKey;
 
@@ -45,8 +45,8 @@ impl ScenerySource {
 		mut source: Single<&mut Self>, mut replies: Single<&mut simple_api::Dirtied<Heightmap>, With<Self>>, tick: Res<StateTick>,
 	) {
 		let dirtied_tick = tick.dirtied_tick();
-		let dirtied = replies.dirtied.drain(..);
-		for simple_api::RequesterDirtyDataArgs { param_id, .. } in dirtied {
+		let dirtied = replies.drain(..);
+		for simple_api::DirtyDataArgs { param_id, .. } in dirtied {
 			let RockGround { tiles, by_param, dirtied, .. } = &mut source.ground;
 			let Some(&tile_key) = by_param.get(param_id) else { continue };
 			let Some(tile) = tiles.get_mut(&tile_key) else { continue };
@@ -56,8 +56,8 @@ impl ScenerySource {
 		}
 	}
 
-	pub(super) fn fail(&mut self, fails: &[simple_api::RequesterFailArgs]) {
-		for &simple_api::RequesterFailArgs { param_id, .. } in fails {
+	pub(super) fn fail(&mut self, fails: &[simple_api::FailArgs]) {
+		for &simple_api::FailArgs { param_id, .. } in fails {
 			let RockGround { tiles, by_param, .. } = &mut self.ground;
 			let Some(tile) = by_param.get(param_id).and_then(|tile_key| tiles.get_mut(tile_key)) else { continue };
 			tile.requested = None; // restart_stale_ground requests it again if a rock still waits for it
@@ -82,7 +82,7 @@ impl RockGround {
 		if tile.requested >= Some(allowed_tick) || tile.heights.as_ref().is_some_and(|(_, dirty_state)| *dirty_state >= allowed_tick) {
 			return;
 		}
-		requests.requests.push(simple_api::StorageRequestArgs { param_id: tile.param_id, params: tile_key, allowed_tick });
+		requests.push(simple_api::RequestArgs { param_id: tile.param_id, params: tile_key, allowed_tick });
 		tile.requested = Some(allowed_tick);
 	}
 
@@ -99,7 +99,7 @@ pub(super) fn cancel_ground(source: Single<(&mut ScenerySource, &mut simple_api:
 		if used.contains(tile_key) { return true; }
 		by_param.remove(tile.param_id);
 		ids.free(tile.param_id);
-		output.cancels.push(simple_api::RequesterCancelArgs { param_id: tile.param_id, range: CancelRange::ALL });
+		output.push(simple_api::CancelArgs { param_id: tile.param_id, range: CancelRange::ALL });
 		false
 	});
 }
@@ -129,8 +129,8 @@ mod tests {
 		ground.request(&mut requests, tile, DirtyState::Dirty(DirtiedTick(1)));
 		ground.request(&mut requests, tile, DirtyState::UpToDate);
 
-		assert_eq!(requests.requests.len(), 2);
-		assert_eq!(requests.requests[0].param_id, requests.requests[1].param_id);
+		assert_eq!(requests.len(), 2);
+		assert_eq!(requests[0].param_id, requests[1].param_id);
 		assert_eq!(ground.by_param.len(), 1);
 	}
 }

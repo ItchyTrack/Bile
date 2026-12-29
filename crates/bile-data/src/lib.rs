@@ -7,32 +7,58 @@
 //! Each API orders its storage and node systems per data type. For example,
 //! [`simple::DataSet`] orders cost collection, bidding and dispatch.
 //! Only [`PropagateDirtySchedule`] repeats. Cancellation, requests and delivery
-//! run once, then [`StateTick`] advances. See [`simple::api`] and [`streaming::api`].
+//! run once, then [`StateTick`] advances. See [`simple::requester_api`],
+//! [`simple::fulfiller_api`], [`streaming::requester_api`], and [`streaming::fulfiller_api`].
+
+/// Implemented by every `column!` and `resource_column!` queue to expose its element type.
+pub trait Column {
+	type Args;
+}
 
 // Each queue has its own component identity, even when the element type is shared.
 macro_rules! column {
-	($name:ident<$dt:ident>, $vis:vis $field:ident: $item:ty) => {
+	($name:ident<$dt:ident>, $item:ty) => {
 		#[derive(Component)]
 		pub struct $name<$dt: crate::DataType> {
-			$vis $field: Vec<$item>,
+			items: Vec<$item>,
 			marker: std::marker::PhantomData<fn() -> $dt>,
 		}
 		impl<$dt: crate::DataType> Default for $name<$dt> {
-			fn default() -> Self { Self { $field: Vec::new(), marker: default() } }
+			fn default() -> Self { Self { items: Vec::new(), marker: default() } }
+		}
+		impl<$dt: crate::DataType> std::ops::Deref for $name<$dt> {
+			type Target = Vec<$item>;
+			fn deref(&self) -> &Self::Target { &self.items }
+		}
+		impl<$dt: crate::DataType> std::ops::DerefMut for $name<$dt> {
+			fn deref_mut(&mut self) -> &mut Self::Target { &mut self.items }
+		}
+		impl<$dt: crate::DataType> crate::Column for $name<$dt> {
+			type Args = $item;
 		}
 	};
 }
 
 // Singleton broadcast queue shared across entities, even when the element type is shared.
 macro_rules! resource_column {
-	($name:ident<$dt:ident>, $vis:vis $field:ident: $item:ty) => {
+	($name:ident<$dt:ident>, $item:ty) => {
 		#[derive(Resource)]
 		pub struct $name<$dt: crate::DataType> {
-			$vis $field: Vec<$item>,
+			items: Vec<$item>,
 			marker: std::marker::PhantomData<fn() -> $dt>,
 		}
 		impl<$dt: crate::DataType> Default for $name<$dt> {
-			fn default() -> Self { Self { $field: Vec::new(), marker: default() } }
+			fn default() -> Self { Self { items: Vec::new(), marker: default() } }
+		}
+		impl<$dt: crate::DataType> std::ops::Deref for $name<$dt> {
+			type Target = Vec<$item>;
+			fn deref(&self) -> &Self::Target { &self.items }
+		}
+		impl<$dt: crate::DataType> std::ops::DerefMut for $name<$dt> {
+			fn deref_mut(&mut self) -> &mut Self::Target { &mut self.items }
+		}
+		impl<$dt: crate::DataType> crate::Column for $name<$dt> {
+			type Args = $item;
 		}
 	};
 }

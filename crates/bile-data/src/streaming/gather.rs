@@ -1,18 +1,18 @@
 //! Gather fans each request out to every producer and finishes once all of them have finished.
-use super::{DataSet, api::*, storage::Costs};
+use super::{DataSet, fulfiller_api::*};
 use crate::{CancelSchedule, DataType, DirtyState, ParamId, PassDataSchedule, PropagateDirtySchedule, RequestSchedule};
 use bevy::prelude::*;
 use rustc_hash::FxHashMap;
 use small_map::FxSmallSet;
 use smallvec::SmallVec;
 
-column!(ProducerPushes<DT>, pub pushes: StoragePushArgs<DT>);
-column!(ProducerFinishes<DT>, pub finishes: StreamId);
-column!(ProducerDirties<DT>, pub dirtied: DirtyDataArgs<DT>);
-column!(ProducerFailures<DT>, pub fails: FailArgs);
+column!(ProducerPushes<DT>, PushArgs<DT>);
+column!(ProducerFinishes<DT>, StreamId);
+column!(ProducerDirties<DT>, DirtyDataArgs<DT>);
+column!(ProducerFailures<DT>, FailArgs);
 
-resource_column!(GatherRequests<DT>, pub requests: RequestArgs<DT>);
-resource_column!(GatherCancels<DT>, pub cancels: CancelArgs);
+resource_column!(GatherRequests<DT>, RequestArgs<DT>);
+resource_column!(GatherCancels<DT>, CancelArgs);
 
 struct Stream {
 	param_id: ParamId,
@@ -31,29 +31,29 @@ impl<DT: DataType> Default for Gather<DT> {
 	fn default() -> Self { Self { streams: default(), by_param: default(), marker: default() } }
 }
 
-fn cost<DT: DataType>(costs: Res<Costs<DT>>, mut gather: Single<&mut FulfillerCosts<DT>, With<Gather<DT>>>) {
-	gather.costs.resize(costs.requests.len(), Some(1.0));
+fn cost<DT: DataType>(costs: Res<CostRequests<DT>>, mut gather: Single<&mut Costs<DT>, With<Gather<DT>>>) {
+	gather.resize(costs.len(), Some(1.0));
 }
 
 /// Producer request handlers run after this system.
 pub fn distribute<DT: DataType>(
-	gather: Single<(&mut Gather<DT>, &mut FulfillerRequests<DT>, &mut Finishes<DT>)>,
+	gather: Single<(&mut Gather<DT>, &mut Requests<DT>, &mut Finishes<DT>)>,
 	producers: Query<Entity, With<ProducerFinishes<DT>>>,
 	mut shared: ResMut<GatherRequests<DT>>,
 ) {
-	if !shared.requests.is_empty() {
-		shared.requests.clear();
+	if !shared.is_empty() {
+		shared.clear();
 	}
 	let (mut gather, mut node, mut finishes) = gather.into_inner();
-	if node.requests.is_empty() {
+	if node.is_empty() {
 		return;
 	}
 	let entities: SmallVec<[Entity; 4]> = producers.iter().collect();
 	if entities.is_empty() {
-		finishes.finishes.extend(node.requests.drain(..).map(|request| request.stream_id));
+		finishes.extend(node.drain(..).map(|request| request.stream_id));
 		return;
 	}
-	for request in &node.requests {
+	for request in node.iter() {
 		let mut remaining = FxSmallSet::<4, Entity>::default();
 		for &entity in &entities {
 			remaining.insert(entity);
@@ -61,7 +61,7 @@ pub fn distribute<DT: DataType>(
 		gather.by_param.entry(request.param_id).or_default().push(request.stream_id);
 		gather.streams.insert(request.stream_id, Stream { param_id: request.param_id, tick: request.allowed_tick, remaining });
 	}
-	shared.requests.append(&mut node.requests);
+	shared.append(&mut *node);
 }
 
 /// Producers submit pushes and finishes before this system.
@@ -71,9 +71,8 @@ pub fn collect<DT: DataType>(
 ) {
 	let (mut gather, mut node, mut finishes) = gather.into_inner();
 	for (entity, mut producer, mut finished) in &mut producers {
-		node.pushes
-			.extend(producer.pushes.drain(..).filter(|push| gather.streams.get(&push.stream_id).is_some_and(|s| s.remaining.contains(&entity))));
-		for id in finished.finishes.drain(..) {
+		node.extend(producer.drain(..).filter(|push| gather.streams.get(&push.stream_id).is_some_and(|s| s.remaining.contains(&entity))));
+		for id in finished.drain(..) {
 			let Some(stream) = gather.streams.get_mut(&id) else { continue };
 			stream.remaining.remove(&entity);
 			if stream.remaining.is_empty() {
@@ -84,24 +83,24 @@ pub fn collect<DT: DataType>(
 				if ids.is_empty() {
 					gather.by_param.remove(&param_id);
 				}
-				finishes.finishes.push(id);
+				finishes.push(id);
 			}
 		}
 	}
 }
 
 /// Producer cancellation handlers run after this system.
-pub fn cancel<DT: DataType>(gather: Single<(&mut Gather<DT>, &mut FulfillerCancels<DT>)>, mut shared: ResMut<GatherCancels<DT>>) {
-	if !shared.cancels.is_empty() {
-		shared.cancels.clear();
+pub fn cancel<DT: DataType>(gather: Single<(&mut Gather<DT>, &mut Cancels<DT>)>, mut shared: ResMut<GatherCancels<DT>>) {
+	if !shared.is_empty() {
+		shared.clear();
 	}
 	let (mut gather, mut node) = gather.into_inner();
-	if node.cancels.is_empty() {
+	if node.is_empty() {
 		return;
 	}
-	shared.cancels.extend_from_slice(&node.cancels);
+	shared.extend_from_slice(&node);
 	let gather = &mut *gather;
-	for CancelArgs { param_id, range } in node.cancels.drain(..) {
+	for CancelArgs { param_id, range } in node.drain(..) {
 		let Some(ids) = gather.by_param.get_mut(&param_id) else { continue };
 		ids.retain(|id| {
 			if !range.contains(gather.streams[id].tick) {
@@ -119,7 +118,7 @@ pub fn cancel<DT: DataType>(gather: Single<(&mut Gather<DT>, &mut FulfillerCance
 /// Forward producer invalidations to streaming storage.
 pub fn dirty<DT: DataType>(mut node: Single<&mut Dirties<DT>, With<Gather<DT>>>, mut producers: Query<&mut ProducerDirties<DT>>) {
 	for mut producer in &mut producers {
-		node.dirtied.append(&mut producer.dirtied);
+		node.append(&mut *producer);
 	}
 }
 
@@ -130,9 +129,9 @@ pub fn fail<DT: DataType>(
 	let (mut gather, mut node) = gather.into_inner();
 	let gather = &mut *gather;
 	for (entity, mut producer) in &mut producers {
-		producer.fails.sort_by_key(|args| (args.param_id, args.oldest));
-		producer.fails.dedup_by_key(|args| args.param_id);
-		for args in producer.fails.drain(..) {
+		producer.sort_by_key(|args| (args.param_id, args.oldest));
+		producer.dedup_by_key(|args| args.param_id);
+		for args in producer.drain(..) {
 			let Some(ids) = gather.by_param.get_mut(&args.param_id) else { continue };
 			let mut failed = false;
 			ids.retain(|id| {
@@ -148,7 +147,7 @@ pub fn fail<DT: DataType>(
 				gather.by_param.remove(&args.param_id);
 			}
 			if failed {
-				node.fails.push(args);
+				node.push(args);
 			}
 		}
 	}
@@ -166,9 +165,9 @@ impl BileRegisterGather for App {
 		self.init_resource::<Gather<DT>>().init_resource::<GatherRequests<DT>>().init_resource::<GatherCancels<DT>>();
 		let entity = self.world().resource_entity::<Gather<DT>>().unwrap();
 		self.world_mut().entity_mut(entity).insert((
-			FulfillerCosts::<DT>::default(),
-			FulfillerRequests::<DT>::default(),
-			FulfillerCancels::<DT>::default(),
+			Costs::<DT>::default(),
+			Requests::<DT>::default(),
+			Cancels::<DT>::default(),
 			Dirties::<DT>::default(),
 			Failures::<DT>::default(),
 			Pushes::<DT>::default(),
@@ -177,10 +176,10 @@ impl BileRegisterGather for App {
 		self.add_systems(
 			RequestSchedule,
 			(
-				cost::<DT>.in_set(DataSet::<DT>::ReturnCosts).run_if(Costs::<DT>::pending),
+				cost::<DT>.in_set(DataSet::<DT>::ReturnCosts).run_if(CostRequests::<DT>::pending),
 				distribute::<DT>.after(DataSet::<DT>::RequestData).run_if(
-					|node: Single<&FulfillerRequests<DT>, With<Gather<DT>>>, shared: Res<GatherRequests<DT>>| {
-						!node.requests.is_empty() || !shared.requests.is_empty()
+					|node: Single<&Requests<DT>, With<Gather<DT>>>, shared: Res<GatherRequests<DT>>| {
+						!node.is_empty() || !shared.is_empty()
 					},
 				),
 			),
@@ -188,8 +187,8 @@ impl BileRegisterGather for App {
 		.add_systems(
 			CancelSchedule,
 			cancel::<DT>.after(DataSet::<DT>::Cancel).run_if(
-				|node: Single<&FulfillerCancels<DT>, With<Gather<DT>>>, shared: Res<GatherCancels<DT>>| {
-					!node.cancels.is_empty() || !shared.cancels.is_empty()
+				|node: Single<&Cancels<DT>, With<Gather<DT>>>, shared: Res<GatherCancels<DT>>| {
+					!node.is_empty() || !shared.is_empty()
 				},
 			),
 		)
@@ -198,16 +197,16 @@ impl BileRegisterGather for App {
 			(
 				dirty::<DT>
 					.before(DataSet::<DT>::PropagateDirty)
-					.run_if(|nodes: Query<&ProducerDirties<DT>>| nodes.iter().any(|n| !n.dirtied.is_empty())),
+					.run_if(|nodes: Query<&ProducerDirties<DT>>| nodes.iter().any(|n| !n.is_empty())),
 				fail::<DT>
 					.before(DataSet::<DT>::PropagateDirty)
-					.run_if(|nodes: Query<&ProducerFailures<DT>>| nodes.iter().any(|n| !n.fails.is_empty())),
+					.run_if(|nodes: Query<&ProducerFailures<DT>>| nodes.iter().any(|n| !n.is_empty())),
 			),
 		)
 		.add_systems(
 			PassDataSchedule,
 			collect::<DT>.before(DataSet::<DT>::PassData).run_if(|nodes: Query<(&ProducerPushes<DT>, &ProducerFinishes<DT>)>| {
-				nodes.iter().any(|(n, f)| !n.pushes.is_empty() || !f.finishes.is_empty())
+				nodes.iter().any(|(n, f)| !n.is_empty() || !f.is_empty())
 			}),
 		)
 	}

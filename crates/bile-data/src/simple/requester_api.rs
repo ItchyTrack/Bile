@@ -1,0 +1,58 @@
+//! Each requester owns its request, cancel, and reply columns using requester-local [`RequesterParamId`]s.
+//! Storage remaps them per requester entity to its own [`ParamId`].
+use crate::{ArenaId, DataType, DirtyState, ParamId, cancel_range::CancelRange, setup::DirtiedTick};
+use bevy::prelude::*;
+
+/// Requester-local parameter ID, remapped per requester entity inside storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RequesterParamId(pub ParamId);
+
+impl ArenaId for RequesterParamId {
+	#[inline]
+	fn from_parts(index: u32, generation: u32) -> Self { Self(ParamId::from_parts(index, generation)) }
+	#[inline]
+	fn index(self) -> usize { self.0.index() }
+	#[inline]
+	fn generation(self) -> u32 { self.0.generation() }
+}
+
+/// Request sent from a requester to storage.
+pub struct RequestArgs<DT: DataType> {
+	pub param_id: RequesterParamId,
+	pub params: DT::Params,
+	pub allowed_tick: DirtyState,
+}
+column!(Requests<DT>, RequestArgs<DT>);
+
+/// Cancellation sent from a requester to storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CancelArgs {
+	pub param_id: RequesterParamId,
+	pub range: CancelRange,
+}
+column!(Cancels<DT>, CancelArgs);
+
+/// Invalidation sent from storage to a requester. Always applies to the current state tick.
+pub struct DirtyDataArgs<DT: DataType> {
+	pub param_id: RequesterParamId,
+	pub diff: Option<DT::Diff>,
+}
+column!(Dirtied<DT>, DirtyDataArgs<DT>);
+
+/// Data delivered from storage to a requester.
+pub struct PassDataArgs<DT: DataType> {
+	pub param_id: RequesterParamId,
+	pub dirty_state: DirtyState,
+	pub data: DT::Data,
+}
+column!(Passed<DT>, PassDataArgs<DT>);
+
+/// Failure delivered from storage to a requester.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FailArgs {
+	pub param_id: RequesterParamId,
+	/// The oldest tick that clean data can not be provided for, so data that is [`DirtyState::Dirty`]`{ tick: oldest }` still
+	/// can. None if no data can be provided.
+	pub oldest: Option<DirtiedTick>,
+}
+column!(Failed<DT>, FailArgs);

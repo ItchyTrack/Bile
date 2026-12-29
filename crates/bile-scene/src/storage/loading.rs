@@ -5,7 +5,7 @@ use bile_data::{
 	ParamId,
 	StateTick,
 	cancel_range::CancelRange,
-	simple::{api::CancelArgs, diff, storage::Costs},
+	simple::{diff, fulfiller_api::{CancelArgs, CostRequests}},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -59,7 +59,7 @@ pub(super) fn cancel_unwanted(mut storage: ResMut<SceneStorage>, mut io: CancelI
 }
 
 pub(super) fn request_wanted(
-	mut storage: ResMut<SceneStorage>, mut costs: ResMut<Costs<SceneNodeData>>, mut diff_costs: ResMut<diff::CostRequests<SceneNodeData>>,
+	mut storage: ResMut<SceneStorage>, mut costs: ResMut<CostRequests<SceneNodeData>>, mut diff_costs: ResMut<diff::CostRequests<SceneNodeData>>,
 	loaders: Query<&LoaderWants>, nodes: NodeQuery, tick: Res<StateTick>,
 ) {
 	storage.needs_requests = false;

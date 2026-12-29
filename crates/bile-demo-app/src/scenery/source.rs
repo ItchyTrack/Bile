@@ -7,9 +7,9 @@ use bile_data::{
 	ParamId,
 	setup::DirtiedTick,
 	StateTick,
-	simple::{api as simple_api, ownership::Take},
+	simple::{fulfiller_api as simple_api, ownership::Take, requester_api as simple_req},
 	streaming::{
-		api::{self as streaming_api, StreamId},
+		fulfiller_api::{self as streaming_api, StreamId},
 		gather,
 	},
 };
@@ -152,7 +152,7 @@ impl ScenerySource {
 
 impl ScenerySource {
 	fn request_nodes(
-		&mut self, ids: &SceneryIds, heightmap_requests: &mut simple_api::Requests<Heightmap>, requests: &mut Vec<simple_api::RequestArgs<SceneNodeData>>,
+		&mut self, ids: &SceneryIds, heightmap_requests: &mut simple_req::Requests<Heightmap>, requests: &mut Vec<simple_api::RequestArgs<SceneNodeData>>,
 	) {
 		for simple_api::RequestArgs { param_id, params: id, allowed_tick } in requests.drain(..) {
 			let Some(node) = ids.node(id) else { continue };
@@ -279,7 +279,7 @@ pub(super) fn dirty_lists(
 		*listed = Some(found);
 	}
 	if diffs.is_empty() { return; }
-	dirtier.dirtied.extend(diffs.into_iter().map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id, diff }));
+	dirtier.extend(diffs.into_iter().map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id, diff }));
 }
 
 pub(super) fn dirty_rocks(mut source: Single<&mut ScenerySource>, mut dirtier: Single<&mut simple_api::Dirties<SceneNodeData>, With<ScenerySource>>) {
@@ -287,7 +287,7 @@ pub(super) fn dirty_rocks(mut source: Single<&mut ScenerySource>, mut dirtier: S
 		return;
 	}
 	let ground_dirtied = std::mem::take(&mut source.ground.dirtied);
-	dirtier.dirtied.extend(source.read_rocks().filter(|(reader, _)| reader.used).filter_map(|(reader, tile_key)| {
+	dirtier.extend(source.read_rocks().filter(|(reader, _)| reader.used).filter_map(|(reader, tile_key)| {
 		ground_dirtied.get(&tile_key)?;
 		Some(simple_api::DirtyDataArgs { param_id: reader.param_id, diff: None })
 	}));
@@ -303,8 +303,8 @@ pub(super) fn pass_lists(
 	for (_, NodesList { unanswered, listed, .. }) in lists.iter_mut() {
 		let Some(listed) = listed else { continue };
 		for stream_id in unanswered.drain(..) {
-			passer.pushes.extend(listed.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: DirtyState::UpToDate, data }));
-			passer_ends.finishes.push(stream_id);
+			passer.extend(listed.iter().map(|&data| streaming_api::PushArgs { stream_id, dirty_state: DirtyState::UpToDate, data }));
+			passer_ends.push(stream_id);
 		}
 	}
 }
@@ -318,8 +318,8 @@ pub(super) fn pass_children_lists(
 		if unanswered.is_empty() { continue; }
 		let children: SmallVec<[SceneNodeId; 12]> = node.children().into_iter().map(|child| ids.id(child, &mut allocator)).collect();
 		for stream_id in unanswered.drain(..) {
-			passer.pushes.extend(children.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: *dirty_state, data }));
-			passer_ends.finishes.push(stream_id);
+			passer.extend(children.iter().map(|&data| streaming_api::PushArgs { stream_id, dirty_state: *dirty_state, data }));
+			passer_ends.push(stream_id);
 		}
 	}
 }
@@ -347,7 +347,7 @@ pub(super) fn pass_nodes(
 		reader.waiting.retain(|allowed_tick| *allowed_tick > dirty_state);
 		if reader.waiting.len() == previous_len { return previous_len > 0; }
 		reader.used = lost.is_none();
-		passer.passes.push(simple_api::StoragePassDataArgs { param_id, dirty_state, data });
+		passer.push(simple_api::PassDataArgs { param_id, dirty_state, data });
 		let is_waiting = !reader.waiting.is_empty();
 		if !is_waiting && lost.is_some() {
 			readers.remove(id);
@@ -377,16 +377,16 @@ impl ScenerySource {
 		lists: Res<gather::GatherCancels<SceneNodesData>>,
 		sources: Query<(
 			&mut Self,
-			&mut streaming_api::FulfillerCancels<SceneChildrenData>,
-			&mut simple_api::FulfillerCancels<SceneNodeData>,
+			&mut streaming_api::Cancels<SceneChildrenData>,
+			&mut simple_api::Cancels<SceneNodeData>,
 		)>,
 	) {
 		for (mut source, mut children, mut nodes) in sources {
-			source.cancel_lists(&lists.cancels);
-			source.cancel_children(&children.cancels);
-			children.cancels.clear();
-			source.cancel_nodes(&nodes.cancels);
-			nodes.cancels.clear();
+			source.cancel_lists(&lists);
+			source.cancel_children(&children);
+			children.clear();
+			source.cancel_nodes(&nodes);
+			nodes.clear();
 		}
 	}
 
@@ -394,18 +394,18 @@ impl ScenerySource {
 		lists: Res<gather::GatherRequests<SceneNodesData>>,
 		sources: Query<(
 			&mut Self,
-			&mut streaming_api::FulfillerRequests<SceneChildrenData>,
-			&mut simple_api::FulfillerRequests<SceneNodeData>,
-			&mut simple_api::Requests<Heightmap>,
+			&mut streaming_api::Requests<SceneChildrenData>,
+			&mut simple_api::Requests<SceneNodeData>,
+			&mut simple_req::Requests<Heightmap>,
 		)>,
 		ids: Res<SceneryIds>,
 	) {
 		for (mut source, mut children, mut nodes, mut heightmap_requests) in sources {
-			if !lists.requests.is_empty() {
-				source.request_lists(&lists.requests);
+			if !lists.is_empty() {
+				source.request_lists(&lists);
 			}
-			source.request_children(&ids, &mut children.requests);
-			source.request_nodes(&ids, &mut heightmap_requests, &mut nodes.requests);
+			source.request_children(&ids, &mut children);
+			source.request_nodes(&ids, &mut heightmap_requests, &mut nodes);
 		}
 	}
 
@@ -417,7 +417,7 @@ impl ScenerySource {
 			}
 			for (tick, lost) in by_tick {
 				let failed = source.lose_ownership(&ids, &lost, tick);
-				output.fails.extend(failed.into_iter().map(|param_id| simple_api::FailArgs { param_id, oldest: Some(tick) }));
+				output.extend(failed.into_iter().map(|param_id| simple_api::FailArgs { param_id, oldest: Some(tick) }));
 			}
 		}
 	}
