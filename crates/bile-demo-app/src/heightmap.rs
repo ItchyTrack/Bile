@@ -13,10 +13,10 @@ use bile_data::{
 	StateTick,
 	btree_drain,
 	simple::{
-		RequestSet,
-		api::{CancelArgs, DirtyDataArgs, Fulfiller, RequestArgs, StoragePassDataArgs},
-		diff::{self as diff_api, DiffApplyArgs},
+		DataSet,
+		api::{self, CancelArgs, DirtyDataArgs, Fulfiller, RequestArgs, StoragePassDataArgs},
 		cost::Costs,
+		diff::{self as diff_api, DiffApplyArgs},
 		storage::BileAddSimpleStorage,
 	},
 };
@@ -173,27 +173,26 @@ impl HeightmapSource {
 	}
 }
 
-fn cost(costs: Res<Costs<Heightmap>>, mut node: Single<&mut Fulfiller<Heightmap>>, mut applier: Single<&mut diff_api::Applier<Heightmap>>) {
+fn cost(costs: Res<Costs<Heightmap>>, mut node: Single<&mut api::FulfillerCosts<Heightmap>>, mut applier: Single<&mut diff_api::Costs<Heightmap>>) {
 	node.costs.resize(costs.requests.len(), Some(1.0));
 	applier.costs.resize(costs.diffs.len(), Some(0.5));
 }
 
-fn cancel(mut source: Single<&mut HeightmapSource>, mut node: Single<&mut Fulfiller<Heightmap>>) {
+fn cancel(mut source: Single<&mut HeightmapSource>, mut node: Single<&mut api::FulfillerCancels<Heightmap>>) {
 	source.cancel(&node.cancels);
 	node.cancels.clear();
 }
 
-fn handle(mut source: Single<&mut HeightmapSource>, mut node: Single<&mut Fulfiller<Heightmap>>) { source.request(&mut node.requests); }
+fn handle(mut source: Single<&mut HeightmapSource>, mut node: Single<&mut api::FulfillerRequests<Heightmap>>) { source.request(&mut node.requests); }
 
-fn apply_diffs(applier: Single<&mut diff_api::Applier<Heightmap>>) {
-	let applier = &mut *applier.into_inner();
+fn apply_diffs(mut applier: Single<&mut diff_api::Requests<Heightmap>>, mut output: Single<&mut diff_api::Passes<Heightmap>>) {
 	for DiffApplyArgs { param_id, data: mut heights, diffs, last_applied_tick, .. } in applier.requests.drain(..) {
 		let heights_mut = Arc::make_mut(&mut heights);
 		for (index, value) in heights_mut.values.iter_mut().enumerate() {
 			let position = heights_mut.min + Vec2::new((index % SAMPLES) as f32, (index / SAMPLES) as f32) * heights_mut.step;
 			*value += diffs.iter().map(|raised| offset(raised, position)).sum::<f32>();
 		}
-		applier.passes.push(diff_api::StorageDiffPassDataArgs { param_id, last_applied_tick, data: heights });
+		output.passes.push(diff_api::StorageDiffPassDataArgs { param_id, last_applied_tick, data: heights });
 	}
 }
 
@@ -204,7 +203,7 @@ fn footprint(tile_key: TileKey) -> Rect {
 }
 
 fn apply_height_edits(
-	mut field: ResMut<HeightField>, source: Single<&mut HeightmapSource>, mut node: Single<&mut Fulfiller<Heightmap>>, tick: Res<StateTick>,
+	mut field: ResMut<HeightField>, source: Single<&mut HeightmapSource>, mut node: Single<&mut api::Dirties<Heightmap>>, tick: Res<StateTick>,
 ) {
 	if field.edited.is_empty() { return; }
 	let edited = std::mem::take(&mut field.edited);
@@ -226,7 +225,7 @@ fn apply_height_edits(
 	);
 }
 
-fn finish_heightmaps(mut source: Single<&mut HeightmapSource>, mut node: Single<&mut Fulfiller<Heightmap>>) {
+fn finish_heightmaps(mut source: Single<&mut HeightmapSource>, mut node: Single<&mut api::Passes<Heightmap>>) {
 	let finished: Vec<_> = source.tasks.extract_if(.., |(_, task, _)| task.is_finished()).collect();
 	if finished.is_empty() { return; }
 	let mut keys_states: SmallVec<[(TileKey, DirtyState); 8]> = SmallVec::with_capacity(finished.len());
@@ -269,17 +268,19 @@ impl Plugin for HeightmapPlugin {
 			.add_systems(
 				bile_data::CancelSchedule,
 				cancel
-					.in_set(bile_data::simple::CancelSet::<Heightmap>::Handle)
-					.run_if(|node: Single<&Fulfiller<Heightmap>>| !node.cancels.is_empty()),
+					.after(bile_data::simple::DataSet::<Heightmap>::Cancel)
+					.run_if(|node: Single<&api::FulfillerCancels<Heightmap>>| !node.cancels.is_empty()),
 			)
 			.add_systems(
 				RequestSchedule,
 				(
-					cost.in_set(RequestSet::<Heightmap>::Cost).run_if(Costs::<Heightmap>::pending),
-					handle.in_set(RequestSet::<Heightmap>::Handle).run_if(|node: Single<&Fulfiller<Heightmap>>| !node.requests.is_empty()),
+					cost.in_set(DataSet::<Heightmap>::ReturnCosts).run_if(Costs::<Heightmap>::pending),
+					handle
+						.after(DataSet::<Heightmap>::RequestData)
+						.run_if(|node: Single<&api::FulfillerRequests<Heightmap>>| !node.requests.is_empty()),
 					apply_diffs
-						.in_set(RequestSet::<Heightmap>::Handle)
-						.run_if(|node: Single<&diff_api::Applier<Heightmap>>| !node.requests.is_empty()),
+						.after(DataSet::<Heightmap>::RequestData)
+						.run_if(|node: Single<&diff_api::Requests<Heightmap>>| !node.requests.is_empty()),
 				),
 			)
 			.add_systems(Update, (apply_height_edits, finish_heightmaps).chain().in_set(HeightmapSystems));

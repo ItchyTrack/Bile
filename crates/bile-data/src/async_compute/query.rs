@@ -24,6 +24,8 @@ use crate::{DirtyState, ParamId, id::IdMap, setup::DirtiedTick};
 pub trait QueryBatch: Send + Sync + 'static {
 	const SLOT_COUNT: usize;
 	type Access: SystemParam + 'static;
+	/// Access used only while propagating invalidations.
+	type DirtyAccess: SystemParam + 'static;
 	type Params: Clone + Send + Sync + 'static;
 	type Output: Send + Sync + 'static;
 	type State: Send + Sync + 'static;
@@ -34,7 +36,7 @@ pub trait QueryBatch: Send + Sync + 'static {
 
 	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>);
 
-	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Dirtied);
+	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::DirtyAccess>, out: &mut Self::Dirtied);
 
 	fn drain_completed(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Completed);
 
@@ -110,6 +112,7 @@ pub struct SingleBatchState<S: QuerySource> {
 impl<S: QuerySource> QueryBatch for S {
 	const SLOT_COUNT: usize = 1;
 	type Access = S::Access;
+	type DirtyAccess = S::DirtyAccess;
 	type Params = S::Params;
 	type Output = S::Output;
 	type State = SingleBatchState<S>;
@@ -120,7 +123,7 @@ impl<S: QuerySource> QueryBatch for S {
 
 	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) { slots.push(S::register_and_spawn_slot(app)); }
 
-	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Dirtied) {
+	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::DirtyAccess>, out: &mut Self::Dirtied) {
 		let slot = slots[*cursor];
 		*cursor += 1;
 		S::drain_dirtied(access, slot, out);
@@ -242,6 +245,7 @@ impl<S: QuerySource> QueryBatch for S {
 impl<B: QueryBatch> QueryBatch for Option<B> {
 	const SLOT_COUNT: usize = B::SLOT_COUNT;
 	type Access = B::Access;
+	type DirtyAccess = B::DirtyAccess;
 	type Params = Option<B::Params>;
 	type Output = Option<B::Output>;
 	type State = Option<B::State>;
@@ -252,7 +256,7 @@ impl<B: QueryBatch> QueryBatch for Option<B> {
 
 	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) { B::register_and_spawn_slots(app, slots); }
 
-	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Dirtied) {
+	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::DirtyAccess>, out: &mut Self::Dirtied) {
 		B::drain_dirtied(slots, cursor, access, out);
 	}
 
@@ -402,6 +406,7 @@ impl<B: QueryBatch> QueryBatch for Option<B> {
 impl<B: QueryBatch> QueryBatch for Vec<B> {
 	const SLOT_COUNT: usize = B::SLOT_COUNT;
 	type Access = B::Access;
+	type DirtyAccess = B::DirtyAccess;
 	type Params = Vec<B::Params>;
 	type Output = Vec<B::Output>;
 	type State = Vec<B::State>;
@@ -412,7 +417,7 @@ impl<B: QueryBatch> QueryBatch for Vec<B> {
 
 	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) { B::register_and_spawn_slots(app, slots); }
 
-	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Dirtied) {
+	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::DirtyAccess>, out: &mut Self::Dirtied) {
 		B::drain_dirtied(slots, cursor, access, out);
 	}
 
@@ -801,6 +806,8 @@ pub struct During<S: QuerySource>(PhantomData<fn() -> S>);
 pub trait NodeQuery: Send + Sync + 'static {
 	const SLOT_COUNT: usize;
 	type Access: SystemParam + 'static;
+	/// Access used only while propagating invalidations.
+	type DirtyAccess: SystemParam + 'static;
 	type Params: Clone + Send + Sync + 'static;
 	type Output: Send + Sync + 'static;
 	type State: Send + Sync + 'static;
@@ -811,7 +818,7 @@ pub trait NodeQuery: Send + Sync + 'static {
 
 	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>);
 
-	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Dirtied);
+	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::DirtyAccess>, out: &mut Self::Dirtied);
 
 	fn drain_completed(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Completed);
 
@@ -890,6 +897,7 @@ pub trait NodeQuery: Send + Sync + 'static {
 impl<B: QueryBatch> NodeQuery for Before<B> {
 	const SLOT_COUNT: usize = B::SLOT_COUNT;
 	type Access = B::Access;
+	type DirtyAccess = B::DirtyAccess;
 	type Params = B::Params;
 	type Output = B::Output;
 	type State = Option<B::State>;
@@ -900,7 +908,7 @@ impl<B: QueryBatch> NodeQuery for Before<B> {
 
 	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) { B::register_and_spawn_slots(app, slots); }
 
-	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Dirtied) {
+	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::DirtyAccess>, out: &mut Self::Dirtied) {
 		B::drain_dirtied(slots, cursor, access, out);
 	}
 
@@ -1028,6 +1036,7 @@ impl<B: QueryBatch> NodeQuery for Before<B> {
 impl<S: QuerySource> NodeQuery for During<S> {
 	const SLOT_COUNT: usize = 1;
 	type Access = S::Access;
+	type DirtyAccess = S::DirtyAccess;
 	type Params = ();
 	type Output = DuringQuery<S>;
 	type State = DuringRunState<S>;
@@ -1038,7 +1047,7 @@ impl<S: QuerySource> NodeQuery for During<S> {
 
 	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) { slots.push(S::register_and_spawn_slot(app)); }
 
-	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Dirtied) {
+	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::DirtyAccess>, out: &mut Self::Dirtied) {
 		let slot = slots[*cursor];
 		*cursor += 1;
 		S::drain_dirtied(access, slot, out);
@@ -1249,8 +1258,8 @@ impl<S: QuerySource> NodeQuery for During<S> {
 // ParamSet permits repeated sources in one query. Nest pairs so the tuple
 // supports all twelve slots even though Bevy has eight ParamSet accessors.
 macro_rules! slot_params {
-	() => { () };
-	($first:ident $(, $rest:ident)*) => { ParamSet<'static, 'static, ($first::Access, slot_params!($($rest),*))> };
+	($access:ident;) => { () };
+	($access:ident; $first:ident $(, $rest:ident)*) => { ParamSet<'static, 'static, ($first::$access, slot_params!($access; $($rest),*))> };
 }
 
 macro_rules! slot_access {
@@ -1297,7 +1306,8 @@ macro_rules! impl_node_query_tuple {
 		#[allow(unused_variables, unused_mut, non_snake_case, clippy::unused_unit)]
 		impl<$($query: NodeQuery,)*> NodeQuery for ($($query,)*) {
 			const SLOT_COUNT: usize = 0 $(+ $query::SLOT_COUNT)*;
-			type Access = slot_params!($($query),*);
+			type Access = slot_params!(Access; $($query),*);
+			type DirtyAccess = slot_params!(DirtyAccess; $($query),*);
 			type Params = ($($query::Params,)*);
 			type Output = ($($query::Output,)*);
 			type State = ($($query::State,)*);
@@ -1313,7 +1323,7 @@ macro_rules! impl_node_query_tuple {
 			fn drain_dirtied(
 				slots: &[Entity],
 				cursor: &mut usize,
-				access: &mut SystemParamItem<'_, '_, Self::Access>,
+				access: &mut SystemParamItem<'_, '_, Self::DirtyAccess>,
 				out: &mut Self::Dirtied,
 			) {
 				$($query::drain_dirtied(slots, cursor, &mut slot_access!(access, $index), &mut out.$index);)*

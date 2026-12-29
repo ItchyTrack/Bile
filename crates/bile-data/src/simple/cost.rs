@@ -13,6 +13,7 @@ use crate::{DataType, DirtyState, ParamId};
 #[derive(Resource)]
 pub struct Costs<DT: DataType> {
 	pub requests: Vec<CostArgs<DT>>,
+	// Each diff candidate indexes this same request batch. Both drain together in bid order.
 	pub diffs: Vec<diff::CostArgs<DT>>,
 	// A failed source is excluded only for the work it returned.
 	retries: FxHashMap<(ParamId, DirtyState), (Entity, FailArgs)>,

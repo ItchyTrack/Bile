@@ -17,7 +17,7 @@ use crate::{
 	PropagateDirtySchedule,
 	RequestSchedule,
 	cancel_range::{CancelRange, for_each_unheld_range},
-	streaming::{CancelSet, PassDataSet, PropagateDirtySet, RequestSet},
+	streaming::DataSet,
 };
 
 struct Subscriber {
@@ -92,7 +92,7 @@ impl<DT: DataType> Storage<DT> {
 		Some(stream)
 	}
 
-	fn cancel(&mut self, entity: Entity, param_id: ParamId, range: CancelRange, nodes: &mut Query<&mut Fulfiller<DT>>) {
+	fn cancel(&mut self, entity: Entity, param_id: ParamId, range: CancelRange, nodes: &mut Query<&mut FulfillerCancels<DT>>) {
 		let Some(ids) = self.by_param.get_mut(param_id) else { return };
 		let mut cancelled = SmallVec::<[DirtyState; 4]>::new();
 		ids.retain(|&mut id| {
@@ -131,8 +131,8 @@ impl<DT: DataType> Storage<DT> {
 }
 
 fn cancel<DT: DataType>(
-	mut storage: ResMut<Storage<DT>>, mut requests: Query<(Entity, &mut Requests<DT>)>, mut removed: ResMut<Removed<DT>>,
-	mut nodes: Query<&mut Fulfiller<DT>>,
+	mut storage: ResMut<Storage<DT>>, mut requests: Query<(Entity, &mut Cancels<DT>)>, mut removed: ResMut<Removed<DT>>,
+	mut nodes: Query<&mut FulfillerCancels<DT>>,
 ) {
 	for (entity, cancel) in removed.0.drain(..) {
 		storage.cancel(entity, cancel.param_id, cancel.range, &mut nodes);
@@ -155,8 +155,11 @@ fn request<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut costs: ResMut<Cos
 	}
 }
 
-fn pass<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut nodes: Query<&mut Fulfiller<DT>>, mut replies: Query<&mut Replies<DT>>) {
-	for mut node in &mut nodes {
+fn pass<DT: DataType>(
+	mut storage: ResMut<Storage<DT>>, mut nodes: Query<(&mut Pushes<DT>, &mut Finishes<DT>)>, mut replies: Query<&mut Pushed<DT>>,
+	mut finished: Query<&mut Finished<DT>>,
+) {
+	for (mut node, mut ends) in &mut nodes {
 		for StoragePushArgs { stream_id, dirty_state, data } in node.pushes.drain(..) {
 			let Some(stream) = storage.begin_output(stream_id) else { continue };
 			let Some((last, others)) = stream.subscribers.split_last() else { continue };
@@ -169,11 +172,11 @@ fn pass<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut nodes: Query<&mut Fu
 				reply.pushes.push(PushArgs { stream_id: last.stream_id, param_id: last.param_id, dirty_state, data });
 			}
 		}
-		for id in node.finishes.drain(..) {
+		for id in ends.finishes.drain(..) {
 			let Some(stream) = storage.begin_output(id) else { continue };
 			stream.finished = true;
 			for sub in &stream.subscribers {
-				if let Ok(mut reply) = replies.get_mut(sub.entity) {
+				if let Ok(mut reply) = finished.get_mut(sub.entity) {
 					reply.finishes.push(FinishArgs { stream_id: sub.stream_id, param_id: sub.param_id });
 				}
 			}
@@ -181,7 +184,7 @@ fn pass<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut nodes: Query<&mut Fu
 	}
 }
 
-fn dirty<DT: DataType>(storage: Res<Storage<DT>>, mut nodes: Query<&mut Fulfiller<DT>>, mut replies: Query<&mut Replies<DT>>, work: Res<DirtyWork>) {
+fn dirty<DT: DataType>(storage: Res<Storage<DT>>, mut nodes: Query<&mut Dirties<DT>>, mut replies: Query<&mut Dirtied<DT>>, work: Res<DirtyWork>) {
 	let mut notified = false;
 	for mut node in &mut nodes {
 		for DirtyDataArgs { param_id, mut diff } in node.dirtied.drain(..) {
@@ -208,14 +211,16 @@ fn dirty<DT: DataType>(storage: Res<Storage<DT>>, mut nodes: Query<&mut Fulfille
 	}
 }
 
-fn dispatch<DT: DataType>(mut costs: ResMut<Costs<DT>>, mut nodes: Query<(Entity, &mut Fulfiller<DT>)>) {
+fn dispatch<DT: DataType>(
+	mut costs: ResMut<Costs<DT>>, mut nodes: Query<(Entity, &mut FulfillerCosts<DT>)>, mut requests: Query<&mut FulfillerRequests<DT>>,
+) {
 	for (_, node) in &nodes {
 		assert_eq!(node.costs.len(), costs.requests.len(), "expected one cost per stream");
 	}
 	for (i, request) in costs.requests.drain(..).enumerate() {
 		let winner = nodes.iter().filter_map(|(entity, node)| Some((node.costs[i]?, entity))).min_by(|a, b| a.0.total_cmp(&b.0));
 		let (_, entity) = winner.unwrap_or_else(|| panic!("No fulfiller of {} can fulfill the request", std::any::type_name::<DT>()));
-		nodes.get_mut(entity).unwrap().1.requests.push(request);
+		requests.get_mut(entity).unwrap().requests.push(request);
 	}
 	for (_, mut node) in &mut nodes {
 		node.costs.clear();
@@ -233,7 +238,7 @@ impl BileAddStreamingStorage for App {
 			.init_resource::<Costs<DT>>()
 			.add_systems(
 				CancelSchedule,
-				cancel::<DT>.in_set(CancelSet::<DT>::Storage).run_if(|requests: Query<&Requests<DT>>, removed: Res<Removed<DT>>| {
+				cancel::<DT>.in_set(DataSet::<DT>::Cancel).run_if(|requests: Query<&Cancels<DT>>, removed: Res<Removed<DT>>| {
 					!removed.0.is_empty() || requests.iter().any(|r| !r.cancels.is_empty())
 				}),
 			)
@@ -241,22 +246,22 @@ impl BileAddStreamingStorage for App {
 				RequestSchedule,
 				(
 					request::<DT>
-						.in_set(RequestSet::<DT>::Receive)
+						.in_set(DataSet::<DT>::RequestCosts)
 						.run_if(|requests: Query<&Requests<DT>>| requests.iter().any(|r| !r.requests.is_empty())),
-					dispatch::<DT>.in_set(RequestSet::<DT>::Dispatch).run_if(Costs::<DT>::pending),
+					dispatch::<DT>.in_set(DataSet::<DT>::RequestData).run_if(Costs::<DT>::pending),
 				),
 			)
 			.add_systems(
 				PropagateDirtySchedule,
 				dirty::<DT>
-					.in_set(PropagateDirtySet::<DT>::Storage)
-					.run_if(|nodes: Query<&Fulfiller<DT>>| nodes.iter().any(|node| !node.dirtied.is_empty())),
+					.in_set(DataSet::<DT>::PropagateDirty)
+					.run_if(|nodes: Query<&Dirties<DT>>| nodes.iter().any(|node| !node.dirtied.is_empty())),
 			)
 			.add_systems(
 				PassDataSchedule,
-				pass::<DT>
-					.in_set(PassDataSet::<DT>::Storage)
-					.run_if(|nodes: Query<&Fulfiller<DT>>| nodes.iter().any(|node| !node.pushes.is_empty() || !node.finishes.is_empty())),
+				pass::<DT>.in_set(DataSet::<DT>::PassData).run_if(|nodes: Query<(&Pushes<DT>, &Finishes<DT>)>| {
+					nodes.iter().any(|(node, end)| !node.pushes.is_empty() || !end.finishes.is_empty())
+				}),
 			)
 	}
 }

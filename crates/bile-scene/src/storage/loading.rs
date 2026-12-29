@@ -1,11 +1,11 @@
 use bevy::prelude::*;
-use bile_components::storage::StorageIo;
+use bile_components::storage::CancelIo;
 use bile_data::{
 	DirtyState,
 	ParamId,
 	StateTick,
 	cancel_range::CancelRange,
-	simple::api::CancelArgs,
+	simple::{api::CancelArgs, cost::Costs},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -37,7 +37,7 @@ impl SceneStorage {
 	}
 }
 
-pub(super) fn cancel_unwanted(mut storage: ResMut<SceneStorage>, mut io: StorageIo<SceneNodeData>, loaders: Query<&LoaderWants>, nodes: NodeQuery) {
+pub(super) fn cancel_unwanted(mut storage: ResMut<SceneStorage>, mut io: CancelIo<SceneNodeData>, loaders: Query<&LoaderWants>, nodes: NodeQuery) {
 	let storage = &mut *storage;
 	let mut wanted = FxHashSet::default();
 	for id in storage.wanted_nodes(&loaders) {
@@ -59,7 +59,7 @@ pub(super) fn cancel_unwanted(mut storage: ResMut<SceneStorage>, mut io: Storage
 }
 
 pub(super) fn request_wanted(
-	mut storage: ResMut<SceneStorage>, mut io: StorageIo<SceneNodeData>, loaders: Query<&LoaderWants>, nodes: NodeQuery, tick: Res<StateTick>,
+	mut storage: ResMut<SceneStorage>, mut costs: ResMut<Costs<SceneNodeData>>, loaders: Query<&LoaderWants>, nodes: NodeQuery, tick: Res<StateTick>,
 ) {
 	storage.needs_requests = false;
 	let storage = &mut *storage;
@@ -70,7 +70,7 @@ pub(super) fn request_wanted(
 		let missing: Vec<SceneNodeId> = next.iter().copied().filter(|&id| !storage.is_requested(id)).collect();
 		for id in &missing {
 			let (param_id, _) = storage.core.params.allocate(id);
-			storage.core.request_internal(&mut io, storage.entity, param_id, DirtyState::Dirty(tick.currently_clean_dirtied_tick()));
+			storage.core.request_internal(&mut costs, storage.entity, param_id, DirtyState::Dirty(tick.currently_clean_dirtied_tick()));
 			if let Some(stored) = storage.entry(*id).and_then(|e| e.stored.as_ref()) {
 				storage.needs_requests |= stored.dirty_state != DirtyState::UpToDate;
 				storage.needs_loading = true;

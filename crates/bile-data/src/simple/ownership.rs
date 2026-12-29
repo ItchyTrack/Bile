@@ -12,7 +12,7 @@
 //! Changing the owner does not change the data, so the new owner does not dirty it before its first edit. If the stored data is
 //! from the previous owner, then the storage dirties it once without a diff, so that it is requested from the new owner.
 
-use super::api::{FailArgs, Fulfiller};
+use super::api::{FailArgs, Failures};
 use crate::{DataType, ParamId, StateTick, setup::DirtiedTick};
 use bevy::{ecs::system::SystemParam, prelude::*};
 
@@ -31,7 +31,7 @@ impl<DT: DataType> Default for Transfers<DT> {
 
 impl<DT: DataType> Transfers<DT> {
 	/// Return any work the previous owner can no longer finish to storage for reassignment.
-	pub fn apply<I: IntoIterator<Item = ParamId>>(&mut self, output: &mut Fulfiller<DT>, lose: impl FnOnce(&[DT::Params], DirtiedTick) -> I) {
+	pub fn apply<I: IntoIterator<Item = ParamId>>(&mut self, output: &mut Failures<DT>, lose: impl FnOnce(&[DT::Params], DirtiedTick) -> I) {
 		self.taken.clear();
 		let Some(tick) = self.tick.take() else { return };
 		let lost = lose(&self.lost, tick);

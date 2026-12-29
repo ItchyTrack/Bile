@@ -1,5 +1,5 @@
 use bevy::{ecs::system::SystemParam, prelude::*};
-use bile_components::storage::{Entry, Storage, StorageIo};
+use bile_components::storage::{CancelIo, DirtyIo, DispatchIo, Entry, PassIo, RequestIo, Storage};
 use bile_data::{
 	BileDataSchedule,
 	BileDataSystemSet,
@@ -9,11 +9,8 @@ use bile_data::{
 	PropagateDirtySchedule,
 	RequestSchedule,
 	simple::{
-		CancelSet,
-		PassDataSet,
-		PropagateDirtySet,
-		RequestSet,
-		api::{Inputs, has_cancels, has_dirty, has_passes, has_requests},
+		DataSet,
+		api::{CancelInputs, RequestInputs, has_cancels, has_dirty, has_passes, has_requests},
 		cost::Costs,
 	},
 };
@@ -53,7 +50,7 @@ fn read_node(nodes: &NodeQuery, node: Entity) -> SceneNodeEntry {
 
 fn read(node: &Option<Entity>, nodes: &NodeQuery) -> Option<SceneNodeEntry> { node.map(|entity| read_node(nodes, entity)) }
 
-fn dirty(mut storage: ResMut<SceneStorage>, mut io: StorageIo<SceneNodeData>, nodes: NodeQuery) {
+fn dirty(mut storage: ResMut<SceneStorage>, mut io: DirtyIo<SceneNodeData>, nodes: NodeQuery) {
 	let SceneStorage { core, needs_loading, needs_requests, .. } = &mut *storage;
 	core.receive_dirty(
 		&mut io,
@@ -70,7 +67,7 @@ fn dirty(mut storage: ResMut<SceneStorage>, mut io: StorageIo<SceneNodeData>, no
 	);
 }
 
-fn passes(mut storage: ResMut<SceneStorage>, mut io: StorageIo<SceneNodeData>) {
+fn passes(mut storage: ResMut<SceneStorage>, mut io: PassIo<SceneNodeData>) {
 	let storage = &mut *storage;
 	storage.core.receive_passes(&mut io, |_| {
 		storage.needs_loading = true;
@@ -78,15 +75,15 @@ fn passes(mut storage: ResMut<SceneStorage>, mut io: StorageIo<SceneNodeData>) {
 	});
 }
 
-fn cancels(mut storage: ResMut<SceneStorage>, mut io: StorageIo<SceneNodeData>, inputs: Inputs<SceneNodeData>) {
+fn cancels(mut storage: ResMut<SceneStorage>, mut io: CancelIo<SceneNodeData>, inputs: CancelInputs<SceneNodeData>) {
 	storage.core.receive_cancels(&mut io, inputs);
 }
 
-fn requests(mut storage: ResMut<SceneStorage>, mut io: StorageIo<SceneNodeData>, inputs: Inputs<SceneNodeData>, nodes: NodeQuery) {
+fn requests(mut storage: ResMut<SceneStorage>, mut io: RequestIo<SceneNodeData>, inputs: RequestInputs<SceneNodeData>, nodes: NodeQuery) {
 	storage.core.receive_requests(&mut io, inputs, |h| read(h, &nodes));
 }
 
-fn dispatch(mut storage: ResMut<SceneStorage>, mut io: StorageIo<SceneNodeData>, nodes: NodeQuery) {
+fn dispatch(mut storage: ResMut<SceneStorage>, mut io: DispatchIo<SceneNodeData>, nodes: NodeQuery) {
 	let SceneStorage { core, entity, needs_requests, .. } = &mut *storage;
 	core.dispatch(&mut io, |node| read(node, &nodes), |requester, _| *needs_requests |= *entity == requester);
 }
@@ -148,16 +145,16 @@ impl AddSceneStorage for App {
 		let entity = self.world().resource_entity::<SceneStorage>().expect("It was just inserted");
 		self.world_mut().resource_mut::<SceneStorage>().entity = entity;
 		self.init_resource::<Costs<SceneNodeData>>()
-			.add_systems(PropagateDirtySchedule, dirty.in_set(PropagateDirtySet::<SceneNodeData>::Storage).run_if(has_dirty::<SceneNodeData>))
-			.add_systems(CancelSchedule, cancels.in_set(CancelSet::<SceneNodeData>::Storage).run_if(has_cancels::<SceneNodeData>))
+			.add_systems(PropagateDirtySchedule, dirty.in_set(DataSet::<SceneNodeData>::PropagateDirty).run_if(has_dirty::<SceneNodeData>))
+			.add_systems(CancelSchedule, cancels.in_set(DataSet::<SceneNodeData>::Cancel).run_if(has_cancels::<SceneNodeData>))
 			.add_systems(
 				RequestSchedule,
 				(
-					requests.in_set(RequestSet::<SceneNodeData>::Receive).run_if(has_requests::<SceneNodeData>),
-					dispatch.in_set(RequestSet::<SceneNodeData>::Dispatch).run_if(Costs::<SceneNodeData>::pending),
+					requests.in_set(DataSet::<SceneNodeData>::RequestCosts).run_if(has_requests::<SceneNodeData>),
+					dispatch.in_set(DataSet::<SceneNodeData>::RequestData).run_if(Costs::<SceneNodeData>::pending),
 				),
 			)
-			.add_systems(PassDataSchedule, passes.in_set(PassDataSet::<SceneNodeData>::Storage).run_if(has_passes::<SceneNodeData>))
+			.add_systems(PassDataSchedule, passes.in_set(DataSet::<SceneNodeData>::PassData).run_if(has_passes::<SceneNodeData>))
 			.add_systems(
 				BileDataSchedule,
 				(

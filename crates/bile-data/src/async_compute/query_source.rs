@@ -21,6 +21,8 @@ use std::hash::Hash;
 /// decoupled from specific Bile API types.
 pub trait QuerySource: Send + Sync + 'static {
 	type Access: SystemParam + 'static;
+	/// Access used only while propagating invalidations.
+	type DirtyAccess: SystemParam + 'static;
 	type Params: Clone + Eq + Hash + Send + Sync + 'static;
 	type Output: Clone + Send + Sync + 'static;
 
@@ -36,7 +38,7 @@ pub trait QuerySource: Send + Sync + 'static {
 	fn release(access: &mut SystemParamItem<'_, '_, Self::Access>, slot: Entity, releases: &[(ParamId, DirtyState)]);
 
 	/// Drains newly reported dirty notifications for this slot (first dirtied tick per dependency `ParamId`).
-	fn drain_dirtied(access: &mut SystemParamItem<'_, '_, Self::Access>, slot: Entity, out: &mut FxHashMap<ParamId, DirtiedTick>);
+	fn drain_dirtied(access: &mut SystemParamItem<'_, '_, Self::DirtyAccess>, slot: Entity, out: &mut FxHashMap<ParamId, DirtiedTick>);
 
 	/// Drains completed responses for this slot into `out`.
 	fn drain_completed(access: &mut SystemParamItem<'_, '_, Self::Access>, slot: Entity, out: &mut CompletedBatch<ParamId, Self::Output>);

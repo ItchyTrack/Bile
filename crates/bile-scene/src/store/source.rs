@@ -121,7 +121,7 @@ impl SceneStore {
 
 pub(super) fn update_lists(
 	store: Single<(&mut SceneStore, &mut ForeignNodes, &mut ForeignChildren)>, scene: SceneNodes,
-	mut dirtier: Single<&mut gather::Producer<SceneNodesData>, With<SceneStore>>,
+	mut dirtier: Single<&mut gather::ProducerDirties<SceneNodesData>, With<SceneStore>>,
 ) {
 	let (mut store, mut foreign, mut children) = store.into_inner();
 	let requests_changed = std::mem::take(&mut store.requests_changed);
@@ -164,7 +164,7 @@ pub(super) fn update_lists(
 }
 
 pub(super) fn update_children_lists(
-	mut store: Single<&mut SceneStore>, scene: SceneNodes, mut dirtier: Single<&mut streaming_api::Fulfiller<SceneChildrenData>, With<SceneStore>>,
+	mut store: Single<&mut SceneStore>, scene: SceneNodes, mut dirtier: Single<&mut streaming_api::Dirties<SceneChildrenData>, With<SceneStore>>,
 ) {
 	if !store.changed || store.children_lists.is_empty() {
 		return;
@@ -187,7 +187,7 @@ pub(super) fn update_children_lists(
 	dirtier.dirtied.extend(diffs.into_iter().map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id, diff: Some(diff) }));
 }
 
-pub(super) fn dirty_nodes(mut store: Single<&mut SceneStore>, mut dirtier: Single<&mut simple_api::Fulfiller<SceneNodeData>, With<SceneStore>>) {
+pub(super) fn dirty_nodes(mut store: Single<&mut SceneStore>, mut dirtier: Single<&mut simple_api::Dirties<SceneNodeData>, With<SceneStore>>) {
 	store.changed = false;
 	if store.diffs.is_empty() { return; }
 	let diffs = std::mem::take(&mut store.diffs);
@@ -198,7 +198,10 @@ pub(super) fn dirty_nodes(mut store: Single<&mut SceneStore>, mut dirtier: Singl
 
 // ============================ Passing ============================
 
-pub(super) fn pass_lists(mut store: Single<&mut SceneStore>, mut passer: Single<&mut gather::Producer<SceneNodesData>, With<SceneStore>>) {
+pub(super) fn pass_lists(
+	mut store: Single<&mut SceneStore>, mut passer: Single<&mut gather::ProducerPushes<SceneNodesData>, With<SceneStore>>,
+	mut passer_ends: Single<&mut gather::ProducerFinishes<SceneNodesData>, With<SceneStore>>,
+) {
 	let store = &mut **store;
 	for (_, NodesList { unanswered, listed, lost, .. }) in store.lists.iter_mut() {
 		let Some(listed) = listed else { continue };
@@ -206,23 +209,24 @@ pub(super) fn pass_lists(mut store: Single<&mut SceneStore>, mut passer: Single<
 		for stream_id in unanswered.drain(..) {
 			passer.pushes.extend(lost.map(|(data, dirty_state)| streaming_api::StoragePushArgs { stream_id, dirty_state, data }));
 			passer.pushes.extend(listed.keys().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: DirtyState::UpToDate, data }));
-			passer.finishes.push(stream_id);
+			passer_ends.finishes.push(stream_id);
 		}
 	}
 }
 
 pub(super) fn pass_children_lists(
-	mut store: Single<&mut SceneStore>, mut passer: Single<&mut streaming_api::Fulfiller<SceneChildrenData>, With<SceneStore>>,
+	mut store: Single<&mut SceneStore>, mut passer: Single<&mut streaming_api::Pushes<SceneChildrenData>, With<SceneStore>>,
+	mut passer_ends: Single<&mut streaming_api::Finishes<SceneChildrenData>, With<SceneStore>>,
 ) {
 	for (_, ChildrenList { unanswered, listed, dirty_state, .. }) in store.children_lists.iter_mut() {
 		for stream_id in unanswered.drain(..) {
 			passer.pushes.extend(listed.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: *dirty_state, data }));
-			passer.finishes.push(stream_id);
+			passer_ends.finishes.push(stream_id);
 		}
 	}
 }
 
-pub(super) fn pass_nodes(mut store: Single<&mut SceneStore>, mut passer: Single<&mut simple_api::Fulfiller<SceneNodeData>, With<SceneStore>>) {
+pub(super) fn pass_nodes(mut store: Single<&mut SceneStore>, mut passer: Single<&mut simple_api::Passes<SceneNodeData>, With<SceneStore>>) {
 	let store = &mut **store;
 	let SceneStore { waiting, awaited, lost, .. } = &mut *store;
 	passer.passes.extend(
@@ -250,9 +254,9 @@ impl SceneStore {
 	fn cancel(
 		sources: Query<(
 			&mut Self,
-			&mut gather::Producer<SceneNodesData>,
-			&mut streaming_api::Fulfiller<SceneChildrenData>,
-			&mut simple_api::Fulfiller<SceneNodeData>,
+			&mut gather::ProducerCancels<SceneNodesData>,
+			&mut streaming_api::FulfillerCancels<SceneChildrenData>,
+			&mut simple_api::FulfillerCancels<SceneNodeData>,
 		)>,
 	) {
 		for (mut source, mut lists, mut children, mut nodes) in sources {
@@ -268,9 +272,9 @@ impl SceneStore {
 	fn handle(
 		sources: Query<(
 			&mut Self,
-			&mut gather::Producer<SceneNodesData>,
-			&mut streaming_api::Fulfiller<SceneChildrenData>,
-			&mut simple_api::Fulfiller<SceneNodeData>,
+			&mut gather::ProducerRequests<SceneNodesData>,
+			&mut streaming_api::FulfillerRequests<SceneChildrenData>,
+			&mut simple_api::FulfillerRequests<SceneNodeData>,
 		)>,
 	) {
 		for (mut source, mut lists, mut children, mut nodes) in sources {
@@ -284,7 +288,7 @@ impl SceneStore {
 	}
 
 	fn transfer(
-		sources: Query<(&mut Self, &mut Transfers<SceneNodeData>, &mut simple_api::Fulfiller<SceneNodeData>)>,
+		sources: Query<(&mut Self, &mut Transfers<SceneNodeData>, &mut simple_api::Failures<SceneNodeData>)>,
 		mut allocator: ResMut<crate::SceneNodeAllocator>,
 	) {
 		for (mut source, mut changes, mut output) in sources {

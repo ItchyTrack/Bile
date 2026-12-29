@@ -262,7 +262,7 @@ impl SceneryView<'_> {
 
 pub(super) fn dirty_lists(
 	mut source: Single<&mut ScenerySource>, mut ids: ResMut<SceneryIds>, mut allocator: ResMut<SceneNodeAllocator>,
-	mut dirtier: Single<&mut gather::Producer<SceneNodesData>, With<ScenerySource>>,
+	mut dirtier: Single<&mut gather::ProducerDirties<SceneNodesData>, With<ScenerySource>>,
 ) {
 	let ScenerySource { lost, lists, lists_changed, .. } = &mut **source;
 	if !std::mem::take(lists_changed) { return; }
@@ -282,9 +282,7 @@ pub(super) fn dirty_lists(
 	dirtier.dirtied.extend(diffs.into_iter().map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id, diff }));
 }
 
-pub(super) fn dirty_rocks(
-	mut source: Single<&mut ScenerySource>, mut dirtier: Single<&mut simple_api::Fulfiller<SceneNodeData>, With<ScenerySource>>,
-) {
+pub(super) fn dirty_rocks(mut source: Single<&mut ScenerySource>, mut dirtier: Single<&mut simple_api::Dirties<SceneNodeData>, With<ScenerySource>>) {
 	if source.ground.dirtied.is_empty() {
 		return;
 	}
@@ -297,29 +295,31 @@ pub(super) fn dirty_rocks(
 
 // ============================ Passing ============================
 
-pub(super) fn pass_lists(mut source: Single<&mut ScenerySource>, mut passer: Single<&mut gather::Producer<SceneNodesData>, With<ScenerySource>>) {
+pub(super) fn pass_lists(
+	mut source: Single<&mut ScenerySource>, mut passer: Single<&mut gather::ProducerPushes<SceneNodesData>, With<ScenerySource>>,
+	mut passer_ends: Single<&mut gather::ProducerFinishes<SceneNodesData>, With<ScenerySource>>,
+) {
 	let ScenerySource { lists, .. } = &mut **source;
 	for (_, NodesList { unanswered, listed, .. }) in lists.iter_mut() {
 		let Some(listed) = listed else { continue };
 		for stream_id in unanswered.drain(..) {
 			passer.pushes.extend(listed.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: DirtyState::UpToDate, data }));
-			passer.finishes.push(stream_id);
+			passer_ends.finishes.push(stream_id);
 		}
 	}
 }
 
 pub(super) fn pass_children_lists(
-	mut source: Single<&mut ScenerySource>,
-	mut ids: ResMut<SceneryIds>,
-	mut allocator: ResMut<SceneNodeAllocator>,
-	mut passer: Single<&mut streaming_api::Fulfiller<SceneChildrenData>, With<ScenerySource>>,
+	mut source: Single<&mut ScenerySource>, mut ids: ResMut<SceneryIds>, mut allocator: ResMut<SceneNodeAllocator>,
+	mut passer: Single<&mut streaming_api::Pushes<SceneChildrenData>, With<ScenerySource>>,
+	mut passer_ends: Single<&mut streaming_api::Finishes<SceneChildrenData>, With<ScenerySource>>,
 ) {
 	for (_, ChildrenList { node, unanswered, dirty_state, .. }) in source.children_lists.iter_mut() {
 		if unanswered.is_empty() { continue; }
 		let children: SmallVec<[SceneNodeId; 12]> = node.children().into_iter().map(|child| ids.id(child, &mut allocator)).collect();
 		for stream_id in unanswered.drain(..) {
 			passer.pushes.extend(children.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: *dirty_state, data }));
-			passer.finishes.push(stream_id);
+			passer_ends.finishes.push(stream_id);
 		}
 	}
 }
@@ -328,7 +328,7 @@ pub(super) fn pass_nodes(
 	mut source: Single<&mut ScenerySource>,
 	mut ids: ResMut<SceneryIds>,
 	mut allocator: ResMut<SceneNodeAllocator>,
-	mut passer: Single<&mut simple_api::Fulfiller<SceneNodeData>, With<ScenerySource>>,
+	mut passer: Single<&mut simple_api::Passes<SceneNodeData>, With<ScenerySource>>,
 ) {
 	let ScenerySource { ground, lost, readers, readers_by_param, waiting, .. } = &mut **source;
 	waiting.retain(|id| {
@@ -365,9 +365,9 @@ impl ScenerySource {
 	fn cancel(
 		sources: Query<(
 			&mut Self,
-			&mut gather::Producer<SceneNodesData>,
-			&mut streaming_api::Fulfiller<SceneChildrenData>,
-			&mut simple_api::Fulfiller<SceneNodeData>,
+			&mut gather::ProducerCancels<SceneNodesData>,
+			&mut streaming_api::FulfillerCancels<SceneChildrenData>,
+			&mut simple_api::FulfillerCancels<SceneNodeData>,
 		)>,
 	) {
 		for (mut source, mut lists, mut children, mut nodes) in sources {
@@ -383,9 +383,9 @@ impl ScenerySource {
 	fn handle(
 		sources: Query<(
 			&mut Self,
-			&mut gather::Producer<SceneNodesData>,
-			&mut streaming_api::Fulfiller<SceneChildrenData>,
-			&mut simple_api::Fulfiller<SceneNodeData>,
+			&mut gather::ProducerRequests<SceneNodesData>,
+			&mut streaming_api::FulfillerRequests<SceneChildrenData>,
+			&mut simple_api::FulfillerRequests<SceneNodeData>,
 		)>,
 		ids: Res<SceneryIds>, mut requester: simple_api::Requester<Heightmap>,
 	) {
@@ -399,7 +399,7 @@ impl ScenerySource {
 		}
 	}
 
-	fn transfer(sources: Query<(&mut Self, &mut Transfers<SceneNodeData>, &mut simple_api::Fulfiller<SceneNodeData>)>, ids: Res<SceneryIds>) {
+	fn transfer(sources: Query<(&mut Self, &mut Transfers<SceneNodeData>, &mut simple_api::Failures<SceneNodeData>)>, ids: Res<SceneryIds>) {
 		for (mut source, mut changes, mut output) in sources {
 			changes.apply(&mut output, |lost, tick| source.lose_ownership(&ids, lost, tick));
 		}

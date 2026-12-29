@@ -32,16 +32,7 @@ struct GroundTile {
 }
 
 impl ScenerySource {
-	pub(super) fn receive(&mut self, replies: &mut bile_data::simple::api::Replies<Heightmap>) {
-		self.pass_data(&replies.passed);
-		replies.passed.clear();
-		if !replies.failed.is_empty() {
-			self.fail(&replies.failed);
-		}
-		replies.failed.clear();
-	}
-
-	fn pass_data(&mut self, passed: &[simple_api::PassDataArgs<Heightmap>]) {
+	pub(super) fn pass_data(&mut self, passed: &[simple_api::PassDataArgs<Heightmap>]) {
 		for &simple_api::PassDataArgs { param_id, dirty_state, ref data } in passed {
 			let RockGround { tiles, by_param, .. } = &mut self.ground;
 			let Some(tile) = by_param.get(param_id).and_then(|tile_key| tiles.get_mut(tile_key)) else { continue };
@@ -50,7 +41,7 @@ impl ScenerySource {
 	}
 
 	pub(super) fn dirty_data(
-		mut source: Single<&mut Self>, mut replies: Single<&mut simple_api::Replies<Heightmap>, With<Self>>, tick: Res<StateTick>,
+		mut source: Single<&mut Self>, mut replies: Single<&mut simple_api::Dirtied<Heightmap>, With<Self>>, tick: Res<StateTick>,
 	) {
 		let dirtied_tick = tick.dirtied_tick();
 		let dirtied = replies.dirtied.drain(..);
@@ -64,7 +55,7 @@ impl ScenerySource {
 		}
 	}
 
-	fn fail(&mut self, fails: &[simple_api::FailArgs]) {
+	pub(super) fn fail(&mut self, fails: &[simple_api::FailArgs]) {
 		for &simple_api::FailArgs { param_id, .. } in fails {
 			let RockGround { tiles, by_param, .. } = &mut self.ground;
 			let Some(tile) = by_param.get(param_id).and_then(|tile_key| tiles.get_mut(tile_key)) else { continue };
@@ -100,7 +91,7 @@ impl RockGround {
 	}
 }
 
-pub(super) fn cancel_ground(mut source: Single<&mut ScenerySource>, mut requester: Requester<Heightmap>) {
+pub(super) fn cancel_ground(mut source: Single<&mut ScenerySource>, mut requester: simple_api::Canceller<Heightmap>) {
 	let used: HashSet<TileKey> = source.read_rocks().map(|(_, tile_key)| tile_key).collect();
 	let ScenerySource { self_entity, ground: RockGround { tiles, by_param, .. }, .. } = &mut **source;
 	let mut cancels = Vec::new();

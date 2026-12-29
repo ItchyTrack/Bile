@@ -43,7 +43,7 @@ pub struct GatherAsyncNode<DT: DataType, Q: NodeQuery, Map, Func, Marker> {
 	_marker: PhantomData<fn() -> Marker>,
 }
 
-fn handle<DT, Q, Map, Func, Marker>(mut nodes: Query<(&mut GatherAsyncNode<DT, Q, Map, Func, Marker>, &mut gather::Producer<DT>)>)
+fn cancel<DT, Q, Map, Func, Marker>(mut nodes: Query<(&mut GatherAsyncNode<DT, Q, Map, Func, Marker>, &mut gather::ProducerCancels<DT>)>)
 where
 	DT: DataType,
 	Q: NodeQuery,
@@ -55,6 +55,18 @@ where
 		for cancel in input.cancels.drain(..) {
 			node.core.events.push(StreamEvent::Cancel(cancel.param_id, cancel.range));
 		}
+	}
+}
+
+fn handle<DT, Q, Map, Func, Marker>(mut nodes: Query<(&mut GatherAsyncNode<DT, Q, Map, Func, Marker>, &mut gather::ProducerRequests<DT>)>)
+where
+	DT: DataType,
+	Q: NodeQuery,
+	Map: QueryMapper<DT::Params, Q>,
+	Func: Send + Sync + 'static,
+	Marker: 'static,
+{
+	for (mut node, mut input) in &mut nodes {
 		for request in input.requests.drain(..) {
 			node.core.events.push(StreamEvent::Request(request.stream_id, request.param_id, request.params, request.allowed_tick));
 		}
@@ -65,8 +77,8 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 	work: Res<DirtyWork>,
 	mut params: ParamSet<(
 		Query<(Entity, &mut GatherAsyncNode<DT, Q, Map, Func, Marker>)>,
-		Q::Access,
-		Query<'static, 'static, &'static mut gather::Producer<DT>>,
+		Q::DirtyAccess,
+		Query<'static, 'static, &'static mut gather::ProducerDirties<DT>>,
 	)>,
 	mut scratch: Local<StreamPropagateScratch<Q>>,
 ) where
@@ -119,7 +131,8 @@ fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
 }
 
 fn pass_outputs<DT, Q, Map, Func, Marker>(
-	mut nodes: Query<(&mut GatherAsyncNode<DT, Q, Map, Func, Marker>, &mut gather::Producer<DT>)>, mut scratch: Local<StreamPollScratch<DT>>,
+	mut nodes: Query<(&mut GatherAsyncNode<DT, Q, Map, Func, Marker>, &mut gather::ProducerPushes<DT>, &mut gather::ProducerFinishes<DT>)>,
+	mut scratch: Local<StreamPollScratch<DT>>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -127,9 +140,8 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	for (mut node, mut output) in &mut nodes {
-		let output = &mut *output;
-		stream_poll_node(&mut node.core, &mut scratch, &mut output.pushes, &mut output.finishes);
+	for (mut node, mut output, mut finished) in &mut nodes {
+		stream_poll_node(&mut node.core, &mut scratch, &mut output.pushes, &mut finished.finishes);
 	}
 }
 
@@ -164,16 +176,16 @@ impl<DT: DataType> ComputeTarget for GatherTarget<DT> {
 			app.register_gather::<DT>();
 			app.add_systems(
 				crate::CancelSchedule,
-				handle::<DT, Q, Map, Func, Marker>.in_set(gather::GatherCancelSet::<DT>::Handle).run_if(
-					|nodes: Query<&gather::Producer<DT>, With<GatherAsyncNode<DT, Q, Map, Func, Marker>>>| {
+				cancel::<DT, Q, Map, Func, Marker>.after(gather::cancel::<DT>).run_if(
+					|nodes: Query<&gather::ProducerCancels<DT>, With<GatherAsyncNode<DT, Q, Map, Func, Marker>>>| {
 						nodes.iter().any(|n| !n.cancels.is_empty())
 					},
 				),
 			);
 			app.add_systems(
 				RequestSchedule,
-				handle::<DT, Q, Map, Func, Marker>.in_set(gather::GatherRequestSet::<DT>::Handle).run_if(
-					|nodes: Query<&gather::Producer<DT>, With<GatherAsyncNode<DT, Q, Map, Func, Marker>>>| {
+				handle::<DT, Q, Map, Func, Marker>.after(gather::distribute::<DT>).run_if(
+					|nodes: Query<&gather::ProducerRequests<DT>, With<GatherAsyncNode<DT, Q, Map, Func, Marker>>>| {
 						nodes.iter().any(|n| !n.requests.is_empty())
 					},
 				),
@@ -199,7 +211,7 @@ impl<DT: DataType> ComputeTarget for GatherTarget<DT> {
 			app.add_systems(
 				crate::PassDataSchedule,
 				pass_outputs::<DT, Q, Map, Func, Marker>
-					.in_set(gather::GatherPassDataSet::<DT>::Produce)
+					.before(gather::collect::<DT>)
 					.run_if(|nodes: Query<&GatherAsyncNode<DT, Q, Map, Func, Marker>>| nodes.iter().any(|node| node.core.has_output())),
 			);
 		});

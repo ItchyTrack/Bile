@@ -14,18 +14,15 @@ use bile_data::{
 	RequestSchedule,
 	cancel_range::CancelRange,
 	simple::{
-		CancelSet,
-		PassDataSet,
-		PropagateDirtySet,
-		RequestSet,
-		api::{CancelArgs, Inputs, has_cancels, has_dirty, has_passes, has_requests},
+		DataSet,
+		api::{CancelArgs, CancelInputs, RequestInputs, has_cancels, has_dirty, has_passes, has_requests},
 		cost::Costs,
 	},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
 pub mod storage;
-use storage::{Storage, StorageIo};
+use storage::{CancelIo, DirtyIo, DispatchIo, PassIo, RequestIo, Storage};
 
 pub trait ComponentData: DataType<Data = Option<Self::Component>> {
 	type Component: Component + Clone;
@@ -155,7 +152,7 @@ fn read<DT: ComponentData>(holders: &Holders, components: &Query<&DT::Component>
 	components.get(entity).ok().cloned()
 }
 
-fn dirty<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: StorageIo<DT>, components: Query<&DT::Component>) {
+fn dirty<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: DirtyIo<DT>, components: Query<&DT::Component>) {
 	let ComponentStorage { core, moved, unsatisfied, .. } = &mut *storage;
 	core.receive_dirty(
 		&mut io,
@@ -168,7 +165,7 @@ fn dirty<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: S
 	);
 }
 
-fn passes<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: StorageIo<DT>) {
+fn passes<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: PassIo<DT>) {
 	let storage = &mut *storage;
 	storage.core.receive_passes(&mut io, |id| {
 		storage.moved.insert(id);
@@ -176,17 +173,17 @@ fn passes<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: 
 	});
 }
 
-fn cancels<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: StorageIo<DT>, inputs: Inputs<DT>) {
+fn cancels<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: CancelIo<DT>, inputs: CancelInputs<DT>) {
 	storage.core.receive_cancels(&mut io, inputs);
 }
 
 fn requests<DT: ComponentData>(
-	mut storage: ResMut<ComponentStorage<DT>>, mut io: StorageIo<DT>, inputs: Inputs<DT>, components: Query<&DT::Component>,
+	mut storage: ResMut<ComponentStorage<DT>>, mut io: RequestIo<DT>, inputs: RequestInputs<DT>, components: Query<&DT::Component>,
 ) {
 	storage.core.receive_requests(&mut io, inputs, |h| read::<DT>(h, &components));
 }
 
-fn dispatch<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: StorageIo<DT>, components: Query<&DT::Component>) {
+fn dispatch<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: DispatchIo<DT>, components: Query<&DT::Component>) {
 	let ComponentStorage { entity, core, unsatisfied, .. } = &mut *storage;
 	core.dispatch(
 		&mut io,
@@ -199,7 +196,7 @@ fn dispatch<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io
 	);
 }
 
-fn cancel_unwanted<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: StorageIo<DT>) {
+fn cancel_unwanted<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: CancelIo<DT>) {
 	let storage = &mut *storage;
 	for param_id in storage.released.drain() {
 		if storage.core.entries.get(param_id).is_some_and(|entry| entry.extra.wanting.is_empty()) {
@@ -208,13 +205,13 @@ fn cancel_unwanted<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>,
 	}
 }
 
-fn request_wanted<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: StorageIo<DT>) {
+fn request_wanted<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut costs: ResMut<Costs<DT>>) {
 	let storage = &mut *storage;
 	for id in storage.unsatisfied.drain() {
 		if !storage.core.entries.get(id).is_some_and(|e| !e.extra.wanting.is_empty()) {
 			continue;
 		}
-		storage.core.request_internal(&mut io, storage.entity, id, DirtyState::UpToDate);
+		storage.core.request_internal(&mut costs, storage.entity, id, DirtyState::UpToDate);
 	}
 }
 
@@ -326,16 +323,16 @@ impl AddComponentData for App {
 		self.world_mut().resource_mut::<ComponentStorage<DT>>().entity = entity;
 		self.add_message::<ComponentResolved>()
 			.init_resource::<Costs<DT>>()
-			.add_systems(PropagateDirtySchedule, dirty::<DT>.in_set(PropagateDirtySet::<DT>::Storage).run_if(has_dirty::<DT>))
-			.add_systems(CancelSchedule, cancels::<DT>.in_set(CancelSet::<DT>::Storage).run_if(has_cancels::<DT>))
+			.add_systems(PropagateDirtySchedule, dirty::<DT>.in_set(DataSet::<DT>::PropagateDirty).run_if(has_dirty::<DT>))
+			.add_systems(CancelSchedule, cancels::<DT>.in_set(DataSet::<DT>::Cancel).run_if(has_cancels::<DT>))
 			.add_systems(
 				RequestSchedule,
 				(
-					requests::<DT>.in_set(RequestSet::<DT>::Receive).run_if(has_requests::<DT>),
-					dispatch::<DT>.in_set(RequestSet::<DT>::Dispatch).run_if(Costs::<DT>::pending),
+					requests::<DT>.in_set(DataSet::<DT>::RequestCosts).run_if(has_requests::<DT>),
+					dispatch::<DT>.in_set(DataSet::<DT>::RequestData).run_if(Costs::<DT>::pending),
 				),
 			)
-			.add_systems(PassDataSchedule, passes::<DT>.in_set(PassDataSet::<DT>::Storage).run_if(has_passes::<DT>))
+			.add_systems(PassDataSchedule, passes::<DT>.in_set(DataSet::<DT>::PassData).run_if(has_passes::<DT>))
 			.add_observer(want_inserted::<DT>)
 			.add_observer(want_discarded::<DT>)
 			.add_systems(

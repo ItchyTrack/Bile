@@ -83,9 +83,12 @@ pub fn app() -> App {
 	let mut app = App::new();
 	app.add_plugins((MinimalPlugins, SceneStorePlugin));
 	TestSource::register(&mut app);
-	simple_api::add_requester(&mut app, Reader::receive);
-	streaming_api::add_requester(&mut app, ListReader::receive);
-	streaming_api::add_requester(&mut app, ChildrenReader::receive);
+	simple_api::add_requester(&mut app, Reader::pass_data, Reader::fail);
+	simple_api::add_dirty_receiver(&mut app, Reader::dirty_data);
+	streaming_api::add_requester(&mut app, ListReader::push, ListReader::finish);
+	streaming_api::add_dirty_receiver(&mut app, ListReader::dirty_data);
+	streaming_api::add_requester(&mut app, ChildrenReader::push, ChildrenReader::finish);
+	streaming_api::add_dirty_receiver(&mut app, ChildrenReader::dirty_data);
 	app.init_resource::<GivenBack>().add_systems(
 		BileDataSchedule,
 		(

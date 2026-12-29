@@ -4,15 +4,16 @@ use bevy::prelude::*;
 use smallvec::SmallVec;
 
 #[derive(Component)]
-pub struct Applier<DT: DataType> {
-	pub costs: Vec<Option<f32>>,
-	pub requests: Vec<DiffApplyArgs<DT>>,
-	pub passes: Vec<StorageDiffPassDataArgs<DT>>,
-}
+#[require(Costs<DT>, Requests<DT>, Passes<DT>)]
+pub struct Applier<DT: DataType>(std::marker::PhantomData<fn() -> DT>);
 
 impl<DT: DataType> Default for Applier<DT> {
-	fn default() -> Self { Self { costs: default(), requests: default(), passes: default() } }
+	fn default() -> Self { Self(default()) }
 }
+
+column!(Costs<DT>, pub costs: Option<f32>);
+column!(Requests<DT>, pub requests: DiffApplyArgs<DT>);
+column!(Passes<DT>, pub passes: StorageDiffPassDataArgs<DT>);
 
 pub struct CostArgs<DT: DataType> {
 	pub param_id: ParamId,

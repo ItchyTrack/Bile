@@ -2,7 +2,7 @@ use bevy::prelude::*;
 use bile_data::{
 	BileDataSchedule, BileDataSystemSet, DirtyState, IdMap, ParamId, cancel_range::CancelRange,
 	streaming::{
-		api::{CancelArgs, DirtyDataArgs, FinishArgs, PushArgs, Requester, StorageRequestArgs, StreamId},
+		api::{self as streaming_api, CancelArgs, Canceller, DirtyDataArgs, FinishArgs, PushArgs, Requester, StorageRequestArgs, StreamId},
 		storage::BileAddStreamingStorage,
 	},
 };
@@ -93,14 +93,6 @@ impl LoaderRequests {
 }
 
 impl LoaderRequests {
-	pub(super) fn receive(&mut self, replies: &mut bile_data::streaming::api::Replies<SceneNodesData>) {
-		self.push(&mut replies.pushes);
-		self.finish(&replies.finishes);
-		replies.finishes.clear();
-		self.dirty_data(&replies.dirtied);
-		replies.dirtied.clear();
-	}
-
 	fn push(&mut self, pushes: &mut Vec<PushArgs<SceneNodesData>>) {
 		for PushArgs { stream_id, param_id, dirty_state, data: id } in pushes.drain(..) {
 			let Some(nodes) = self.streaming(stream_id, param_id) else { continue };
@@ -173,7 +165,7 @@ pub(crate) fn update_wants(
 	}
 }
 
-fn cancel_lists(mut loaders: Query<(Entity, &mut LoaderRequests)>, mut requester: Requester<SceneNodesData>) {
+fn cancel_lists(mut loaders: Query<(Entity, &mut LoaderRequests)>, mut requester: Canceller<SceneNodesData>) {
 	for (loader, mut requests) in &mut loaders {
 		let LoaderRequests { used, next, requested, by_param, .. } = &mut *requests;
 		let mut cancels = Vec::new();
@@ -213,8 +205,11 @@ fn unload_removed(remove: On<Remove<SceneLoader>>, mut commands: Commands, mut s
 		LoaderRequests,
 		LoaderWants,
 		LoaderNodes,
-		bile_data::streaming::api::Requests<SceneNodesData>,
-		bile_data::streaming::api::Replies<SceneNodesData>,
+		streaming_api::Requests<SceneNodesData>,
+		streaming_api::Cancels<SceneNodesData>,
+		streaming_api::Pushed<SceneNodesData>,
+		streaming_api::Finished<SceneNodesData>,
+		streaming_api::Dirtied<SceneNodesData>,
 	)>();
 }
 
@@ -228,7 +223,8 @@ impl Plugin for SceneLoaderPlugin {
 		if !app.is_plugin_added::<SceneNodePlugin>() {
 			app.add_plugins(SceneNodePlugin);
 		}
-		bile_data::streaming::api::add_requester(app, LoaderRequests::receive);
+		streaming_api::add_requester(app, LoaderRequests::push, LoaderRequests::finish);
+		streaming_api::add_dirty_receiver(app, LoaderRequests::dirty_data);
 		app.add_streaming_storage::<SceneNodesData>()
 			.add_streaming_storage::<SceneChildrenData>()
 			.add_scene_storage()

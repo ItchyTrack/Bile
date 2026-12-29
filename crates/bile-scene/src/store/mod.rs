@@ -150,8 +150,10 @@ impl Plugin for SceneStorePlugin {
 			app.add_plugins(SceneLoaderPlugin);
 		}
 		SceneStore::register(app);
-		simple_api::add_requester(app, ForeignNodes::receive);
-		streaming_api::add_requester(app, ForeignChildren::receive);
+		simple_api::add_requester(app, ForeignNodes::pass_data, ForeignNodes::fail);
+		simple_api::add_dirty_receiver(app, ForeignNodes::dirty_data);
+		streaming_api::add_requester(app, ForeignChildren::push, ForeignChildren::finish);
+		streaming_api::add_dirty_receiver(app, ForeignChildren::dirty_data);
 		app.add_systems(
 			BileDataSchedule,
 			(

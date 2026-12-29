@@ -14,10 +14,10 @@ use bile_data::{
 	flush,
 	setup::DirtiedTick,
 	simple::{
-		RequestSet,
+		DataSet,
 		api::{self, CancelArgs, DirtyDataArgs, FailArgs, Fulfiller, Requests, StoragePassDataArgs, StorageRequestArgs},
-		diff::{self, StorageDiffPassDataArgs},
 		cost::Costs,
+		diff::{self, StorageDiffPassDataArgs},
 		storage::BileAddSimpleStorage,
 	},
 };
@@ -40,7 +40,7 @@ struct Source {
 #[derive(Resource, Default)]
 struct Priced(Option<ParamId>);
 
-fn cost<DT: DataType>(costs: Res<Costs<DT>>, mut priced: ResMut<Priced>, nodes: Query<(&Source, &mut Fulfiller<DT>)>) {
+fn cost<DT: DataType>(costs: Res<Costs<DT>>, mut priced: ResMut<Priced>, nodes: Query<(&Source, &mut api::FulfillerCosts<DT>)>) {
 	if let Some(request) = costs.requests.last() {
 		priced.0 = Some(request.param_id);
 	}
@@ -49,10 +49,15 @@ fn cost<DT: DataType>(costs: Res<Costs<DT>>, mut priced: ResMut<Priced>, nodes: 
 	}
 }
 
-fn handle<DT: DataType>(nodes: Query<(&mut Source, &mut Fulfiller<DT>)>) {
+fn cancel<DT: DataType>(nodes: Query<(&mut Source, &mut api::FulfillerCancels<DT>)>) {
 	for (mut source, mut node) in nodes {
 		source.canceled += node.cancels.len();
 		node.cancels.clear();
+	}
+}
+
+fn handle<DT: DataType>(nodes: Query<(&mut Source, &mut api::FulfillerRequests<DT>)>) {
+	for (mut source, mut node) in nodes {
 		for request in node.requests.drain(..) {
 			source.param_id = Some(request.param_id);
 			source.requested.push(request.allowed_tick);
@@ -67,13 +72,6 @@ struct Reader {
 	failed: Vec<Option<DirtiedTick>>,
 }
 
-fn receive<DT: DataType>(reader: &mut Reader, replies: &mut api::Replies<DT>) {
-	reader.passed.extend(replies.passed.drain(..).map(|passed| passed.dirty_state));
-	reader.dirtied += replies.dirtied.len();
-	replies.dirtied.clear();
-	reader.failed.extend(replies.failed.drain(..).map(|fail| fail.oldest));
-}
-
 /// Applies diffs when nothing else provides the data.
 #[derive(Component, Default)]
 struct Applier {
@@ -81,13 +79,13 @@ struct Applier {
 	last_applied_ticks: Vec<DirtiedTick>,
 }
 
-fn diff_cost<DT: DataType>(costs: Res<Costs<DT>>, nodes: Query<(&Applier, &mut diff::Applier<DT>)>) {
+fn diff_cost<DT: DataType>(costs: Res<Costs<DT>>, nodes: Query<(&Applier, &mut diff::Costs<DT>)>) {
 	for (applier, mut node) in nodes {
 		node.costs.resize(costs.diffs.len(), (!applier.busy).then_some(10.0));
 	}
 }
 
-fn apply<DT: DataType>(nodes: Query<(&mut Applier, &mut diff::Applier<DT>)>) {
+fn apply<DT: DataType>(nodes: Query<(&mut Applier, &mut diff::Requests<DT>)>) {
 	for (mut applier, mut node) in nodes {
 		applier.last_applied_ticks.extend(node.requests.drain(..).map(|request| request.last_applied_tick));
 	}
@@ -106,17 +104,22 @@ impl<DT: DataType<Data: Default>> Test<DT> {
 		let mut app = App::new();
 		app.add_plugins(MinimalPlugins);
 		add_storage(&mut app);
-		api::add_requester(&mut app, receive::<DT>);
+		api::add_requester::<DT, Reader>(
+			&mut app,
+			|reader, passed| reader.passed.extend(passed.iter().map(|pass| pass.dirty_state)),
+			|reader, failed| reader.failed.extend(failed.iter().map(|fail| fail.oldest)),
+		);
+		api::add_dirty_receiver::<DT, Reader>(&mut app, |reader, dirtied| reader.dirtied += dirtied.len());
 		app.init_resource::<Priced>()
 			.register_required_components::<Source, Fulfiller<DT>>()
 			.register_required_components::<Applier, diff::Applier<DT>>()
 			.add_systems(
 				RequestSchedule,
 				(
-					cost::<DT>.in_set(RequestSet::<DT>::Cost),
-					diff_cost::<DT>.in_set(RequestSet::<DT>::Cost),
-					handle::<DT>.in_set(RequestSet::<DT>::Handle),
-					apply::<DT>.in_set(RequestSet::<DT>::Handle),
+					cost::<DT>.in_set(DataSet::<DT>::ReturnCosts),
+					diff_cost::<DT>.in_set(DataSet::<DT>::ReturnCosts),
+					(cancel::<DT>, handle::<DT>).chain().after(DataSet::<DT>::RequestData),
+					apply::<DT>.after(DataSet::<DT>::RequestData),
 				),
 			);
 		for _ in 0..4 {
@@ -140,7 +143,7 @@ impl<DT: DataType<Data: Default>> Test<DT> {
 	fn pass(&mut self, source: Entity, dirty_state: DirtyState) {
 		let param_id = self.param_id.unwrap();
 		let world = self.app.world_mut();
-		world.get_mut::<Fulfiller<DT>>(source).unwrap().passes.push(StoragePassDataArgs { param_id, dirty_state, data: default() });
+		world.get_mut::<api::Passes<DT>>(source).unwrap().passes.push(StoragePassDataArgs { param_id, dirty_state, data: default() });
 		flush(world);
 	}
 
@@ -155,14 +158,14 @@ impl<DT: DataType<Data: Default>> Test<DT> {
 		self.advance_to(dirtied_tick.0);
 		let param_id = self.param_id.unwrap();
 		let world = self.app.world_mut();
-		world.get_mut::<Fulfiller<DT>>(self.first).unwrap().dirtied.push(DirtyDataArgs { param_id, diff });
+		world.get_mut::<api::Dirties<DT>>(self.first).unwrap().dirtied.push(DirtyDataArgs { param_id, diff });
 		flush(world);
 	}
 
 	fn pass_diffs(&mut self, last_applied_tick: DirtiedTick) {
 		let param_id = self.param_id.unwrap();
 		let world = self.app.world_mut();
-		world.query::<&mut diff::Applier<DT>>().single_mut(world).unwrap().passes.push(StorageDiffPassDataArgs {
+		world.query::<&mut diff::Passes<DT>>().single_mut(world).unwrap().passes.push(StorageDiffPassDataArgs {
 			param_id,
 			last_applied_tick,
 			data: default(),
@@ -173,7 +176,7 @@ impl<DT: DataType<Data: Default>> Test<DT> {
 	fn fail(&mut self, source: Entity, oldest: Option<DirtiedTick>) {
 		let param_id = self.param_id.unwrap();
 		let world = self.app.world_mut();
-		world.get_mut::<Fulfiller<DT>>(source).unwrap().fails.push(FailArgs { param_id, oldest });
+		world.get_mut::<api::Failures<DT>>(source).unwrap().fails.push(FailArgs { param_id, oldest });
 		flush(world);
 	}
 
@@ -313,7 +316,7 @@ fn the_earliest_failure_counts<DT: DataType<Data: Default>>(mut test: Test<DT>) 
 	let fail = |test: &mut Test<DT>| {
 		let world = test.app.world_mut();
 		world
-			.get_mut::<Fulfiller<DT>>(first)
+			.get_mut::<api::Failures<DT>>(first)
 			.unwrap()
 			.fails
 			.extend([Some(DirtiedTick(8)), Some(DirtiedTick(5))].map(|oldest| FailArgs { param_id, oldest }));
@@ -464,9 +467,9 @@ fn applied_diffs_do_not_fail<DT: DataType<Data: Default, Diff = ()>>(mut test: T
 	test.fail(second, None);
 	assert_eq!([older, newer].map(|reader| test.reader(reader).failed.len()), [0, 0]);
 	let world = test.app.world_mut();
-	let mut requests = world.get_mut::<Requests<DT>>(newer).unwrap();
+	let (mut requests, mut cancels) = world.query::<(&mut Requests<DT>, &mut api::Cancels<DT>)>().get_mut(world, newer).unwrap();
 	let param_id = requests.id(&test.params).unwrap();
-	requests.cancel(&[CancelArgs { param_id, range: CancelRange::ALL }]);
+	requests.cancel(&mut cancels, &[CancelArgs { param_id, range: CancelRange::ALL }]);
 	flush(world);
 	test.pass_diffs(DirtiedTick(4));
 	assert_eq!([older, newer].map(|reader| test.reader(reader).passed.len()), [1, 0]);
@@ -797,7 +800,7 @@ fn replacing_a_want_cancels_the_old_request_and_loads_the_new_one() {
 	let second = source.param_id.unwrap();
 	assert_ne!(first, second);
 	let world = test.app.world_mut();
-	world.get_mut::<Fulfiller<Name>>(test.first).unwrap().passes.push(StoragePassDataArgs {
+	world.get_mut::<api::Passes<Name>>(test.first).unwrap().passes.push(StoragePassDataArgs {
 		param_id: second,
 		dirty_state: UP_TO_DATE,
 		data: Some(NameComponent),

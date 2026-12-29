@@ -212,9 +212,9 @@ fn list_diffs(param_id: ParamId, listed: &HashSet<SceneNodeId>, found: &HashSet<
 }
 
 pub fn dirty_test_data(
-	mut source: Single<&mut TestSource>, mut lists: Single<&mut gather::Producer<SceneNodesData>, With<TestSource>>,
-	mut children: Single<&mut streaming_api::Fulfiller<SceneChildrenData>, With<TestSource>>,
-	mut nodes: Single<&mut simple_api::Fulfiller<SceneNodeData>, With<TestSource>>,
+	mut source: Single<&mut TestSource>, mut lists: Single<&mut gather::ProducerDirties<SceneNodesData>, With<TestSource>>,
+	mut children: Single<&mut streaming_api::Dirties<SceneChildrenData>, With<TestSource>>,
+	mut nodes: Single<&mut simple_api::Dirties<SceneNodeData>, With<TestSource>>,
 ) {
 	for (id, diff) in std::mem::take(&mut source.diffs) {
 		let Some(param_id) = source.readers.get(&id).and_then(|reader| reader.param_id) else { continue };
@@ -248,9 +248,11 @@ pub fn dirty_test_data(
 }
 
 pub fn pass_test_data(
-	source: Single<&mut TestSource>, mut lists: Single<&mut gather::Producer<SceneNodesData>, With<TestSource>>,
-	mut children: Single<&mut streaming_api::Fulfiller<SceneChildrenData>, With<TestSource>>,
-	mut nodes: Single<&mut simple_api::Fulfiller<SceneNodeData>, With<TestSource>>,
+	source: Single<&mut TestSource>, mut lists: Single<&mut gather::ProducerPushes<SceneNodesData>, With<TestSource>>,
+	mut lists_ends: Single<&mut gather::ProducerFinishes<SceneNodesData>, With<TestSource>>,
+	mut children: Single<&mut streaming_api::Pushes<SceneChildrenData>, With<TestSource>>,
+	mut children_ends: Single<&mut streaming_api::Finishes<SceneChildrenData>, With<TestSource>>,
+	mut nodes: Single<&mut simple_api::Passes<SceneNodeData>, With<TestSource>>,
 ) {
 	let mut source = source.into_inner();
 	let source = &mut *source;
@@ -261,7 +263,7 @@ pub fn pass_test_data(
 			lists.pushes.extend(lost.map(|(data, dirty_state)| streaming_api::StoragePushArgs { stream_id, dirty_state, data }));
 			let pushes = listed.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state: DirtyState::UpToDate, data });
 			lists.pushes.extend(pushes);
-			lists.finishes.push(stream_id);
+			lists_ends.finishes.push(stream_id);
 		}
 	}
 	for list in source.children_lists.values_mut().filter(|_| !source.slow_children) {
@@ -270,7 +272,7 @@ pub fn pass_test_data(
 		for stream_id in list.unanswered.drain(..) {
 			let pushes = listed.iter().map(|&data| streaming_api::StoragePushArgs { stream_id, dirty_state, data });
 			children.pushes.extend(pushes);
-			children.finishes.push(stream_id);
+			children_ends.finishes.push(stream_id);
 		}
 	}
 	let mut passes: Vec<_> = source.passing.extract_if(.., |lost| lost.awaited.is_none() && !source.slow.contains(&lost.id))
@@ -316,7 +318,7 @@ pub fn take_back(
 	}
 }
 
-pub fn cancel_received(mut params: ParamSet<(Single<(Entity, &mut TestSource)>, simple_api::Requester<SceneNodeData>)>) {
+pub fn cancel_received(mut params: ParamSet<(Single<(Entity, &mut TestSource)>, simple_api::Canceller<SceneNodeData>)>) {
 	let (entity, mut source) = params.p0().into_inner();
 	let TestSource { own_requests, awaited, passing, .. } = &mut *source;
 	let cancels: Vec<_> = own_requests
@@ -337,9 +339,9 @@ impl TestSource {
 	fn cancel(
 		sources: Query<(
 			&mut Self,
-			&mut gather::Producer<SceneNodesData>,
-			&mut streaming_api::Fulfiller<SceneChildrenData>,
-			&mut simple_api::Fulfiller<SceneNodeData>,
+			&mut gather::ProducerCancels<SceneNodesData>,
+			&mut streaming_api::FulfillerCancels<SceneChildrenData>,
+			&mut simple_api::FulfillerCancels<SceneNodeData>,
 		)>,
 	) {
 		for (mut source, mut lists, mut children, mut nodes) in sources {
@@ -355,9 +357,9 @@ impl TestSource {
 	fn handle(
 		sources: Query<(
 			&mut Self,
-			&mut gather::Producer<SceneNodesData>,
-			&mut streaming_api::Fulfiller<SceneChildrenData>,
-			&mut simple_api::Fulfiller<SceneNodeData>,
+			&mut gather::ProducerRequests<SceneNodesData>,
+			&mut streaming_api::FulfillerRequests<SceneChildrenData>,
+			&mut simple_api::FulfillerRequests<SceneNodeData>,
 		)>,
 	) {
 		for (mut source, mut lists, mut children, mut nodes) in sources {
@@ -370,7 +372,7 @@ impl TestSource {
 		}
 	}
 
-	fn transfer(sources: Query<(&mut Self, &mut Transfers<SceneNodeData>, &mut simple_api::Fulfiller<SceneNodeData>)>) {
+	fn transfer(sources: Query<(&mut Self, &mut Transfers<SceneNodeData>, &mut simple_api::Failures<SceneNodeData>)>) {
 		for (mut source, mut changes, mut output) in sources {
 			changes.apply(&mut output, |lost, tick| source.lose_ownership(lost, tick));
 		}

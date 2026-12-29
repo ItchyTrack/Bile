@@ -19,7 +19,7 @@ use crate::{
 	RequestSchedule,
 	StateTick,
 	cancel_range::{CancelRange, cancel_sorted},
-	simple::{CancelSet, PassDataSet, PropagateDirtySet, RequestSet},
+	simple::DataSet,
 };
 
 struct Interest {
@@ -102,7 +102,7 @@ impl<DT: DataType> Storage<DT> {
 		costs.queue(id, self.params.get(id).unwrap(), tick, diffs);
 	}
 
-	fn cancel(&mut self, fulfillers: &mut Query<(Entity, &mut Fulfiller<DT>)>, entity: Entity, cancel: CancelArgs, keep_used: bool) {
+	fn cancel(&mut self, fulfillers: &mut Query<&mut FulfillerCancels<DT>>, entity: Entity, cancel: CancelArgs, keep_used: bool) {
 		let CancelArgs { param_id, range } = cancel;
 		let Some(entry) = self.entries.get_mut(param_id) else { return };
 		let Some(interest) = entry.requesters.get_mut(&entity) else { return };
@@ -114,7 +114,7 @@ impl<DT: DataType> Storage<DT> {
 			entry.requesters.remove(&entity);
 		}
 		let mut send = |entity, range| {
-			if let Ok((_, mut inbox)) = fulfillers.get_mut(entity) {
+			if let Ok(mut inbox) = fulfillers.get_mut(entity) {
 				inbox.cancels.push(CancelArgs { param_id, range });
 			}
 		};
@@ -142,11 +142,13 @@ impl<DT: DataType> Storage<DT> {
 	}
 }
 
-fn cancels<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut fulfillers: Query<(Entity, &mut Fulfiller<DT>)>, inputs: Inputs<DT>) {
+fn cancels<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut fulfillers: Query<&mut FulfillerCancels<DT>>, inputs: CancelInputs<DT>) {
 	inputs.drain_cancels(|entity, cancel| storage.cancel(&mut fulfillers, entity, cancel, false));
 }
 
-fn requests<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut costs: ResMut<Costs<DT>>, mut replies: Query<&mut Replies<DT>>, inputs: Inputs<DT>) {
+fn requests<DT: DataType>(
+	mut storage: ResMut<Storage<DT>>, mut costs: ResMut<Costs<DT>>, mut replies: Query<&mut Passed<DT>>, inputs: RequestInputs<DT>,
+) {
 	inputs.drain_requests(|entity, local, request| {
 		let (id, _) = storage.params.allocate(request.params);
 		let entry = storage.entries.get_or_default(id);
@@ -172,8 +174,8 @@ fn requests<DT: DataType>(mut storage: ResMut<Storage<DT>>, mut costs: ResMut<Co
 }
 
 fn passes<DT: DataType>(
-	mut storage: ResMut<Storage<DT>>, mut fulfillers: Query<(Entity, &mut Fulfiller<DT>)>, mut appliers: Query<(Entity, &mut diff::Applier<DT>)>,
-	mut replies: Query<&mut Replies<DT>>,
+	mut storage: ResMut<Storage<DT>>, mut fulfillers: Query<(Entity, &mut Passes<DT>)>, mut appliers: Query<(Entity, &mut diff::Passes<DT>)>,
+	mut replies: Query<&mut Passed<DT>>,
 ) {
 	let storage = &mut *storage;
 	let mut delivered = Vec::new();
@@ -230,18 +232,17 @@ fn passes<DT: DataType>(
 /// Failure cutoffs select outstanding requests to retry. An existing snapshot
 /// can only become stale from the current tick onward.
 fn dirty<DT: DataType>(
-	mut storage: ResMut<Storage<DT>>, mut fulfillers: Query<(Entity, &mut Fulfiller<DT>)>, mut replies: Query<&mut Replies<DT>>,
+	mut storage: ResMut<Storage<DT>>, mut fulfillers: Query<(Entity, &mut Dirties<DT>, &mut Failures<DT>)>, mut replies: Query<&mut Dirtied<DT>>,
 	mut costs: ResMut<Costs<DT>>, tick: Res<StateTick>, work: Res<DirtyWork>,
 ) {
 	let storage = &mut *storage;
 	let dirtied_tick = tick.dirtied_tick();
 	let mut notified = false;
 	let mut retries = Vec::new();
-	for (source, mut output) in &mut fulfillers {
-		let output = &mut *output;
-		output.fails.sort_by_key(|args| (args.param_id, args.oldest));
-		output.fails.dedup_by_key(|args| args.param_id);
-		for args in output.fails.drain(..) {
+	for (source, mut output, mut failures) in &mut fulfillers {
+		failures.fails.sort_by_key(|args| (args.param_id, args.oldest));
+		failures.fails.dedup_by_key(|args| args.param_id);
+		for args in failures.fails.drain(..) {
 			let id = args.param_id;
 			let Some(entry) = storage.entries.get_mut(id) else { continue };
 			let Some(ticks) = entry.fulfillers.get_mut(&source) else { continue };
@@ -287,8 +288,9 @@ fn dirty<DT: DataType>(
 
 /// Drain bids in request order and move the winning request to the source.
 fn dispatch<DT: DataType>(
-	mut storage: ResMut<Storage<DT>>, mut costs: ResMut<Costs<DT>>, mut fulfillers: Query<(Entity, &mut Fulfiller<DT>)>,
-	mut appliers: Query<(Entity, &mut diff::Applier<DT>)>, mut replies: Query<&mut Replies<DT>>,
+	mut storage: ResMut<Storage<DT>>, mut costs: ResMut<Costs<DT>>, mut fulfillers: Query<(Entity, &mut FulfillerCosts<DT>)>,
+	mut appliers: Query<(Entity, &mut diff::Costs<DT>)>, mut replies: Query<&mut Failed<DT>>, mut requests: Query<&mut FulfillerRequests<DT>>,
+	mut diff_requests: Query<&mut diff::Requests<DT>>, mut cancels: Query<&mut FulfillerCancels<DT>>,
 ) {
 	let storage = &mut *storage;
 	for (_, node) in &fulfillers {
@@ -321,7 +323,7 @@ fn dispatch<DT: DataType>(
 		{
 			let data = entry.stored.as_ref().expect("diff candidate has a base").data.clone();
 			let request = storage.diffs.start(entity, candidate, data);
-			appliers.get_mut(entity).unwrap().1.requests.push(request);
+			diff_requests.get_mut(entity).unwrap().requests.push(request);
 		} else if let Some((_, entity)) = regular {
 			if let Some(ticks) = entry.fulfillers.get_mut(&entity) {
 				if let Err(pos) = ticks.binary_search(&tick) {
@@ -330,7 +332,7 @@ fn dispatch<DT: DataType>(
 			} else {
 				entry.fulfillers.insert(entity, smallvec::smallvec![tick]);
 			}
-			fulfillers.get_mut(entity).unwrap().1.requests.push(arg);
+			requests.get_mut(entity).unwrap().requests.push(arg);
 		} else if let Some((_, args)) = retry {
 			unfulfilled.entry(id).or_insert_with(|| (args, SmallVec::new())).1.push(tick);
 		} else {
@@ -344,7 +346,7 @@ fn dispatch<DT: DataType>(
 			.filter_map(|(&entity, interest)| Some((entity, interest.local, args.for_requester(&interest.waiting, &ticks)?)))
 			.collect();
 		for (entity, param_id, args) in failures {
-			storage.cancel(&mut fulfillers, entity, CancelArgs { param_id: id, range: CancelRange::after(args.oldest) }, true);
+			storage.cancel(&mut cancels, entity, CancelArgs { param_id: id, range: CancelRange::after(args.oldest) }, true);
 			if let Ok(mut replies) = replies.get_mut(entity) {
 				replies.failed.push(FailArgs { param_id, ..args });
 			}
@@ -367,15 +369,15 @@ impl BileAddSimpleStorage for App {
 		super::configure::<DT>(self);
 		self.init_resource::<Storage<DT>>()
 			.init_resource::<Costs<DT>>()
-			.add_systems(PropagateDirtySchedule, dirty::<DT>.in_set(PropagateDirtySet::<DT>::Storage).run_if(has_dirty::<DT>))
-			.add_systems(CancelSchedule, cancels::<DT>.in_set(CancelSet::<DT>::Storage).run_if(has_cancels::<DT>))
+			.add_systems(PropagateDirtySchedule, dirty::<DT>.in_set(DataSet::<DT>::PropagateDirty).run_if(has_dirty::<DT>))
+			.add_systems(CancelSchedule, cancels::<DT>.in_set(DataSet::<DT>::Cancel).run_if(has_cancels::<DT>))
 			.add_systems(
 				RequestSchedule,
 				(
-					requests::<DT>.in_set(RequestSet::<DT>::Receive).run_if(has_requests::<DT>),
-					dispatch::<DT>.in_set(RequestSet::<DT>::Dispatch).run_if(Costs::<DT>::pending),
+					requests::<DT>.in_set(DataSet::<DT>::RequestCosts).run_if(has_requests::<DT>),
+					dispatch::<DT>.in_set(DataSet::<DT>::RequestData).run_if(Costs::<DT>::pending),
 				),
 			)
-			.add_systems(PassDataSchedule, passes::<DT>.in_set(PassDataSet::<DT>::Storage).run_if(has_passes::<DT>))
+			.add_systems(PassDataSchedule, passes::<DT>.in_set(DataSet::<DT>::PassData).run_if(has_passes::<DT>))
 	}
 }

@@ -356,7 +356,8 @@ fn discard_simple_delivered<Q: NodeQuery>(
 }
 
 fn cost<DT, Q, Map, Func, Marker>(
-	costs: Res<crate::simple::cost::Costs<DT>>, mut nodes: Query<&mut simple_api::Fulfiller<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>,
+	costs: Res<crate::simple::cost::Costs<DT>>,
+	mut nodes: Query<&mut simple_api::FulfillerCosts<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -369,7 +370,7 @@ fn cost<DT, Q, Map, Func, Marker>(
 	}
 }
 
-fn handle<DT, Q, Map, Func, Marker>(mut nodes: Query<(&mut SimpleAsyncNode<DT, Q, Map, Func, Marker>, &mut simple_api::Fulfiller<DT>)>)
+fn cancel<DT, Q, Map, Func, Marker>(mut nodes: Query<(&mut SimpleAsyncNode<DT, Q, Map, Func, Marker>, &mut simple_api::FulfillerCancels<DT>)>)
 where
 	DT: DataType,
 	Q: NodeQuery,
@@ -381,6 +382,18 @@ where
 		for cancel in input.cancels.drain(..) {
 			node.events.push(SimpleEvent::Cancel(cancel.param_id, cancel.range));
 		}
+	}
+}
+
+fn handle<DT, Q, Map, Func, Marker>(mut nodes: Query<(&mut SimpleAsyncNode<DT, Q, Map, Func, Marker>, &mut simple_api::FulfillerRequests<DT>)>)
+where
+	DT: DataType,
+	Q: NodeQuery,
+	Map: QueryMapper<DT::Params, Q>,
+	Func: Send + Sync + 'static,
+	Marker: 'static,
+{
+	for (mut node, mut input) in &mut nodes {
 		for request in input.requests.drain(..) {
 			node.events.push(SimpleEvent::Request(request.param_id, request.params, request.allowed_tick));
 		}
@@ -409,8 +422,8 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 	work: Res<DirtyWork>,
 	mut params: ParamSet<(
 		Query<(Entity, &mut SimpleAsyncNode<DT, Q, Map, Func, Marker>)>,
-		Q::Access,
-		Query<'static, 'static, &'static mut simple_api::Fulfiller<DT>>,
+		Q::DirtyAccess,
+		Query<'static, 'static, &'static mut simple_api::Dirties<DT>>,
 	)>,
 	mut scratch: Local<SimplePropagateScratch<Q>>,
 ) where
@@ -959,7 +972,7 @@ fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
 }
 
 fn pass_outputs<DT, Q, Map, Func, Marker>(
-	mut nodes: Query<(&mut SimpleAsyncNode<DT, Q, Map, Func, Marker>, &mut simple_api::Fulfiller<DT>)>, mut messages: Local<Vec<SimpleOutputMsg<DT>>>,
+	mut nodes: Query<(&mut SimpleAsyncNode<DT, Q, Map, Func, Marker>, &mut simple_api::Passes<DT>)>, mut messages: Local<Vec<SimpleOutputMsg<DT>>>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -1065,8 +1078,8 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 		register_node_once::<SimpleAsyncNode<DT, Q, Map, Func, Marker>>(app, |app| {
 			app.add_systems(
 				crate::CancelSchedule,
-				handle::<DT, Q, Map, Func, Marker>.in_set(crate::simple::CancelSet::<DT>::Handle).run_if(
-					|nodes: Query<&simple_api::Fulfiller<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>| {
+				cancel::<DT, Q, Map, Func, Marker>.after(crate::simple::DataSet::<DT>::Cancel).run_if(
+					|nodes: Query<&simple_api::FulfillerCancels<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>| {
 						nodes.iter().any(|n| !n.cancels.is_empty())
 					},
 				),
@@ -1075,10 +1088,10 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 				RequestSchedule,
 				(
 					cost::<DT, Q, Map, Func, Marker>
-						.in_set(crate::simple::RequestSet::<DT>::Cost)
+						.in_set(crate::simple::DataSet::<DT>::ReturnCosts)
 						.run_if(crate::simple::cost::Costs::<DT>::pending),
-					handle::<DT, Q, Map, Func, Marker>.in_set(crate::simple::RequestSet::<DT>::Handle).run_if(
-						|nodes: Query<&simple_api::Fulfiller<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>| {
+					handle::<DT, Q, Map, Func, Marker>.after(crate::simple::DataSet::<DT>::RequestData).run_if(
+						|nodes: Query<&simple_api::FulfillerRequests<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>| {
 							nodes.iter().any(|n| !n.requests.is_empty())
 						},
 					),
@@ -1105,7 +1118,7 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 			app.add_systems(
 				crate::PassDataSchedule,
 				pass_outputs::<DT, Q, Map, Func, Marker>
-					.in_set(crate::simple::PassDataSet::<DT>::Produce)
+					.before(crate::simple::DataSet::<DT>::PassData)
 					.run_if(|nodes: Query<&SimpleAsyncNode<DT, Q, Map, Func, Marker>>| nodes.iter().any(|node| node.has_output())),
 			);
 		});

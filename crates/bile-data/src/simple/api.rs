@@ -1,6 +1,6 @@
 //! Each requester owns its requests and replies. Each fulfiller writes one cost per
 //! shared cost request, then drains the work selected for it by storage.
-use super::{PassDataSet, PropagateDirtySet, diff};
+use super::{DataSet, diff};
 use crate::{
 	DataType,
 	DirtyState,
@@ -38,21 +38,27 @@ pub struct CostArgs<DT: DataType> {
 	pub allowed_tick: DirtyState,
 }
 
+column!(Cancels<DT>, pub(super) cancels: CancelArgs);
+column!(Dirtied<DT>, pub dirtied: DirtyDataArgs<DT>);
+column!(Passed<DT>, pub passed: PassDataArgs<DT>);
+column!(Failed<DT>, pub failed: FailArgs);
+
+/// Queues requests and installs the requester’s cancellation and reply columns.
 #[derive(Component)]
+#[require(Cancels<DT>, Dirtied<DT>, Passed<DT>, Failed<DT>)]
 pub struct Requests<DT: DataType> {
 	ids: ParamIdAllocator<DT::Params>,
 	mapped: IdMap<ParamId, ParamId>,
 	requests: Vec<(ParamId, DirtyState)>,
-	cancels: Vec<CancelArgs>,
 }
 
 impl<DT: DataType> Default for Requests<DT> {
-	fn default() -> Self { Self { ids: default(), mapped: default(), requests: default(), cancels: default() } }
+	fn default() -> Self { Self { ids: default(), mapped: default(), requests: default() } }
 }
 
 impl<DT: DataType> Requests<DT> {
 	pub fn id(&self, params: &DT::Params) -> Option<ParamId> { self.ids.id(params) }
-	pub fn is_empty(&self) -> bool { self.requests.is_empty() && self.cancels.is_empty() }
+	pub fn is_empty(&self) -> bool { self.requests.is_empty() }
 
 	pub fn request(&mut self, request: StorageRequestArgs<DT>) -> ParamId {
 		let (param_id, _) = self.ids.allocate(request.params);
@@ -61,7 +67,7 @@ impl<DT: DataType> Requests<DT> {
 	}
 
 	/// Cancel previously submitted work. Requesters omit work withdrawn before submission.
-	pub fn cancel(&mut self, cancels: &[CancelArgs]) {
+	pub fn cancel(&mut self, output: &mut Cancels<DT>, cancels: &[CancelArgs]) {
 		for &CancelArgs { param_id, range } in cancels {
 			let mapped = if range.is_all() {
 				self.ids.remove(param_id);
@@ -70,7 +76,7 @@ impl<DT: DataType> Requests<DT> {
 				self.mapped.get(param_id).copied()
 			};
 			if let Some(param_id) = mapped {
-				self.cancels.push(CancelArgs { param_id, range });
+				output.cancels.push(CancelArgs { param_id, range });
 			}
 		}
 	}
@@ -84,10 +90,14 @@ impl<DT: DataType> Default for Removed<DT> {
 	fn default() -> Self { Self(Vec::new(), default()) }
 }
 
-pub(super) fn remove<DT: DataType>(event: On<Discard<Requests<DT>>>, nodes: Query<&Requests<DT>>, mut removed: ResMut<Removed<DT>>) {
-	let Ok(node) = nodes.get(event.entity) else { return };
+pub(super) fn remove<DT: DataType>(
+	event: On<Discard<Requests<DT>>>, mut nodes: Query<(&Requests<DT>, Option<&mut Cancels<DT>>)>, mut removed: ResMut<Removed<DT>>,
+) {
+	let Ok((node, cancels)) = nodes.get_mut(event.entity) else { return };
 	removed.0.extend(node.mapped.iter().map(|(_, &param_id)| (event.entity, CancelArgs { param_id, range: CancelRange::ALL })));
-	removed.0.extend(node.cancels.iter().copied().map(|cancel| (event.entity, cancel)));
+	if let Some(mut cancels) = cancels {
+		removed.0.extend(cancels.cancels.drain(..).map(|cancel| (event.entity, cancel)));
+	}
 }
 
 #[derive(SystemParam)]
@@ -100,25 +110,18 @@ impl<DT: DataType> Requester<'_, '_, DT> {
 		let mut column = self.requests.get_mut(entity).expect("missing simple request column");
 		requests.iter().map(|request| column.request(StorageRequestArgs { params: request.params, allowed_tick: request.allowed_tick })).collect()
 	}
+}
 
+#[derive(SystemParam)]
+pub struct Canceller<'w, 's, DT: DataType> {
+	nodes: Query<'w, 's, (&'static mut Requests<DT>, &'static mut Cancels<DT>)>,
+}
+
+impl<DT: DataType> Canceller<'_, '_, DT> {
 	pub fn cancel(&mut self, entity: Entity, cancels: &[CancelArgs]) {
-		self.requests.get_mut(entity).expect("missing simple request column").cancel(cancels);
+		let (mut requests, mut output) = self.nodes.get_mut(entity).expect("missing requester");
+		requests.cancel(&mut output, cancels);
 	}
-}
-
-#[derive(Component)]
-pub struct Replies<DT: DataType> {
-	pub passed: Vec<PassDataArgs<DT>>,
-	pub dirtied: Vec<DirtyDataArgs<DT>>,
-	pub failed: Vec<FailArgs>,
-}
-
-impl<DT: DataType> Default for Replies<DT> {
-	fn default() -> Self { Self { passed: default(), dirtied: default(), failed: default() } }
-}
-
-impl<DT: DataType> Replies<DT> {
-	pub fn is_empty(&self) -> bool { self.passed.is_empty() && self.dirtied.is_empty() && self.failed.is_empty() }
 }
 
 pub struct PassDataArgs<DT: DataType> {
@@ -130,21 +133,21 @@ pub struct PassDataArgs<DT: DataType> {
 pub type StoragePassDataArgs<DT> = PassDataArgs<DT>;
 pub type RequestArgs<DT> = CostArgs<DT>;
 
+/// Installs the fulfiller columns. Systems query each column directly.
 #[derive(Component)]
-pub struct Fulfiller<DT: DataType> {
-	pub costs: Vec<Option<f32>>,
-	pub requests: Vec<RequestArgs<DT>>,
-	pub cancels: Vec<CancelArgs>,
-	pub passes: Vec<StoragePassDataArgs<DT>>,
-	pub dirtied: Vec<DirtyDataArgs<DT>>,
-	pub fails: Vec<FailArgs>,
-}
+#[require(FulfillerCosts<DT>, FulfillerRequests<DT>, FulfillerCancels<DT>, Dirties<DT>, Passes<DT>, Failures<DT>)]
+pub struct Fulfiller<DT: DataType>(std::marker::PhantomData<fn() -> DT>);
 
 impl<DT: DataType> Default for Fulfiller<DT> {
-	fn default() -> Self {
-		Self { costs: default(), requests: default(), cancels: default(), passes: default(), dirtied: default(), fails: default() }
-	}
+	fn default() -> Self { Self(default()) }
 }
+
+column!(FulfillerCosts<DT>, pub costs: Option<f32>);
+column!(FulfillerRequests<DT>, pub requests: RequestArgs<DT>);
+column!(FulfillerCancels<DT>, pub cancels: CancelArgs);
+column!(Dirties<DT>, pub dirtied: DirtyDataArgs<DT>);
+column!(Passes<DT>, pub passes: StoragePassDataArgs<DT>);
+column!(Failures<DT>, pub fails: FailArgs);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FailArgs {
@@ -173,35 +176,44 @@ impl FailArgs {
 }
 
 #[derive(SystemParam)]
-pub struct Inputs<'w, 's, DT: DataType> {
+pub struct RequestInputs<'w, 's, DT: DataType> {
 	requests: Query<'w, 's, (Entity, &'static mut Requests<DT>)>,
+}
+
+#[derive(SystemParam)]
+pub struct CancelInputs<'w, 's, DT: DataType> {
+	cancels: Query<'w, 's, (Entity, &'static mut Cancels<DT>)>,
 	removed: ResMut<'w, Removed<DT>>,
 }
 
-pub fn has_cancels<DT: DataType>(requests: Query<&Requests<DT>>, removed: Res<Removed<DT>>) -> bool {
+pub fn has_cancels<DT: DataType>(requests: Query<&Cancels<DT>>, removed: Res<Removed<DT>>) -> bool {
 	!removed.0.is_empty() || requests.iter().any(|r| !r.cancels.is_empty())
 }
 
 pub fn has_requests<DT: DataType>(requests: Query<&Requests<DT>>) -> bool { requests.iter().any(|r| !r.requests.is_empty()) }
 
-pub fn has_dirty<DT: DataType>(nodes: Query<&Fulfiller<DT>>) -> bool { nodes.iter().any(|n| !n.dirtied.is_empty() || !n.fails.is_empty()) }
+pub fn has_dirty<DT: DataType>(nodes: Query<(&Dirties<DT>, &Failures<DT>)>) -> bool {
+	nodes.iter().any(|(d, f)| !d.dirtied.is_empty() || !f.fails.is_empty())
+}
 
-pub fn has_passes<DT: DataType>(nodes: Query<&Fulfiller<DT>>, appliers: Query<&diff::Applier<DT>>) -> bool {
+pub fn has_passes<DT: DataType>(nodes: Query<&Passes<DT>>, appliers: Query<&diff::Passes<DT>>) -> bool {
 	nodes.iter().any(|n| !n.passes.is_empty()) || appliers.iter().any(|a| !a.passes.is_empty())
 }
 
-impl<DT: DataType> Inputs<'_, '_, DT> {
+impl<DT: DataType> CancelInputs<'_, '_, DT> {
 	pub fn drain_cancels(mut self, mut cancel: impl FnMut(Entity, CancelArgs)) {
 		for (entity, args) in self.removed.0.drain(..) {
 			cancel(entity, args);
 		}
-		for (entity, mut column) in &mut self.requests {
+		for (entity, mut column) in &mut self.cancels {
 			for args in column.cancels.drain(..) {
 				cancel(entity, args);
 			}
 		}
 	}
+}
 
+impl<DT: DataType> RequestInputs<'_, '_, DT> {
 	/// Remember each storage ID so cancellation only needs the requester's local ID.
 	pub fn drain_requests(mut self, mut request: impl FnMut(Entity, ParamId, StorageRequestArgs<DT>) -> ParamId) {
 		for (entity, mut column) in &mut self.requests {
@@ -215,23 +227,43 @@ impl<DT: DataType> Inputs<'_, '_, DT> {
 	}
 }
 
-/// Drain invalidations during propagation and completed data after delivery.
-pub fn add_requester<DT: DataType, C: Component<Mutability = bevy::ecs::component::Mutable>>(app: &mut App, receive: fn(&mut C, &mut Replies<DT>)) {
-	let drain = move |mut nodes: Query<(&mut C, &mut Replies<DT>)>| {
-		for (mut node, mut replies) in &mut nodes {
-			if !replies.is_empty() {
-				receive(&mut node, &mut replies);
+/// Deliver data before failures for the same batch.
+pub fn add_requester<DT: DataType, C: Component<Mutability = bevy::ecs::component::Mutable>>(
+	app: &mut App, pass: fn(&mut C, &[PassDataArgs<DT>]), fail: fn(&mut C, &[FailArgs]),
+) {
+	app.register_required_components::<C, Requests<DT>>().add_systems(
+		PassDataSchedule,
+		(move |mut nodes: Query<(&mut C, &mut Passed<DT>, &mut Failed<DT>)>| {
+			for (mut node, mut data, mut end) in &mut nodes {
+				if !data.passed.is_empty() {
+					pass(&mut node, &data.passed);
+					data.passed.clear();
+				}
+				if !end.failed.is_empty() {
+					fail(&mut node, &end.failed);
+					end.failed.clear();
+				}
 			}
-		}
-	};
-	app.register_required_components::<C, Requests<DT>>()
-		.register_required_components::<C, Replies<DT>>()
-		.add_systems(
-			PropagateDirtySchedule,
-			drain.in_set(PropagateDirtySet::<DT>::Notify).run_if(|nodes: Query<&Replies<DT>, With<C>>| nodes.iter().any(|r| !r.dirtied.is_empty())),
-		)
-		.add_systems(
-			PassDataSchedule,
-			drain.in_set(PassDataSet::<DT>::Notify).run_if(|nodes: Query<&Replies<DT>, With<C>>| nodes.iter().any(|r| !r.is_empty())),
-		);
+		})
+		.after(DataSet::<DT>::PassData)
+		.run_if(|nodes: Query<(&Passed<DT>, &Failed<DT>), With<C>>| nodes.iter().any(|(a, b)| !a.passed.is_empty() || !b.failed.is_empty())),
+	);
+}
+
+pub fn add_dirty_receiver<DT: DataType, C: Component<Mutability = bevy::ecs::component::Mutable>>(
+	app: &mut App, dirty: fn(&mut C, &[DirtyDataArgs<DT>]),
+) {
+	app.add_systems(
+		PropagateDirtySchedule,
+		(move |mut nodes: Query<(&mut C, &mut Dirtied<DT>)>| {
+			for (mut node, mut data) in &mut nodes {
+				if !data.dirtied.is_empty() {
+					dirty(&mut node, &data.dirtied);
+					data.dirtied.clear();
+				}
+			}
+		})
+		.after(DataSet::<DT>::PropagateDirty)
+		.run_if(|nodes: Query<&Dirtied<DT>, With<C>>| nodes.iter().any(|r| !r.dirtied.is_empty())),
+	);
 }

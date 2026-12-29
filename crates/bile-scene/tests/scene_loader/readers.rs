@@ -15,20 +15,11 @@ pub struct Reader {
 }
 
 impl Reader {
-	pub(super) fn receive(&mut self, replies: &mut bile_data::simple::api::Replies<SceneNodeData>) {
-		self.pass_data(&replies.passed);
-		replies.passed.clear();
-		if !replies.failed.is_empty() {
-			self.fail(&replies.failed);
-		}
-		replies.failed.clear();
-		self.dirty_data(&replies.dirtied);
-		replies.dirtied.clear();
+	pub(super) fn pass_data(&mut self, _: &[simple_api::PassDataArgs<SceneNodeData>]) {}
+	pub(super) fn dirty_data(&mut self, dirtied: &[simple_api::DirtyDataArgs<SceneNodeData>]) { self.dirtied += dirtied.len(); }
+	pub(super) fn fail(&mut self, _: &[simple_api::FailArgs]) {
+		unreachable!("Every node has a source");
 	}
-
-	fn pass_data(&mut self, _: &[simple_api::PassDataArgs<SceneNodeData>]) {}
-	fn dirty_data(&mut self, dirtied: &[simple_api::DirtyDataArgs<SceneNodeData>]) { self.dirtied += dirtied.len(); }
-	fn fail(&mut self, _: &[simple_api::FailArgs]) { unreachable!("Every node has a source"); }
 }
 
 pub fn read(app: &mut App, reader: Entity, id: SceneNodeId, allowed_tick: DirtyState) -> ParamId {
@@ -43,9 +34,11 @@ pub fn read(app: &mut App, reader: Entity, id: SceneNodeId, allowed_tick: DirtyS
 }
 
 pub fn cancel_read(app: &mut App, reader: Entity, param_id: ParamId) {
-	app.world_mut().run_system_once(move |mut requester: simple_api::Requester<SceneNodeData>| {
-		requester.cancel(reader, &[simple_api::CancelArgs { param_id, range: CancelRange::ALL }]);
-	}).unwrap();
+	app.world_mut()
+		.run_system_once(move |mut requester: simple_api::Canceller<SceneNodeData>| {
+			requester.cancel(reader, &[simple_api::CancelArgs { param_id, range: CancelRange::ALL }]);
+		})
+		.unwrap();
 	bile_data::flush(app.world_mut());
 }
 
@@ -60,23 +53,15 @@ pub struct ListReader {
 }
 
 impl ListReader {
-	pub(super) fn receive(&mut self, replies: &mut bile_data::streaming::api::Replies<SceneNodesData>) {
-		self.push(&mut replies.pushes);
-		self.finish(&replies.finishes);
-		replies.finishes.clear();
-		self.dirty_data(&replies.dirtied);
-		replies.dirtied.clear();
-	}
-
-	fn push(&mut self, pushes: &mut Vec<streaming_api::PushArgs<SceneNodesData>>) {
+	pub(super) fn push(&mut self, pushes: &mut Vec<streaming_api::PushArgs<SceneNodesData>>) {
 		for push in pushes.drain(..) {
 			self.listed.insert(push.data);
 			self.ever_listed.insert(push.data);
 			self.stale |= push.dirty_state != DirtyState::UpToDate;
 		}
 	}
-	fn finish(&mut self, _: &[streaming_api::FinishArgs]) {}
-	fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<SceneNodesData>]) {
+	pub(super) fn finish(&mut self, _: &[streaming_api::FinishArgs]) {}
+	pub(super) fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<SceneNodesData>]) {
 		self.dirtied += dirtied.len();
 		for dirtied in dirtied {
 			match dirtied.diff {
@@ -121,22 +106,14 @@ pub struct ChildrenReader {
 }
 
 impl ChildrenReader {
-	pub(super) fn receive(&mut self, replies: &mut bile_data::streaming::api::Replies<SceneChildrenData>) {
-		self.push(&mut replies.pushes);
-		self.finish(&replies.finishes);
-		replies.finishes.clear();
-		self.dirty_data(&replies.dirtied);
-		replies.dirtied.clear();
-	}
-
-	fn push(&mut self, pushes: &mut Vec<streaming_api::PushArgs<SceneChildrenData>>) {
+	pub(super) fn push(&mut self, pushes: &mut Vec<streaming_api::PushArgs<SceneChildrenData>>) {
 		for push in pushes.drain(..) {
 			self.children.insert(push.data);
 			self.stale |= push.dirty_state != DirtyState::UpToDate;
 		}
 	}
-	fn finish(&mut self, _: &[streaming_api::FinishArgs]) {}
-	fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<SceneChildrenData>]) {
+	pub(super) fn finish(&mut self, _: &[streaming_api::FinishArgs]) {}
+	pub(super) fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<SceneChildrenData>]) {
 		self.dirtied += dirtied.len();
 		for dirtied in dirtied {
 			match dirtied.diff {

@@ -470,7 +470,7 @@ impl<Q: NodeQuery> Default for StreamPropagateScratch<Q> {
 }
 
 pub(crate) fn stream_propagate_dirty<C, DT, Q, Map, Func, Dirtier>(
-	params: &mut ParamSet<(Query<(Entity, &mut C)>, Q::Access, Dirtier)>, scratch: &mut StreamPropagateScratch<Q>,
+	params: &mut ParamSet<(Query<(Entity, &mut C)>, Q::DirtyAccess, Dirtier)>, scratch: &mut StreamPropagateScratch<Q>,
 	core_ref: impl Fn(&C) -> &StreamCore<DT, Q, Map, Func>, mut core_mut: impl FnMut(&mut C) -> &mut StreamCore<DT, Q, Map, Func>,
 	mut mark_dirty: impl FnMut(&mut bevy::ecs::system::SystemParamItem<'_, '_, Dirtier>, &[(Entity, ParamId)]),
 ) where
@@ -1113,7 +1113,7 @@ pub struct StreamAsyncNode<DT: DataType, Q: NodeQuery, Map, Func, Marker> {
 
 fn cost<DT, Q, Map, Func, Marker>(
 	costs: Res<crate::streaming::storage::Costs<DT>>,
-	mut nodes: Query<&mut streaming_api::Fulfiller<DT>, With<StreamAsyncNode<DT, Q, Map, Func, Marker>>>,
+	mut nodes: Query<&mut streaming_api::FulfillerCosts<DT>, With<StreamAsyncNode<DT, Q, Map, Func, Marker>>>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -1126,7 +1126,7 @@ fn cost<DT, Q, Map, Func, Marker>(
 	}
 }
 
-fn handle<DT, Q, Map, Func, Marker>(mut nodes: Query<(&mut StreamAsyncNode<DT, Q, Map, Func, Marker>, &mut streaming_api::Fulfiller<DT>)>)
+fn cancel<DT, Q, Map, Func, Marker>(mut nodes: Query<(&mut StreamAsyncNode<DT, Q, Map, Func, Marker>, &mut streaming_api::FulfillerCancels<DT>)>)
 where
 	DT: DataType,
 	Q: NodeQuery,
@@ -1138,6 +1138,18 @@ where
 		for cancel in input.cancels.drain(..) {
 			node.core.events.push(StreamEvent::Cancel(cancel.param_id, cancel.range));
 		}
+	}
+}
+
+fn handle<DT, Q, Map, Func, Marker>(mut nodes: Query<(&mut StreamAsyncNode<DT, Q, Map, Func, Marker>, &mut streaming_api::FulfillerRequests<DT>)>)
+where
+	DT: DataType,
+	Q: NodeQuery,
+	Map: QueryMapper<DT::Params, Q>,
+	Func: Send + Sync + 'static,
+	Marker: 'static,
+{
+	for (mut node, mut input) in &mut nodes {
 		for request in input.requests.drain(..) {
 			node.core.events.push(StreamEvent::Request(request.stream_id, request.param_id, request.params, request.allowed_tick));
 		}
@@ -1148,8 +1160,8 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 	work: Res<DirtyWork>,
 	mut params: ParamSet<(
 		Query<(Entity, &mut StreamAsyncNode<DT, Q, Map, Func, Marker>)>,
-		Q::Access,
-		Query<'static, 'static, &'static mut streaming_api::Fulfiller<DT>>,
+		Q::DirtyAccess,
+		Query<'static, 'static, &'static mut streaming_api::Dirties<DT>>,
 	)>,
 	mut scratch: Local<StreamPropagateScratch<Q>>,
 ) where
@@ -1202,7 +1214,8 @@ fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
 }
 
 fn pass_outputs<DT, Q, Map, Func, Marker>(
-	mut nodes: Query<(&mut StreamAsyncNode<DT, Q, Map, Func, Marker>, &mut streaming_api::Fulfiller<DT>)>, mut scratch: Local<StreamPollScratch<DT>>,
+	mut nodes: Query<(&mut StreamAsyncNode<DT, Q, Map, Func, Marker>, &mut streaming_api::Pushes<DT>, &mut streaming_api::Finishes<DT>)>,
+	mut scratch: Local<StreamPollScratch<DT>>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -1210,9 +1223,8 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	for (mut node, mut output) in &mut nodes {
-		let output = &mut *output;
-		stream_poll_node(&mut node.core, &mut scratch, &mut output.pushes, &mut output.finishes);
+	for (mut node, mut output, mut finished) in &mut nodes {
+		stream_poll_node(&mut node.core, &mut scratch, &mut output.pushes, &mut finished.finishes);
 	}
 }
 
@@ -1246,8 +1258,8 @@ impl<DT: DataType> ComputeTarget for StreamTarget<DT> {
 		register_node_once::<StreamAsyncNode<DT, Q, Map, Func, Marker>>(app, |app| {
 			app.add_systems(
 				crate::CancelSchedule,
-				handle::<DT, Q, Map, Func, Marker>.in_set(crate::streaming::CancelSet::<DT>::Handle).run_if(
-					|nodes: Query<&streaming_api::Fulfiller<DT>, With<StreamAsyncNode<DT, Q, Map, Func, Marker>>>| {
+				cancel::<DT, Q, Map, Func, Marker>.after(crate::streaming::DataSet::<DT>::Cancel).run_if(
+					|nodes: Query<&streaming_api::FulfillerCancels<DT>, With<StreamAsyncNode<DT, Q, Map, Func, Marker>>>| {
 						nodes.iter().any(|n| !n.cancels.is_empty())
 					},
 				),
@@ -1256,10 +1268,10 @@ impl<DT: DataType> ComputeTarget for StreamTarget<DT> {
 				RequestSchedule,
 				(
 					cost::<DT, Q, Map, Func, Marker>
-						.in_set(crate::streaming::RequestSet::<DT>::Cost)
+						.in_set(crate::streaming::DataSet::<DT>::ReturnCosts)
 						.run_if(crate::streaming::storage::Costs::<DT>::pending),
-					handle::<DT, Q, Map, Func, Marker>.in_set(crate::streaming::RequestSet::<DT>::Handle).run_if(
-						|nodes: Query<&streaming_api::Fulfiller<DT>, With<StreamAsyncNode<DT, Q, Map, Func, Marker>>>| {
+					handle::<DT, Q, Map, Func, Marker>.after(crate::streaming::DataSet::<DT>::RequestData).run_if(
+						|nodes: Query<&streaming_api::FulfillerRequests<DT>, With<StreamAsyncNode<DT, Q, Map, Func, Marker>>>| {
 							nodes.iter().any(|n| !n.requests.is_empty())
 						},
 					),
@@ -1286,7 +1298,7 @@ impl<DT: DataType> ComputeTarget for StreamTarget<DT> {
 			app.add_systems(
 				crate::PassDataSchedule,
 				pass_outputs::<DT, Q, Map, Func, Marker>
-					.in_set(crate::streaming::PassDataSet::<DT>::Produce)
+					.before(crate::streaming::DataSet::<DT>::PassData)
 					.run_if(|nodes: Query<&StreamAsyncNode<DT, Q, Map, Func, Marker>>| nodes.iter().any(|node| node.core.has_output())),
 			);
 		});

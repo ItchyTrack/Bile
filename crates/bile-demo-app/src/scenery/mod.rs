@@ -33,7 +33,7 @@ impl Plugin for SceneryPlugin {
 	fn build(&self, app: &mut App) {
 		app.add_plugins(SceneStorePlugin);
 		ScenerySource::register(app);
-		simple_api::add_requester(app, ScenerySource::receive);
+		simple_api::add_requester(app, ScenerySource::pass_data, ScenerySource::fail);
 		app.init_resource::<SceneryIds>()
 			.register_required_components::<SceneNodeId, Visibility>()
 			.add_component_data::<SceneryMesh>()
@@ -46,9 +46,8 @@ impl Plugin for SceneryPlugin {
 				bile_data::PropagateDirtySchedule,
 				(ScenerySource::dirty_data, dirty_rocks)
 					.chain()
-					.after(bile_data::simple::PropagateDirtySet::<crate::heightmap::Heightmap>::Storage)
-					.before(bile_data::simple::PropagateDirtySet::<crate::heightmap::Heightmap>::Notify)
-					.before(bile_data::simple::PropagateDirtySet::<bile_scene::SceneNodeData>::Storage),
+					.after(bile_data::simple::DataSet::<crate::heightmap::Heightmap>::PropagateDirty)
+					.before(bile_data::simple::DataSet::<bile_scene::SceneNodeData>::PropagateDirty),
 			)
 			.add_systems(
 				BileDataSchedule,

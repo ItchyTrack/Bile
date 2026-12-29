@@ -12,7 +12,7 @@ fn fail(app: &mut App, id: SceneNodeId) {
 	let lost = source(app).passing.extract_if(.., |lost| lost.id == id).next();
 	let param_id = param_id.or(lost.map(|lost| lost.param_id)).unwrap();
 	let entity = app.world_mut().query_filtered::<Entity, With<TestSource>>().single(app.world()).unwrap();
-	app.world_mut().get_mut::<simple_api::Fulfiller<SceneNodeData>>(entity).unwrap().fails.push(simple_api::FailArgs { param_id, oldest: None });
+	app.world_mut().get_mut::<simple_api::Failures<SceneNodeData>>(entity).unwrap().fails.push(simple_api::FailArgs { param_id, oldest: None });
 	bile_data::flush(app.world_mut());
 }
 

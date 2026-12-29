@@ -6,7 +6,11 @@ use bevy::{
 use bile_data::{
 	RequestSchedule,
 	simple,
-	simple::{api::Fulfiller, cost::Costs, ownership::Transfers},
+	simple::{
+		api::{self, Fulfiller},
+		cost::Costs,
+		ownership::Transfers,
+	},
 	streaming,
 	streaming::{
 		api as stream,
@@ -25,7 +29,12 @@ pub struct SceneCosts<'w, 's, C: Component> {
 	sources: Query<
 		'w,
 		's,
-		(&'static C, &'static Transfers<SceneNodeData>, &'static mut Fulfiller<SceneNodeData>, &'static mut stream::Fulfiller<SceneChildrenData>),
+		(
+			&'static C,
+			&'static Transfers<SceneNodeData>,
+			&'static mut api::FulfillerCosts<SceneNodeData>,
+			&'static mut stream::FulfillerCosts<SceneChildrenData>,
+		),
 	>,
 }
 
@@ -45,7 +54,7 @@ impl<C: Component> SceneCosts<'_, '_, C> {
 	}
 }
 
-/// Install the three scene columns and run the source's systems when their inputs are ready.
+/// Install the columns for all three scene data types and run the source's systems when their inputs are ready.
 pub fn register_scene_source<C: Component, Cost, Cancel, Handle, Transfer>(
 	app: &mut App, cost: impl IntoScheduleConfigs<ScheduleSystem, Cost>, cancel: impl IntoScheduleConfigs<ScheduleSystem, Cancel>,
 	handle: impl IntoScheduleConfigs<ScheduleSystem, Handle>, transfer: impl IntoScheduleConfigs<ScheduleSystem, Transfer>,
@@ -58,38 +67,47 @@ pub fn register_scene_source<C: Component, Cost, Cancel, Handle, Transfer>(
 		.add_systems(
 			bile_data::CancelSchedule,
 			cancel
-				.in_set(simple::CancelSet::<SceneNodeData>::Handle)
-				.in_set(streaming::CancelSet::<SceneChildrenData>::Handle)
-				.in_set(streaming::gather::GatherCancelSet::<SceneNodesData>::Handle)
+				.after(simple::DataSet::<SceneNodeData>::Cancel)
+				.after(streaming::DataSet::<SceneChildrenData>::Cancel)
+				.after(streaming::gather::cancel::<SceneNodesData>)
 				.run_if(has_cancels::<C>),
 		)
 		.add_systems(
 			RequestSchedule,
 			(
-				cost.in_set(simple::RequestSet::<SceneNodeData>::Cost).in_set(streaming::RequestSet::<SceneChildrenData>::Cost).run_if(
+				cost.in_set(simple::DataSet::<SceneNodeData>::ReturnCosts).in_set(streaming::DataSet::<SceneChildrenData>::ReturnCosts).run_if(
 					|nodes: Res<Costs<SceneNodeData>>, children: Res<StreamCosts<SceneChildrenData>>| {
 						!nodes.requests.is_empty() || !children.requests.is_empty()
 					},
 				),
-				handle
-					.in_set(simple::RequestSet::<SceneNodeData>::Handle)
-					.in_set(streaming::RequestSet::<SceneChildrenData>::Handle)
-					.in_set(streaming::gather::GatherRequestSet::<SceneNodesData>::Handle)
-					.run_if(has_input::<C>),
-				transfer
-					.after(simple::RequestSet::<SceneNodeData>::Handle)
-					.run_if(|nodes: Query<&Transfers<SceneNodeData>, With<C>>| nodes.iter().any(|n| !n.taken.is_empty() || !n.lost.is_empty())),
+				(
+					handle
+						.after(simple::DataSet::<SceneNodeData>::RequestData)
+						.after(streaming::DataSet::<SceneChildrenData>::RequestData)
+						.after(streaming::gather::distribute::<SceneNodesData>)
+						.run_if(has_input::<C>),
+					transfer
+						.run_if(|nodes: Query<&Transfers<SceneNodeData>, With<C>>| nodes.iter().any(|n| !n.taken.is_empty() || !n.lost.is_empty())),
+				)
+					.chain(),
 			),
 		);
 }
 
-type SourceInputs<'w, 's, C> =
-	Query<'w, 's, (&'static Producer<SceneNodesData>, &'static stream::Fulfiller<SceneChildrenData>, &'static Fulfiller<SceneNodeData>), With<C>>;
-
-fn has_input<C: Component>(sources: SourceInputs<C>) -> bool {
+fn has_input<C: Component>(
+	sources: Query<
+		(&streaming::gather::ProducerRequests<SceneNodesData>, &stream::FulfillerRequests<SceneChildrenData>, &api::FulfillerRequests<SceneNodeData>),
+		With<C>,
+	>,
+) -> bool {
 	sources.iter().any(|(lists, children, nodes)| !lists.requests.is_empty() || !children.requests.is_empty() || !nodes.requests.is_empty())
 }
 
-fn has_cancels<C: Component>(sources: SourceInputs<C>) -> bool {
+fn has_cancels<C: Component>(
+	sources: Query<
+		(&streaming::gather::ProducerCancels<SceneNodesData>, &stream::FulfillerCancels<SceneChildrenData>, &api::FulfillerCancels<SceneNodeData>),
+		With<C>,
+	>,
+) -> bool {
 	sources.iter().any(|(lists, children, nodes)| !lists.cancels.is_empty() || !children.cancels.is_empty() || !nodes.cancels.is_empty())
 }

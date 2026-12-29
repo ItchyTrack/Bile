@@ -1,7 +1,7 @@
 use bevy::prelude::*;
 use bile_data::{
 	DirtyState, IdMap, ParamId, StateTick, cancel_range::CancelRange,
-	simple::api::{CancelArgs, DirtyDataArgs, FailArgs, PassDataArgs, Requester, StorageRequestArgs},
+	simple::api::{CancelArgs, Canceller, DirtyDataArgs, FailArgs, PassDataArgs, Requester, StorageRequestArgs},
 	streaming::api::{self as streaming_api, StreamId},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -44,18 +44,7 @@ impl ForeignNodes {
 }
 
 impl ForeignNodes {
-	pub(super) fn receive(&mut self, replies: &mut bile_data::simple::api::Replies<SceneNodeData>) {
-		self.pass_data(&replies.passed);
-		replies.passed.clear();
-		if !replies.failed.is_empty() {
-			self.fail(&replies.failed);
-		}
-		replies.failed.clear();
-		self.dirty_data(&replies.dirtied);
-		replies.dirtied.clear();
-	}
-
-	fn pass_data(&mut self, passed: &[PassDataArgs<SceneNodeData>]) {
+	pub(super) fn pass_data(&mut self, passed: &[PassDataArgs<SceneNodeData>]) {
 		for &PassDataArgs { param_id, dirty_state, .. } in passed {
 			let Some(node) = self.get_mut(param_id) else { continue };
 			*node = ForeignNode { param_id, known: true, waiting: false, stale: dirty_state != DirtyState::UpToDate };
@@ -63,13 +52,13 @@ impl ForeignNodes {
 		}
 	}
 
-	fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<SceneNodeData>]) {
+	pub(super) fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<SceneNodeData>]) {
 		for &DirtyDataArgs { param_id, .. } in dirtied {
 			if let Some(node) = self.get_mut(param_id) { node.stale = true; }
 		}
 	}
 
-	fn fail(&mut self, fails: &[FailArgs]) {
+	pub(super) fn fail(&mut self, fails: &[FailArgs]) {
 		for &FailArgs { param_id, .. } in fails {
 			let Some(&id) = self.by_param.get(param_id) else { continue };
 			let Some(node) = self.requested.get_mut(&id) else { continue };
@@ -79,7 +68,7 @@ impl ForeignNodes {
 	}
 }
 
-pub(super) fn cancel_foreign_nodes(store: Single<(Entity, &mut ForeignNodes)>, mut requester: Requester<SceneNodeData>) {
+pub(super) fn cancel_foreign_nodes(store: Single<(Entity, &mut ForeignNodes)>, mut requester: Canceller<SceneNodeData>) {
 	let (store, mut foreign) = store.into_inner();
 	let ForeignNodes { wanted, requested, by_param, .. } = &mut *foreign;
 	let cancels: Vec<CancelArgs> = requested.extract_if(|id, _| !wanted.contains(id))
@@ -136,15 +125,7 @@ impl ForeignChildren {
 }
 
 impl ForeignChildren {
-	pub(super) fn receive(&mut self, replies: &mut bile_data::streaming::api::Replies<SceneChildrenData>) {
-		self.push(&mut replies.pushes);
-		self.finish(&replies.finishes);
-		replies.finishes.clear();
-		self.dirty_data(&replies.dirtied);
-		replies.dirtied.clear();
-	}
-
-	fn push(&mut self, pushes: &mut Vec<streaming_api::PushArgs<SceneChildrenData>>) {
+	pub(super) fn push(&mut self, pushes: &mut Vec<streaming_api::PushArgs<SceneChildrenData>>) {
 		for streaming_api::PushArgs { stream_id, param_id, dirty_state, data: child } in pushes.drain(..) {
 			let Some(node) = self.streaming(stream_id, param_id) else { continue };
 			node.incoming.push(child);
@@ -152,7 +133,7 @@ impl ForeignChildren {
 		}
 	}
 
-	fn finish(&mut self, finishes: &[streaming_api::FinishArgs]) {
+	pub(super) fn finish(&mut self, finishes: &[streaming_api::FinishArgs]) {
 		for &streaming_api::FinishArgs { stream_id, param_id } in finishes {
 			let Some(node) = self.streaming(stream_id, param_id) else { continue };
 			node.streaming = false;
@@ -163,7 +144,7 @@ impl ForeignChildren {
 		}
 	}
 
-	fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<SceneChildrenData>]) {
+	pub(super) fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<SceneChildrenData>]) {
 		for &streaming_api::DirtyDataArgs { param_id, diff, .. } in dirtied {
 			let Some(node) = self.by_param.get(param_id).and_then(|id| self.requested.get_mut(id)) else { continue };
 			node.stale |= node.streaming || diff.is_none(); // it is not known if the stream already includes the diff
@@ -180,7 +161,7 @@ impl ForeignChildren {
 	}
 }
 
-pub(super) fn cancel_foreign_children(store: Single<(Entity, &mut ForeignChildren)>, mut requester: streaming_api::Requester<SceneChildrenData>) {
+pub(super) fn cancel_foreign_children(store: Single<(Entity, &mut ForeignChildren)>, mut requester: streaming_api::Canceller<SceneChildrenData>) {
 	let (store, mut foreign) = store.into_inner();
 	let ForeignChildren { wanted, requested, by_param, .. } = &mut *foreign;
 	let mut cancels = Vec::new();
