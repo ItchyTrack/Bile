@@ -32,10 +32,11 @@ impl<DT: DataType> Default for GatherRequests<DT> {
 #[derive(Resource)]
 pub struct GatherCancels<DT: DataType> {
 	pub cancels: Vec<CancelArgs>,
+	marker: std::marker::PhantomData<fn() -> DT>,
 }
 
 impl<DT: DataType> Default for GatherCancels<DT> {
-	fn default() -> Self { Self { cancels: default() } }
+	fn default() -> Self { Self { cancels: default(), marker: default() } }
 }
 
 struct Stream {
