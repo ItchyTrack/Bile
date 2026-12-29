@@ -1,5 +1,5 @@
 //! Diff appliers bid alongside full-data fulfillers. Only the winner gets a copy of the base data.
-use crate::{DataType, DirtyState, ParamId, id::IdMap, setup::DirtiedTick};
+use crate::{DataType, DirtyState, ParamId, bile_column, bile_resource_column, id::IdMap, setup::DirtiedTick};
 use bevy::prelude::*;
 use smallvec::SmallVec;
 
@@ -10,9 +10,9 @@ pub struct CostArgs<DT: DataType> {
 	pub diffs: SmallVec<[DT::Diff; 1]>,
 	pub(crate) last_applied_tick: DirtiedTick,
 }
-resource_column!(CostRequests<DT>, CostArgs<DT>);
+bile_resource_column!(CostRequests<DT>, CostArgs<DT>);
 
-column!(Costs<DT>, Option<f32>);
+bile_column!(Costs<DT>, Option<f32>);
 
 pub struct DiffApplyArgs<DT: DataType> {
 	pub param_id: ParamId,
@@ -21,14 +21,14 @@ pub struct DiffApplyArgs<DT: DataType> {
 	pub diffs: SmallVec<[DT::Diff; 1]>,
 	pub last_applied_tick: DirtiedTick,
 }
-column!(Requests<DT>, DiffApplyArgs<DT>);
+bile_column!(Requests<DT>, DiffApplyArgs<DT>);
 
 pub struct StorageDiffPassDataArgs<DT: DataType> {
 	pub param_id: ParamId,
 	pub last_applied_tick: DirtiedTick,
 	pub data: DT::Data,
 }
-column!(Passes<DT>, StorageDiffPassDataArgs<DT>);
+bile_column!(Passes<DT>, StorageDiffPassDataArgs<DT>);
 
 struct InFlight {
 	fulfiller: Entity,

@@ -1,5 +1,5 @@
 //! Streaming columns for fulfillers.
-use crate::{ArenaId, DataType, DirtyState, ParamId, cancel_range::CancelRange, setup::DirtiedTick};
+use crate::{ArenaId, DataType, DirtyState, ParamId, bile_column, bile_resource_column, cancel_range::CancelRange, setup::DirtiedTick};
 use bevy::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -32,14 +32,14 @@ impl<DT: DataType> Clone for RequestArgs<DT> {
 	}
 }
 
-resource_column!(CostRequests<DT>, RequestArgs<DT>);
+bile_resource_column!(CostRequests<DT>, RequestArgs<DT>);
 
 impl<DT: DataType> CostRequests<DT> {
 	pub fn pending(costs: Res<Self>) -> bool { !costs.is_empty() }
 }
 
-column!(Costs<DT>, Option<f32>);
-column!(Requests<DT>, RequestArgs<DT>);
+bile_column!(Costs<DT>, Option<f32>);
+bile_column!(Requests<DT>, RequestArgs<DT>);
 
 /// Cancellation sent from storage to a fulfiller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,23 +47,23 @@ pub struct CancelArgs {
 	pub param_id: ParamId,
 	pub range: CancelRange,
 }
-column!(Cancels<DT>, CancelArgs);
+bile_column!(Cancels<DT>, CancelArgs);
 
 pub struct PushArgs<DT: DataType> {
 	pub stream_id: StreamId,
 	pub dirty_state: DirtyState,
 	pub data: DT::Data,
 }
-column!(Pushes<DT>, PushArgs<DT>);
+bile_column!(Pushes<DT>, PushArgs<DT>);
 
-column!(Finishes<DT>, StreamId);
+bile_column!(Finishes<DT>, StreamId);
 
 /// Invalidations always apply to the current state tick.
 pub struct DirtyDataArgs<DT: DataType> {
 	pub param_id: ParamId,
 	pub diff: Option<DT::Diff>,
 }
-column!(Dirties<DT>, DirtyDataArgs<DT>);
+bile_column!(Dirties<DT>, DirtyDataArgs<DT>);
 
 /// Failure sent from a fulfiller to storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,4 +73,4 @@ pub struct FailArgs {
 	/// are unaffected. None if all streams for this parameter failed.
 	pub oldest: Option<DirtiedTick>,
 }
-column!(Failures<DT>, FailArgs);
+bile_column!(Failures<DT>, FailArgs);

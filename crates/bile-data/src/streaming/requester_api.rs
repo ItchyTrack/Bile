@@ -1,7 +1,7 @@
 //! Streaming columns for requesters. Each requester owns its request, cancel, and reply columns using requester-local
 //! [`RequesterParamId`] and [`RequesterStreamId`]. Storage remaps them per requester entity to shared upstream work.
 use super::fulfiller_api::StreamId;
-use crate::{ArenaId, DataType, DirtyState, ParamId, cancel_range::CancelRange, setup::DirtiedTick};
+use crate::{ArenaId, DataType, DirtyState, ParamId, bile_column, cancel_range::CancelRange, setup::DirtiedTick};
 use bevy::prelude::*;
 
 /// Requester-local parameter ID, remapped per requester entity inside storage.
@@ -37,7 +37,7 @@ pub struct RequestArgs<DT: DataType> {
 	pub params: DT::Params,
 	pub allowed_tick: DirtyState,
 }
-column!(Requests<DT>, RequestArgs<DT>);
+bile_column!(Requests<DT>, RequestArgs<DT>);
 
 /// Cancellation sent from a requester to storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,14 +45,14 @@ pub struct CancelArgs {
 	pub param_id: RequesterParamId,
 	pub range: CancelRange,
 }
-column!(Cancels<DT>, CancelArgs);
+bile_column!(Cancels<DT>, CancelArgs);
 
 /// Invalidation sent from storage to a requester. Always applies to the current state tick.
 pub struct DirtyDataArgs<DT: DataType> {
 	pub param_id: RequesterParamId,
 	pub diff: Option<DT::Diff>,
 }
-column!(Dirtied<DT>, DirtyDataArgs<DT>);
+bile_column!(Dirtied<DT>, DirtyDataArgs<DT>);
 
 /// Push delivered from storage to a requester.
 pub struct PushArgs<DT: DataType> {
@@ -61,7 +61,7 @@ pub struct PushArgs<DT: DataType> {
 	pub dirty_state: DirtyState,
 	pub data: DT::Data,
 }
-column!(Pushed<DT>, PushArgs<DT>);
+bile_column!(Pushed<DT>, PushArgs<DT>);
 
 /// Finish delivered from storage to a requester.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +69,7 @@ pub struct FinishArgs {
 	pub stream_id: RequesterStreamId,
 	pub param_id: RequesterParamId,
 }
-column!(Finished<DT>, FinishArgs);
+bile_column!(Finished<DT>, FinishArgs);
 
 /// Failure delivered from storage to a requester.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,4 +79,4 @@ pub struct FailArgs {
 	/// are unaffected. None if all streams for this parameter failed.
 	pub oldest: Option<DirtiedTick>,
 }
-column!(Failed<DT>, FailArgs);
+bile_column!(Failed<DT>, FailArgs);

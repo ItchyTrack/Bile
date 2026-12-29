@@ -1,18 +1,18 @@
 //! Gather fans each request out to every producer and finishes once all of them have finished.
 use super::{DataSet, fulfiller_api::*};
-use crate::{CancelSchedule, DataType, DirtyState, ParamId, PassDataSchedule, PropagateDirtySchedule, RequestSchedule};
+use crate::{CancelSchedule, DataType, DirtyState, ParamId, PassDataSchedule, PropagateDirtySchedule, RequestSchedule, bile_column, bile_resource_column};
 use bevy::prelude::*;
 use rustc_hash::FxHashMap;
 use small_map::FxSmallSet;
 use smallvec::SmallVec;
 
-column!(ProducerPushes<DT>, PushArgs<DT>);
-column!(ProducerFinishes<DT>, StreamId);
-column!(ProducerDirties<DT>, DirtyDataArgs<DT>);
-column!(ProducerFailures<DT>, FailArgs);
+bile_column!(ProducerPushes<DT>, PushArgs<DT>);
+bile_column!(ProducerFinishes<DT>, StreamId);
+bile_column!(ProducerDirties<DT>, DirtyDataArgs<DT>);
+bile_column!(ProducerFailures<DT>, FailArgs);
 
-resource_column!(GatherRequests<DT>, RequestArgs<DT>);
-resource_column!(GatherCancels<DT>, CancelArgs);
+bile_resource_column!(GatherRequests<DT>, RequestArgs<DT>);
+bile_resource_column!(GatherCancels<DT>, CancelArgs);
 
 struct Stream {
 	param_id: ParamId,
