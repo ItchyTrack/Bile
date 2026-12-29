@@ -14,7 +14,7 @@ use bile_data::{
 	btree_drain,
 	simple::{
 		DataSet,
-		api::{self, CancelArgs, DirtyDataArgs, Fulfiller, RequestArgs, StoragePassDataArgs},
+		api::{self, CancelArgs, DirtyDataArgs, RequestArgs, StoragePassDataArgs},
 		cost::Costs,
 		diff::{self as diff_api, DiffApplyArgs},
 		storage::BileAddSimpleStorage,
@@ -259,8 +259,15 @@ impl Plugin for HeightmapPlugin {
 		noise.set_fractal_octaves(Some(5));
 		let sampler = HeightSampler { noise: Arc::new(noise), overrides: Arc::default() };
 		app.world_mut().spawn((
-			Fulfiller::<Heightmap>::default(),
-			diff_api::Applier::<Heightmap>::default(),
+			api::FulfillerCosts::<Heightmap>::default(),
+			api::FulfillerRequests::<Heightmap>::default(),
+			api::FulfillerCancels::<Heightmap>::default(),
+			api::Dirties::<Heightmap>::default(),
+			api::Passes::<Heightmap>::default(),
+			api::Failures::<Heightmap>::default(),
+			diff_api::Costs::<Heightmap>::default(),
+			diff_api::Requests::<Heightmap>::default(),
+			diff_api::Passes::<Heightmap>::default(),
 			HeightmapSource { sampler: sampler.clone(), live: HashMap::new(), by_param: IdMap::default(), tasks: Vec::new() },
 		));
 		app.insert_resource(HeightField { sampler, edited: Vec::new(), raised: HashMap::new() });

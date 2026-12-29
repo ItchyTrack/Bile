@@ -26,7 +26,7 @@ use bile_data::{
 	},
 	streaming::{
 		api as stream,
-		gather::{BileRegisterGather, GatherCancels, GatherRequests, Producer, ProducerDirties, ProducerFinishes, ProducerPushes},
+		gather::{BileRegisterGather, GatherCancels, GatherRequests, ProducerDirties, ProducerFinishes, ProducerPushes},
 		storage::BileAddStreamingStorage,
 	},
 };
@@ -64,10 +64,19 @@ fn stream_request(stream_id: stream::RequesterStreamId, param_id: stream::Reques
 	stream::StorageRequestArgs { stream_id, param_id, params, allowed_tick: DirtyState::UpToDate }
 }
 
-fn only_gather_request(world: &World) -> &stream::RequestArgs<Number> {
-	let requests = &world.resource::<GatherRequests<Number>>().requests;
-	assert_eq!(requests.len(), 1);
-	&requests[0]
+fn fulfiller<DT: DataType>() -> impl Bundle {
+	(
+		FulfillerCosts::<DT>::default(),
+		FulfillerRequests::<DT>::default(),
+		FulfillerCancels::<DT>::default(),
+		Dirties::<DT>::default(),
+		Passes::<DT>::default(),
+		Failures::<DT>::default(),
+	)
+}
+
+fn producer<DT: DataType>() -> impl Bundle {
+	(ProducerPushes::<DT>::default(), ProducerFinishes::<DT>::default(), ProducerDirties::<DT>::default())
 }
 
 fn numbers() -> App {
@@ -91,7 +100,7 @@ fn numbers() -> App {
 			.after(DataSet::<Number>::RequestData),
 		),
 	);
-	app.world_mut().spawn(Fulfiller::<Number>::default());
+	app.world_mut().spawn(fulfiller::<Number>());
 	app
 }
 
@@ -150,7 +159,7 @@ fn a_cancelled_local_id_cannot_deliver_to_its_replacement() {
 fn gathered_streams_finish_after_all_producers_and_keep_local_ids() {
 	let mut app = App::new();
 	app.add_plugins((MinimalPlugins, BileDataPlugin)).add_streaming_storage::<Number>().register_gather::<Number>();
-	let producers = [0, 1].map(|_| app.world_mut().spawn(Producer::<Number>::default()).id());
+	let producers = [0, 1].map(|_| app.world_mut().spawn(producer::<Number>()).id());
 	let mut a = stream::Requests::<Number>::default();
 	let mut b = stream::Requests::<Number>::default();
 	let mut a_pids = IdAllocator::<stream::RequesterParamId>::default();
@@ -290,7 +299,7 @@ fn async_streams_deliver_all_parts_and_finish_once() {
 fn only_the_last_subscriber_cancels_the_upstream_stream() {
 	let mut app = App::new();
 	app.add_plugins((MinimalPlugins, BileDataPlugin)).add_streaming_storage::<Number>().register_gather::<Number>();
-	app.world_mut().spawn(Producer::<Number>::default());
+	let producer = app.world_mut().spawn(producer::<Number>()).id();
 	let [first, second] = [0, 1].map(|_| {
 		let mut requests = stream::Requests::<Number>::default();
 		let mut pids = IdAllocator::<stream::RequesterParamId>::default();
@@ -299,20 +308,20 @@ fn only_the_last_subscriber_cancels_the_upstream_stream() {
 		app.world_mut().spawn(stream_reader(requests)).id()
 	});
 	flush(app.world_mut());
-	let param_id = only_gather_request(app.world()).param_id;
+	let upstream = {
+		let mut source = app.world_mut().resource_mut::<GatherRequests<Number>>();
+		assert_eq!(source.requests.len(), 1);
+		source.requests.pop().unwrap()
+	};
 
 	app.world_mut().despawn(first);
 	flush(app.world_mut());
-	assert!(app.world().resource::<GatherRequests<Number>>().requests.is_empty());
 	assert!(app.world().resource::<GatherCancels<Number>>().cancels.is_empty());
 
 	app.world_mut().despawn(second);
 	flush(app.world_mut());
 	let source = app.world().resource::<GatherCancels<Number>>();
-	assert_eq!(source.cancels, [stream::CancelArgs { param_id, range: CancelRange::ALL }]);
-
-	flush(app.world_mut());
-	assert!(app.world().resource::<GatherCancels<Number>>().cancels.is_empty());
+	assert_eq!(source.cancels, [stream::CancelArgs { param_id: upstream.param_id, range: CancelRange::ALL }]);
 }
 
 #[test]
@@ -320,7 +329,7 @@ fn only_the_last_subscriber_cancels_the_upstream_stream() {
 fn storage_rejects_an_incomplete_cost_batch() {
 	let mut app = App::new();
 	app.add_plugins((MinimalPlugins, BileDataPlugin)).add_simple_storage::<Number>();
-	app.world_mut().spawn(Fulfiller::<Number>::default());
+	app.world_mut().spawn(fulfiller::<Number>());
 	let mut requests = Requests::<Number>::default();
 	let mut ids = IdAllocator::<RequesterParamId>::default();
 	requests.requests.push(request(ids.alloc(), 10));
@@ -340,7 +349,7 @@ fn a_stream_input_is_ready_only_after_the_final_part() {
 		.compute_simple::<Sum>()
 		.before::<Stream<Number>>(|&n| n)
 		.run(collect);
-	let source = app.world_mut().spawn(Producer::<Number>::default()).id();
+	let source = app.world_mut().spawn(producer::<Number>()).id();
 	let mut requests = Requests::<Sum>::default();
 	let mut ids = IdAllocator::<RequesterParamId>::default();
 	requests.requests.push(StorageRequestArgs { param_id: ids.alloc(), params: 1, allowed_tick: DirtyState::UpToDate });
@@ -348,7 +357,7 @@ fn a_stream_input_is_ready_only_after_the_final_part() {
 	app.update();
 	assert!(app.world().resource::<GatherRequests<Number>>().requests.is_empty());
 	app.update();
-	let stream_id = only_gather_request(app.world()).stream_id;
+	let stream_id = app.world_mut().resource_mut::<GatherRequests<Number>>().requests.pop().expect("upstream request in the next request stage").stream_id;
 	app.world_mut().get_mut::<ProducerPushes<Number>>(source).unwrap().pushes.push(stream::StoragePushArgs {
 		stream_id,
 		dirty_state: DirtyState::UpToDate,
@@ -438,7 +447,7 @@ fn replacing_a_request_column_releases_the_previous_subscription() {
 fn a_late_subscriber_starts_a_new_stream_after_the_first_push() {
 	let mut app = App::new();
 	app.add_plugins((MinimalPlugins, BileDataPlugin)).add_streaming_storage::<Number>().register_gather::<Number>();
-	let producer = app.world_mut().spawn(Producer::<Number>::default()).id();
+	let producer = app.world_mut().spawn(producer::<Number>()).id();
 	let mut first = stream::Requests::<Number>::default();
 	let mut pids = IdAllocator::<stream::RequesterParamId>::default();
 	let mut sids = IdAllocator::<stream::RequesterStreamId>::default();
@@ -447,7 +456,7 @@ fn a_late_subscriber_starts_a_new_stream_after_the_first_push() {
 	first.requests.push(stream_request(sids.alloc(), pids.alloc(), 42));
 	app.world_mut().spawn(stream_reader(first));
 	app.update();
-	let stream_id = only_gather_request(app.world()).stream_id;
+	let stream_id = app.world_mut().resource_mut::<GatherRequests<Number>>().requests.pop().unwrap().stream_id;
 	app.world_mut().get_mut::<ProducerPushes<Number>>(producer).unwrap().pushes.push(stream::StoragePushArgs {
 		stream_id,
 		dirty_state: DirtyState::UpToDate,
@@ -460,7 +469,9 @@ fn a_late_subscriber_starts_a_new_stream_after_the_first_push() {
 	late.requests.push(stream_request(late_sids.alloc(), late_pids.alloc(), 42));
 	app.world_mut().spawn(stream_reader(late));
 	app.update();
-	assert_ne!(only_gather_request(app.world()).stream_id, stream_id);
+	let source = app.world().resource::<GatherRequests<Number>>();
+	assert_eq!(source.requests.len(), 1);
+	assert_ne!(source.requests[0].stream_id, stream_id);
 }
 
 #[test]
@@ -480,10 +491,10 @@ fn dirty_notifications_cross_simple_and_gather_in_one_tick() {
 	let mut pids = IdAllocator::<stream::RequesterParamId>::default();
 	let mut sids = IdAllocator::<stream::RequesterStreamId>::default();
 	streams.requests.push(stream_request(sids.alloc(), pids.alloc(), 3));
-	let producer = app.world_mut().spawn((Producer::<Number>::default(), stream_reader(streams))).id();
+	let producer = app.world_mut().spawn((producer::<Number>(), stream_reader(streams))).id();
 	app.update();
-	let &stream::RequestArgs { stream_id, param_id, .. } = only_gather_request(app.world());
-	app.world_mut().get_mut::<ProducerFinishes<Number>>(producer).unwrap().finishes.push(stream_id);
+	let upstream = app.world_mut().resource_mut::<GatherRequests<Number>>().requests.pop().unwrap();
+	app.world_mut().get_mut::<ProducerFinishes<Number>>(producer).unwrap().finishes.push(upstream.stream_id);
 	app.update();
 
 	// Both forwarding systems run after the destination has drained its column.
@@ -498,7 +509,7 @@ fn dirty_notifications_cross_simple_and_gather_in_one_tick() {
 					if dirty.param_id != first {
 						return true;
 					}
-					output.dirtied.push(stream::DirtyDataArgs { param_id, diff: None });
+					output.dirtied.push(stream::DirtyDataArgs { param_id: upstream.param_id, diff: None });
 					false
 				});
 			})
@@ -730,7 +741,7 @@ fn a_custom_query_source_can_deliver_a_deferred_response() {
 fn cancelling_submitted_work_preserves_unrelated_queued_requests() {
 	let mut app = numbers();
 	app.add_streaming_storage::<Number>().register_gather::<Number>();
-	app.world_mut().spawn(Producer::<Number>::default());
+	let producer = app.world_mut().spawn(producer::<Number>()).id();
 	let mut simple = Requests::<Number>::default();
 	let mut simple_ids = IdAllocator::<RequesterParamId>::default();
 	let mut streaming = stream::Requests::<Number>::default();
@@ -743,7 +754,7 @@ fn cancelling_submitted_work_preserves_unrelated_queued_requests() {
 	let reader = app.world_mut().spawn((simple_reader(simple), stream_reader(streaming))).id();
 	app.update();
 	let world = app.world_mut();
-	let previous = only_gather_request(world).param_id;
+	let previous = world.resource_mut::<GatherRequests<Number>>().requests.pop().unwrap();
 	let mut simple = world.get_mut::<Requests<Number>>(reader).unwrap();
 	let next = simple_ids.alloc();
 	simple.requests.push(request(next, 2));
@@ -758,8 +769,10 @@ fn cancelling_submitted_work_preserves_unrelated_queued_requests() {
 	let passed = world.get::<Passed<Number>>(reader).unwrap().passed.last().unwrap();
 	assert_eq!((passed.param_id, passed.data), (next, 2));
 	let source = world.resource::<GatherCancels<Number>>();
-	assert_eq!(source.cancels, [stream::CancelArgs { param_id: previous, range: CancelRange::ALL }]);
-	assert_eq!(only_gather_request(world).params, 2);
+	assert_eq!(source.cancels, [stream::CancelArgs { param_id: previous.param_id, range: CancelRange::ALL }]);
+	let source = world.resource::<GatherRequests<Number>>();
+	assert_eq!(source.requests.len(), 1);
+	assert_eq!(source.requests[0].params, 2);
 }
 
 #[test]
@@ -783,7 +796,7 @@ fn async_dirty_propagation_leaves_request_and_completion_columns_available() {
 #[test]
 fn bidding_only_marks_the_cost_column_changed() {
 	let mut world = World::new();
-	let source = world.spawn(Fulfiller::<Number>::default()).id();
+	let source = world.spawn(fulfiller::<Number>()).id();
 	world.clear_trackers();
 	world.get_mut::<FulfillerCosts<Number>>(source).unwrap().costs.push(Some(1.0));
 

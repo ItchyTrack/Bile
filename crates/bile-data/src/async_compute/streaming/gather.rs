@@ -166,7 +166,9 @@ impl<DT: DataType> ComputeTarget for GatherTarget<DT> {
 		let _ = Func::SysParam::init_state(app.world_mut());
 		app.world_mut().spawn((
 			Name::new(std::any::type_name::<DT>()),
-			gather::Producer::<DT>::default(),
+			gather::ProducerPushes::<DT>::default(),
+			gather::ProducerFinishes::<DT>::default(),
+			gather::ProducerDirties::<DT>::default(),
 			GatherAsyncNode::<DT, Q, Map, Func, Marker> {
 				core,
 				_marker: PhantomData,

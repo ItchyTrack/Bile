@@ -23,6 +23,20 @@ macro_rules! column {
 	};
 }
 
+// Singleton broadcast queue shared across entities, even when the element type is shared.
+macro_rules! resource_column {
+	($name:ident<$dt:ident>, $vis:vis $field:ident: $item:ty) => {
+		#[derive(Resource)]
+		pub struct $name<$dt: crate::DataType> {
+			$vis $field: Vec<$item>,
+			marker: std::marker::PhantomData<fn() -> $dt>,
+		}
+		impl<$dt: crate::DataType> Default for $name<$dt> {
+			fn default() -> Self { Self { $field: Vec::new(), marker: default() } }
+		}
+	};
+}
+
 pub mod async_compute;
 pub mod setup;
 pub mod btree_drain;

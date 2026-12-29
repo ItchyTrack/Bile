@@ -10,14 +10,14 @@ use bile_data::{
 	RequestSchedule,
 	simple,
 	simple::{
-		api::{self, Fulfiller},
+		api,
 		cost::Costs,
 		ownership::{self, OwnershipSet, Take},
 	},
 	streaming,
 	streaming::{
 		api as stream,
-		gather::{BileRegisterGather, GatherCancels, GatherRequests, Producer},
+		gather::{BileRegisterGather, GatherCancels, GatherRequests},
 		storage::Costs as StreamCosts,
 	},
 };
@@ -48,9 +48,21 @@ pub fn register_scene_source<C: Component, Cost, Cancel, Handle, Transfer>(
 ) {
 	ownership::configure::<SceneNodeData>(app);
 	app.register_gather::<SceneNodesData>()
-		.register_required_components::<C, Producer<SceneNodesData>>()
-		.register_required_components::<C, stream::Fulfiller<SceneChildrenData>>()
-		.register_required_components::<C, Fulfiller<SceneNodeData>>()
+		.register_required_components::<C, streaming::gather::ProducerPushes<SceneNodesData>>()
+		.register_required_components::<C, streaming::gather::ProducerFinishes<SceneNodesData>>()
+		.register_required_components::<C, streaming::gather::ProducerDirties<SceneNodesData>>()
+		.register_required_components::<C, stream::FulfillerCosts<SceneChildrenData>>()
+		.register_required_components::<C, stream::FulfillerRequests<SceneChildrenData>>()
+		.register_required_components::<C, stream::FulfillerCancels<SceneChildrenData>>()
+		.register_required_components::<C, stream::Dirties<SceneChildrenData>>()
+		.register_required_components::<C, stream::Pushes<SceneChildrenData>>()
+		.register_required_components::<C, stream::Finishes<SceneChildrenData>>()
+		.register_required_components::<C, api::FulfillerCosts<SceneNodeData>>()
+		.register_required_components::<C, api::FulfillerRequests<SceneNodeData>>()
+		.register_required_components::<C, api::FulfillerCancels<SceneNodeData>>()
+		.register_required_components::<C, api::Dirties<SceneNodeData>>()
+		.register_required_components::<C, api::Passes<SceneNodeData>>()
+		.register_required_components::<C, api::Failures<SceneNodeData>>()
 		.register_required_components::<C, Take<SceneNodeData>>()
 		.add_systems(
 			BileDataSchedule,

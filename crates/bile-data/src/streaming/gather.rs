@@ -6,38 +6,12 @@ use rustc_hash::FxHashMap;
 use small_map::FxSmallSet;
 use smallvec::SmallVec;
 
-#[derive(Component)]
-#[require(ProducerPushes<DT>, ProducerFinishes<DT>, ProducerDirties<DT>)]
-pub struct Producer<DT: DataType>(std::marker::PhantomData<fn() -> DT>);
-
-impl<DT: DataType> Default for Producer<DT> {
-	fn default() -> Self { Self(default()) }
-}
-
 column!(ProducerPushes<DT>, pub pushes: StoragePushArgs<DT>);
 column!(ProducerFinishes<DT>, pub finishes: StreamId);
 column!(ProducerDirties<DT>, pub dirtied: DirtyDataArgs<DT>);
 
-/// Shared read-only broadcast of requests distributed to every producer for the current tick.
-#[derive(Resource)]
-pub struct GatherRequests<DT: DataType> {
-	pub requests: Vec<RequestArgs<DT>>,
-}
-
-impl<DT: DataType> Default for GatherRequests<DT> {
-	fn default() -> Self { Self { requests: default() } }
-}
-
-/// Shared read-only broadcast of cancellations distributed to every producer for the current tick.
-#[derive(Resource)]
-pub struct GatherCancels<DT: DataType> {
-	pub cancels: Vec<CancelArgs>,
-	marker: std::marker::PhantomData<fn() -> DT>,
-}
-
-impl<DT: DataType> Default for GatherCancels<DT> {
-	fn default() -> Self { Self { cancels: default(), marker: default() } }
-}
+resource_column!(GatherRequests<DT>, pub requests: RequestArgs<DT>);
+resource_column!(GatherCancels<DT>, pub cancels: CancelArgs);
 
 struct Stream {
 	param_id: ParamId,
@@ -63,7 +37,7 @@ fn cost<DT: DataType>(costs: Res<Costs<DT>>, mut gather: Single<&mut FulfillerCo
 /// Producer request handlers run after this system.
 pub fn distribute<DT: DataType>(
 	gather: Single<(&mut Gather<DT>, &mut FulfillerRequests<DT>, &mut Finishes<DT>)>,
-	producers: Query<Entity, With<Producer<DT>>>,
+	producers: Query<Entity, With<ProducerFinishes<DT>>>,
 	mut shared: ResMut<GatherRequests<DT>>,
 ) {
 	if !shared.requests.is_empty() {
@@ -159,7 +133,14 @@ impl BileRegisterGather for App {
 		}
 		self.init_resource::<Gather<DT>>().init_resource::<GatherRequests<DT>>().init_resource::<GatherCancels<DT>>();
 		let entity = self.world().resource_entity::<Gather<DT>>().unwrap();
-		self.world_mut().entity_mut(entity).insert(Fulfiller::<DT>::default());
+		self.world_mut().entity_mut(entity).insert((
+			FulfillerCosts::<DT>::default(),
+			FulfillerRequests::<DT>::default(),
+			FulfillerCancels::<DT>::default(),
+			Dirties::<DT>::default(),
+			Pushes::<DT>::default(),
+			Finishes::<DT>::default(),
+		));
 		self.add_systems(
 			RequestSchedule,
 			(

@@ -16,7 +16,7 @@ use bile_data::{
 	setup::DirtiedTick,
 	simple::{
 		DataSet,
-		api::{self, DirtyDataArgs, FailArgs, Fulfiller, Requests, StoragePassDataArgs, StorageRequestArgs},
+		api::{self, DirtyDataArgs, FailArgs, Requests, StoragePassDataArgs, StorageRequestArgs},
 		cost::Costs,
 		diff::{self, StorageDiffPassDataArgs},
 		storage::BileAddSimpleStorage,
@@ -133,8 +133,15 @@ impl<DT: DataType<Data: Default>> Test<DT> {
 				.after(DataSet::<DT>::PropagateDirty),
 			);
 		app.init_resource::<Priced>()
-			.register_required_components::<Source, Fulfiller<DT>>()
-			.register_required_components::<Applier, diff::Applier<DT>>()
+			.register_required_components::<Source, api::FulfillerCosts<DT>>()
+			.register_required_components::<Source, api::FulfillerRequests<DT>>()
+			.register_required_components::<Source, api::FulfillerCancels<DT>>()
+			.register_required_components::<Source, api::Dirties<DT>>()
+			.register_required_components::<Source, api::Passes<DT>>()
+			.register_required_components::<Source, api::Failures<DT>>()
+			.register_required_components::<Applier, diff::Costs<DT>>()
+			.register_required_components::<Applier, diff::Requests<DT>>()
+			.register_required_components::<Applier, diff::Passes<DT>>()
 			.add_systems(
 				RequestSchedule,
 				(

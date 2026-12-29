@@ -1249,7 +1249,12 @@ impl<DT: DataType> ComputeTarget for StreamTarget<DT> {
 		let _ = Func::SysParam::init_state(app.world_mut());
 		app.world_mut().spawn((
 			Name::new(std::any::type_name::<DT>()),
-			streaming_api::Fulfiller::<DT>::default(),
+			streaming_api::FulfillerCosts::<DT>::default(),
+			streaming_api::FulfillerRequests::<DT>::default(),
+			streaming_api::FulfillerCancels::<DT>::default(),
+			streaming_api::Dirties::<DT>::default(),
+			streaming_api::Pushes::<DT>::default(),
+			streaming_api::Finishes::<DT>::default(),
 			StreamAsyncNode::<DT, Q, Map, Func, Marker> {
 				core,
 				_marker: PhantomData,

@@ -51,14 +51,7 @@ impl<DT: DataType> Default for Storage<DT> {
 	}
 }
 
-#[derive(Resource)]
-pub struct Costs<DT: DataType> {
-	pub requests: Vec<RequestArgs<DT>>,
-}
-
-impl<DT: DataType> Default for Costs<DT> {
-	fn default() -> Self { Self { requests: default() } }
-}
+resource_column!(Costs<DT>, pub requests: RequestArgs<DT>);
 
 impl<DT: DataType> Costs<DT> {
 	pub fn pending(costs: Res<Self>) -> bool { !costs.requests.is_empty() }

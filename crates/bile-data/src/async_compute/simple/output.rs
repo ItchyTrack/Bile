@@ -1055,7 +1055,12 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 		let _ = Func::SysParam::init_state(app.world_mut());
 		app.world_mut().spawn((
 			Name::new(std::any::type_name::<DT>()),
-			simple_api::Fulfiller::<DT>::default(),
+			simple_api::FulfillerCosts::<DT>::default(),
+			simple_api::FulfillerRequests::<DT>::default(),
+			simple_api::FulfillerCancels::<DT>::default(),
+			simple_api::Dirties::<DT>::default(),
+			simple_api::Passes::<DT>::default(),
+			simple_api::Failures::<DT>::default(),
 			SimpleAsyncNode::<DT, Q, Map, Func, Marker> {
 				map,
 				func: Some(func),

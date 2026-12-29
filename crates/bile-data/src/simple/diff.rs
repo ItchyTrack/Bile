@@ -3,14 +3,6 @@ use crate::{DataType, DirtyState, ParamId, id::IdMap, setup::DirtiedTick};
 use bevy::prelude::*;
 use smallvec::SmallVec;
 
-#[derive(Component)]
-#[require(Costs<DT>, Requests<DT>, Passes<DT>)]
-pub struct Applier<DT: DataType>(std::marker::PhantomData<fn() -> DT>);
-
-impl<DT: DataType> Default for Applier<DT> {
-	fn default() -> Self { Self(default()) }
-}
-
 column!(Costs<DT>, pub costs: Option<f32>);
 column!(Requests<DT>, pub requests: DiffApplyArgs<DT>);
 column!(Passes<DT>, pub passes: StorageDiffPassDataArgs<DT>);

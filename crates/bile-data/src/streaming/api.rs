@@ -3,22 +3,7 @@
 use crate::{ArenaId, DataType, DirtyState, ParamId, cancel_range::CancelRange};
 use bevy::prelude::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct StreamId(pub u64);
-
-impl ArenaId for StreamId {
-	#[inline]
-	fn from_parts(index: u32, generation: u32) -> Self {
-		let gen_bits = generation.max(1) as u64;
-		Self((gen_bits << 32) | (index as u64))
-	}
-
-	#[inline]
-	fn index(self) -> usize { (self.0 as u32) as usize }
-
-	#[inline]
-	fn generation(self) -> u32 { (self.0 >> 32) as u32 }
-}
+// ============================ Requester ============================
 
 /// Requester-local parameter ID, remapped per requester entity inside storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -82,19 +67,6 @@ pub struct FinishArgs {
 	pub param_id: RequesterParamId,
 }
 
-/// Cancellation sent from storage to a fulfiller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CancelArgs {
-	pub param_id: ParamId,
-	pub range: CancelRange,
-}
-
-/// Invalidations always apply to the current state tick.
-pub struct DirtyDataArgs<DT: DataType> {
-	pub param_id: ParamId,
-	pub diff: Option<DT::Diff>,
-}
-
 column!(Requests<DT>, pub requests: StorageRequestArgs<DT>);
 column!(Cancels<DT>, pub cancels: RequesterCancelArgs);
 column!(Dirtied<DT>, pub dirtied: RequesterDirtyDataArgs<DT>);
@@ -111,10 +83,23 @@ impl<DT: DataType> Default for Removed<DT> {
 
 pub(super) fn remove<DT: DataType>(event: On<Discard<Requests<DT>>>, mut removed: ResMut<Removed<DT>>) { removed.0.push(event.entity); }
 
-pub struct StoragePushArgs<DT: DataType> {
-	pub stream_id: StreamId,
-	pub dirty_state: DirtyState,
-	pub data: DT::Data,
+// ============================ Fulfiller ============================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StreamId(pub u64);
+
+impl ArenaId for StreamId {
+	#[inline]
+	fn from_parts(index: u32, generation: u32) -> Self {
+		let gen_bits = generation.max(1) as u64;
+		Self((gen_bits << 32) | (index as u64))
+	}
+
+	#[inline]
+	fn index(self) -> usize { (self.0 as u32) as usize }
+
+	#[inline]
+	fn generation(self) -> u32 { (self.0 >> 32) as u32 }
 }
 
 pub struct RequestArgs<DT: DataType> {
@@ -124,24 +109,34 @@ pub struct RequestArgs<DT: DataType> {
 	pub allowed_tick: DirtyState,
 }
 
-/// Installs the fulfiller columns. Systems query each column directly.
-#[derive(Component)]
-#[require(FulfillerCosts<DT>, FulfillerRequests<DT>, FulfillerCancels<DT>, Dirties<DT>, Pushes<DT>, Finishes<DT>)]
-pub struct Fulfiller<DT: DataType>(std::marker::PhantomData<fn() -> DT>);
-
-impl<DT: DataType> Default for Fulfiller<DT> {
-	fn default() -> Self { Self(default()) }
-}
-
-column!(FulfillerCosts<DT>, pub costs: Option<f32>);
-column!(FulfillerRequests<DT>, pub requests: RequestArgs<DT>);
-column!(FulfillerCancels<DT>, pub cancels: CancelArgs);
-column!(Dirties<DT>, pub dirtied: DirtyDataArgs<DT>);
-column!(Pushes<DT>, pub pushes: StoragePushArgs<DT>);
-column!(Finishes<DT>, pub finishes: StreamId);
-
 impl<DT: DataType> Clone for RequestArgs<DT> {
 	fn clone(&self) -> Self {
 		Self { stream_id: self.stream_id, param_id: self.param_id, params: self.params.clone(), allowed_tick: self.allowed_tick }
 	}
 }
+
+/// Cancellation sent from storage to a fulfiller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CancelArgs {
+	pub param_id: ParamId,
+	pub range: CancelRange,
+}
+
+pub struct StoragePushArgs<DT: DataType> {
+	pub stream_id: StreamId,
+	pub dirty_state: DirtyState,
+	pub data: DT::Data,
+}
+
+/// Invalidations always apply to the current state tick.
+pub struct DirtyDataArgs<DT: DataType> {
+	pub param_id: ParamId,
+	pub diff: Option<DT::Diff>,
+}
+
+column!(FulfillerCosts<DT>, pub costs: Option<f32>);
+column!(FulfillerRequests<DT>, pub requests: RequestArgs<DT>);
+column!(FulfillerCancels<DT>, pub cancels: CancelArgs);
+column!(Pushes<DT>, pub pushes: StoragePushArgs<DT>);
+column!(Finishes<DT>, pub finishes: StreamId);
+column!(Dirties<DT>, pub dirtied: DirtyDataArgs<DT>);
