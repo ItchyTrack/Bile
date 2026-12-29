@@ -23,7 +23,7 @@ use bile_data::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 pub mod storage;
-use storage::{CancelIo, DirtyIo, DispatchIo, PassIo, RequestIo, Storage};
+use storage::{CancelIo, DirtyEvent, DirtyIo, DispatchIo, PassIo, RequestIo, Storage};
 
 pub trait ComponentData: DataType<Data = Option<Self::Component>> {
 	type Component: Component + Clone;
@@ -155,20 +155,18 @@ fn read<DT: ComponentData>(holders: &Holders, components: &Query<&DT::Component>
 
 fn dirty<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: DirtyIo<DT>, components: Query<&DT::Component>) {
 	let ComponentStorage { entity, core, moved, unsatisfied, .. } = &mut *storage;
-	core.receive_dirty(
-		&mut io,
-		|h| read::<DT>(h, &components),
-		None,
-		|id| {
-			moved.insert(id);
-			unsatisfied.insert(id);
-		},
-		|requester, id| {
-			if requester == *entity {
+	core.receive_dirty(&mut io, |h| read::<DT>(h, &components), None, |event| {
+		match event {
+			DirtyEvent::Changed(id) => {
+				moved.insert(id);
 				unsatisfied.insert(id);
 			}
-		},
-	);
+			DirtyEvent::Failed(requester, id) if requester == *entity => {
+				unsatisfied.insert(id);
+			}
+			_ => {}
+		}
+	});
 }
 
 fn passes<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: PassIo<DT>) {

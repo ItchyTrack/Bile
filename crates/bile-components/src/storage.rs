@@ -9,12 +9,16 @@ use bile_data::{
 	ParamIdAllocator,
 	StateTick,
 	cancel_range::{CancelRange, cancel_sorted},
-	setup::DirtiedTick,
 	simple::{api::*, diff, storage::Costs},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use small_map::FxSmallMap;
 use smallvec::SmallVec;
+
+pub enum DirtyEvent {
+	Changed(ParamId),
+	Failed(Entity, ParamId),
+}
 
 #[derive(Default)]
 struct Interest {
@@ -325,7 +329,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 	/// it dirties any snapshot from the failed source and notifies affected waiting requesters.
 	pub fn receive_dirty(
 		&mut self, io: &mut DirtyIo<DT>, read: impl Fn(&E) -> DT::Data, apply: Option<fn(&mut DT::Data, &DT::Diff) -> bool>,
-		mut changed: impl FnMut(ParamId), mut failed: impl FnMut(Entity, ParamId),
+		mut notify: impl FnMut(DirtyEvent),
 	) {
 		let dirtied_tick = io.tick.dirtied_tick();
 		let mut notified = false;
@@ -342,7 +346,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 						stored.dirty_state = stored.dirty_state.min(DirtyState::Dirty(dirtied_tick));
 						self.diffs.record_dirty(id, dirtied_tick, diff.as_ref());
 					}
-					changed(id);
+					notify(DirtyEvent::Changed(id));
 				}
 				let mut readers = entry.requesters.iter().filter_map(|(&entity, interest)| Some((entity, interest.local?))).peekable();
 				while let Some((entity, param_id)) = readers.next() {
@@ -370,7 +374,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 				{
 					stored.dirty_state = stored.dirty_state.min(DirtyState::Dirty(dirtied_tick));
 					self.diffs.record_dirty(id, dirtied_tick, None);
-					changed(id);
+					notify(DirtyEvent::Changed(id));
 					for (&entity, interest) in entry.requesters.iter() {
 						if let Some(param_id) = interest.local
 							&& let Ok(mut replies) = io.replies.get_mut(entity)
@@ -384,7 +388,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 				let fulfillers = &entry.fulfillers;
 				entry.requesters.retain(|&entity, interest| {
 					let mut first_failed: Option<DirtyState> = None;
-					interest.waiting.retain(|&w| {
+					interest.waiting.retain(|&mut w| {
 						let in_flight = fulfillers.iter().any(|(_, ticks)| ticks.binary_search(&w).is_ok()) || diffs.is_in_flight(id, w);
 						if args.fails(w) && !in_flight {
 							first_failed = Some(first_failed.map_or(w, |old| old.min(w)));
@@ -408,7 +412,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 						{
 							out.failed.push(RequesterFailArgs { param_id, oldest });
 						}
-						failed(entity, id);
+						notify(DirtyEvent::Failed(entity, id));
 					}
 					!interest.waiting.is_empty() || !interest.used.is_empty()
 				});

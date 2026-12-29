@@ -423,7 +423,11 @@ fn diffs_are_applied_after_the_source_failed<DT: DataType<Data: Default, Diff = 
 	test.request(None, UP_TO_DATE);
 	test.pass(test.first, UP_TO_DATE);
 	test.dirty(DirtiedTick(4), Some(()));
-	let [older, newer] = [BEFORE, UP_TO_DATE].map(|allowed_tick| test.request(None, allowed_tick));
+	// Start the older request on the applier before the full-data source fails.
+	test.set_cost(test.first, None);
+	let older = test.request(None, BEFORE);
+	test.set_cost(test.first, Some(1.0));
+	let newer = test.request(None, UP_TO_DATE);
 	test.advance_to(10);
 	test.fail(test.first, None);
 	assert_eq!((test.reader(older).failed.len(), &test.reader(newer).failed[..]), (0, &[None][..]));
@@ -504,13 +508,15 @@ fn failure_preserves_earlier_diff_results<DT: DataType<Data: Default, Diff = ()>
 	test.pass(first, UP_TO_DATE);
 	test.dirty(DirtiedTick(4), Some(()));
 	test.set_cost(first, None);
-	test.request(Some(reader), BEFORE);
+	// The in-flight diff must cover tick 7 without a retry after the failure.
+	let snapshot = DirtyState::Dirty(DirtiedTick(8));
+	test.request(Some(reader), snapshot);
 	test.dirty(DirtiedTick(8), later);
 	test.set_cost(first, Some(1.0));
 	let newer = test.request(None, DirtyState::Dirty(DirtiedTick(7)));
 	test.fail(first, Some(DirtiedTick(5)));
+	assert!(test.reader(newer).failed.is_empty());
 	test.pass_diffs(DirtiedTick(4));
-	let snapshot = DirtyState::Dirty(DirtiedTick(8));
 	assert_eq!(&test.reader(reader).passed[1..], &[snapshot]);
 	assert_eq!(test.reader(newer).passed, [snapshot]);
 }

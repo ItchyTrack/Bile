@@ -1,5 +1,5 @@
 use bevy::{ecs::system::SystemParam, prelude::*};
-use bile_components::storage::{CancelIo, DirtyIo, DispatchIo, Entry, PassIo, RequestIo, Storage};
+use bile_components::storage::{CancelIo, DirtyEvent, DirtyIo, DispatchIo, Entry, PassIo, RequestIo, Storage};
 use bile_data::{
 	BileDataSchedule,
 	BileDataSystemSet,
@@ -61,11 +61,13 @@ fn dirty(mut storage: ResMut<SceneStorage>, mut io: DirtyIo<SceneNodeData>, node
 			data.apply(*diff);
 			true
 		}),
-		|_| {
-			*needs_loading = true;
-			*needs_requests = true;
+		|event| match event {
+			DirtyEvent::Changed(_) => {
+				*needs_loading = true;
+				*needs_requests = true;
+			}
+			DirtyEvent::Failed(requester, _) => *needs_requests |= *entity == requester,
 		},
-		|requester, _| *needs_requests |= *entity == requester,
 	);
 }
 

@@ -18,7 +18,6 @@ use crate::{
 	RequestSchedule,
 	StateTick,
 	cancel_range::{CancelRange, cancel_sorted},
-	setup::DirtiedTick,
 	simple::DataSet,
 };
 
@@ -317,7 +316,7 @@ fn dirty<DT: DataType>(
 			let fulfillers = &entry.fulfillers;
 			entry.requesters.retain(|&entity, interest| {
 				let mut first_failed: Option<DirtyState> = None;
-				interest.waiting.retain(|&w| {
+				interest.waiting.retain(|&mut w| {
 					let in_flight = fulfillers.iter().any(|(_, ticks)| ticks.binary_search(&w).is_ok()) || diffs.is_in_flight(id, w);
 					if args.fails(w) && !in_flight {
 						first_failed = Some(first_failed.map_or(w, |old| old.min(w)));
