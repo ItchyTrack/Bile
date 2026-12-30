@@ -11,7 +11,7 @@ tracy = ["tracy-client/enable"]
 bevy = { workspace = true }
 rustc-hash = { workspace = true }
 smallvec = { workspace = true }
-tracy-client = { version = "0.18", default-features = false }
+tracy-client = { version = "0.19.1", default-features = false }
 bile-math = { workspace = true }
 bile-tiles = { workspace = true }
 bile-scene = { workspace = true }

@@ -8,20 +8,20 @@ repository = "https://github.com/ItchyTrack/Bile"
 license = "MIT"
 keywords = ["bevy", "bile"]
 
+[features]
+default = []
+tracy = ["tracy-client/enable"]
+
 [dependencies]
 bevy_math = { version = "0.20", default-features = false, features = ["std", "serialize"] }
 bevy_tasks = { version = "0.20", default-features = false, features = ["multi_threaded"] }
 bevy_transform = { version = "0.20", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 smallvec = "1.15"
-tracy-client = { version = "0.18", default-features = false }
+tracy-client = { version = "0.19.1", default-features = false }
 
 [dev-dependencies]
 approx = "0.7.2"
-
-[features]
-default = []
-tracy = ["tracy-client/enable"]
 
 [lints]
 workspace = true

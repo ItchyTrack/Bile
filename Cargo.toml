@@ -33,7 +33,7 @@ num = "0.4.3"
 approx = "0.7.2"
 bytemuck = { version = "1.24", features = ["derive"] }
 bitflags = "2.13"
-tracy-client = { version = "0.18.4", default-features = false }
+tracy-client = { version = "0.19.1", default-features = false }
 rustc-hash = "2.1.2"
 tokio = "1"
 futures = "0.3.32"
