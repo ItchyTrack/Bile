@@ -13,7 +13,7 @@ tracy = ["tracy-client/enable"]
 [dependencies]
 variadics_please = { workspace = true }
 bevy = { workspace = true }
-tracy-client = { workspace = true }
+tracy-client = { version = "0.18", default-features = false }
 rustc-hash = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 smallvec = { workspace = true }

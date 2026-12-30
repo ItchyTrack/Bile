@@ -5,7 +5,12 @@ edition = "2024"
 
 [features]
 default = []
-gpu_profiling = []
+tracy = [
+	"bevy/trace_tracy",
+	"bile-data/tracy",
+	"bile-math/tracy",
+	"bile-region-loader/tracy",
+]
 
 [dependencies]
 bevy = { workspace = true, features = ["free_camera"] }
