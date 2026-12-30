@@ -405,10 +405,16 @@ pub trait BileAddSimpleStorage {
 
 impl BileAddSimpleStorage for App {
 	fn add_simple_storage<DT: DataType>(&mut self) -> &mut Self {
-		super::configure::<DT>(self);
+		if !self.is_plugin_added::<fulfiller::FulfillerApiPlugin<DT>>() {
+			self.add_plugins(fulfiller::FulfillerApiPlugin::<DT>::default());
+		}
+		if !self.is_plugin_added::<requester::RequesterApiPlugin<DT>>() {
+			self.add_plugins(requester::RequesterApiPlugin::<DT>::default());
+		}
+		if !self.is_plugin_added::<diff::DiffApiPlugin<DT>>() {
+			self.add_plugins(diff::DiffApiPlugin::<DT>::default());
+		}
 		self.init_resource::<Storage<DT>>()
-			.init_resource::<fulfiller::CostRequests<DT>>()
-			.init_resource::<diff::CostRequests<DT>>()
 			.add_systems(
 				PropagateDirtySchedule,
 				dirty::<DT>.in_set(DataSet::<DT>::PropagateDirty).run_if(|dirties: Query<&fulfiller::Dirties<DT>>, failures: Query<&fulfiller::Failures<DT>>| {

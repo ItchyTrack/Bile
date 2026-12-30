@@ -1,5 +1,5 @@
 //! Each fulfiller writes one cost per shared cost request, then drains the work selected for it by storage.
-use crate::{DataType, DirtyState, ParamId, bile_column, bile_resource_column, cancel_range::CancelRange, setup::DirtiedTick};
+use crate::{BileNotifier, DataType, DirtyNotifier, DirtyState, ParamId, PreBileTickSchedule, PrePropagateDirtySchedule, RequestSchedule, bile_column, bile_resource_column, cancel_range::CancelRange, setup::DirtiedTick, simple::DataSet};
 use bevy::prelude::*;
 
 pub struct CostArgs<DT: DataType> {
@@ -34,12 +34,24 @@ pub struct PassDataArgs<DT: DataType> {
 }
 bile_column!(Passes<DT>, PassDataArgs<DT>);
 
+pub fn notify_passes<DT: DataType>(items: Query<&Passes<DT>>, mut work: BileNotifier) {
+	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
+}
+
 /// Invalidations always apply to the current state tick.
 pub struct DirtyDataArgs<DT: DataType> {
 	pub param_id: ParamId,
 	pub diff: Option<DT::Diff>,
 }
 bile_column!(Dirties<DT>, DirtyDataArgs<DT>);
+
+pub fn notify_dirties<DT: DataType>(items: Query<&Dirties<DT>>, mut work: BileNotifier) {
+	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
+}
+
+pub fn notify_dirties_dirty<DT: DataType>(items: Query<&Dirties<DT>>, mut work: DirtyNotifier) {
+	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FailArgs {
@@ -50,3 +62,26 @@ pub struct FailArgs {
 	pub oldest: Option<DirtiedTick>,
 }
 bile_column!(Failures<DT>, FailArgs);
+
+pub fn notify_failures<DT: DataType>(items: Query<&Failures<DT>>, mut work: BileNotifier) {
+	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
+}
+
+pub fn notify_failures_dirty<DT: DataType>(items: Query<&Failures<DT>>, mut work: DirtyNotifier) {
+	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
+}
+
+pub struct FulfillerApiPlugin<DT: DataType>(std::marker::PhantomData<fn() -> DT>);
+
+impl<DT: DataType> Default for FulfillerApiPlugin<DT> {
+	fn default() -> Self { Self(std::marker::PhantomData) }
+}
+
+impl<DT: DataType> Plugin for FulfillerApiPlugin<DT> {
+	fn build(&self, app: &mut App) {
+		app.init_resource::<CostRequests<DT>>()
+			.configure_sets(RequestSchedule, (DataSet::<DT>::RequestCosts, DataSet::<DT>::ReturnCosts, DataSet::<DT>::RequestData).chain())
+			.add_systems(PreBileTickSchedule, (notify_passes::<DT>, notify_dirties::<DT>, notify_failures::<DT>))
+			.add_systems(PrePropagateDirtySchedule, (notify_dirties_dirty::<DT>, notify_failures_dirty::<DT>));
+	}
+}

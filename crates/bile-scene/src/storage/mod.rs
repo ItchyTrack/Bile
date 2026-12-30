@@ -164,13 +164,19 @@ pub(crate) trait AddSceneStorage {
 
 impl AddSceneStorage for App {
 	fn add_scene_storage(&mut self) -> &mut Self {
-		bile_data::simple::configure::<SceneNodeData>(self);
+		if !self.is_plugin_added::<fulfiller::FulfillerApiPlugin<SceneNodeData>>() {
+			self.add_plugins(fulfiller::FulfillerApiPlugin::<SceneNodeData>::default());
+		}
+		if !self.is_plugin_added::<requester::RequesterApiPlugin<SceneNodeData>>() {
+			self.add_plugins(requester::RequesterApiPlugin::<SceneNodeData>::default());
+		}
+		if !self.is_plugin_added::<diff::DiffApiPlugin<SceneNodeData>>() {
+			self.add_plugins(diff::DiffApiPlugin::<SceneNodeData>::default());
+		}
 		self.insert_resource(SceneStorage { entity: Entity::PLACEHOLDER, core: default(), needs_loading: false, needs_requests: false });
 		let entity = self.world().resource_entity::<SceneStorage>().expect("It was just inserted");
 		self.world_mut().resource_mut::<SceneStorage>().entity = entity;
-		self.init_resource::<fulfiller::CostRequests<SceneNodeData>>()
-			.init_resource::<diff::CostRequests<SceneNodeData>>()
-			.add_systems(
+		self.add_systems(
 				PropagateDirtySchedule,
 				dirty.in_set(DataSet::<SceneNodeData>::PropagateDirty).run_if(
 					|dirties: Query<&fulfiller::Dirties<SceneNodeData>>, failures: Query<&fulfiller::Failures<SceneNodeData>>| {

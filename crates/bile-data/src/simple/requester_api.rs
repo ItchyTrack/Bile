@@ -1,6 +1,6 @@
 //! Each requester owns its request, cancel, and reply columns using requester-local [`RequesterParamId`]s.
 //! Storage remaps them per requester entity to its own [`ParamId`].
-use crate::{ArenaId, DataType, DirtyState, ParamId, bile_column, cancel_range::CancelRange, setup::DirtiedTick};
+use crate::{ArenaId, BileNotifier, DataType, DirtyState, ParamId, PreBileTickSchedule, bile_column, cancel_range::CancelRange, setup::DirtiedTick};
 use bevy::prelude::*;
 
 /// Requester-local parameter ID, remapped per requester entity inside storage.
@@ -24,6 +24,10 @@ pub struct RequestArgs<DT: DataType> {
 }
 bile_column!(Requests<DT>, RequestArgs<DT>);
 
+pub fn notify_requests<DT: DataType>(items: Query<&Requests<DT>>, mut work: BileNotifier) {
+	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
+}
+
 /// Cancellation sent from a requester to storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CancelArgs {
@@ -31,6 +35,10 @@ pub struct CancelArgs {
 	pub range: CancelRange,
 }
 bile_column!(Cancels<DT>, CancelArgs);
+
+pub fn notify_cancels<DT: DataType>(items: Query<&Cancels<DT>>, mut work: BileNotifier) {
+	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
+}
 
 /// Invalidation sent from storage to a requester. Always applies to the current state tick.
 pub struct DirtyDataArgs<DT: DataType> {
@@ -56,3 +64,15 @@ pub struct FailArgs {
 	pub oldest: Option<DirtiedTick>,
 }
 bile_column!(Failed<DT>, FailArgs);
+
+pub struct RequesterApiPlugin<DT: DataType>(std::marker::PhantomData<fn() -> DT>);
+
+impl<DT: DataType> Default for RequesterApiPlugin<DT> {
+	fn default() -> Self { Self(std::marker::PhantomData) }
+}
+
+impl<DT: DataType> Plugin for RequesterApiPlugin<DT> {
+	fn build(&self, app: &mut App) {
+		app.add_systems(PreBileTickSchedule, (notify_requests::<DT>, notify_cancels::<DT>));
+	}
+}

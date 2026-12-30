@@ -329,7 +329,15 @@ impl AddComponentData for App {
 		let component = self.world_mut().register_component::<DT::Component>();
 		let want = self.world_mut().register_component::<Want<DT>>();
 		self.world_mut().get_resource_or_init::<ComponentDataRegistry>().wants_by_component.entry(component).or_default().push((want, unwant::<DT>));
-		bile_data::simple::configure::<DT>(self);
+		if !self.is_plugin_added::<fulfiller::FulfillerApiPlugin<DT>>() {
+			self.add_plugins(fulfiller::FulfillerApiPlugin::<DT>::default());
+		}
+		if !self.is_plugin_added::<requester::RequesterApiPlugin<DT>>() {
+			self.add_plugins(requester::RequesterApiPlugin::<DT>::default());
+		}
+		if !self.is_plugin_added::<diff::DiffApiPlugin<DT>>() {
+			self.add_plugins(diff::DiffApiPlugin::<DT>::default());
+		}
 		self.insert_resource(ComponentStorage::<DT> {
 			entity: Entity::PLACEHOLDER,
 			core: default(),
@@ -340,8 +348,6 @@ impl AddComponentData for App {
 		let entity = self.world().resource_entity::<ComponentStorage<DT>>().expect("It was just inserted");
 		self.world_mut().resource_mut::<ComponentStorage<DT>>().entity = entity;
 		self.add_message::<ComponentResolved>()
-			.init_resource::<CostRequests<DT>>()
-			.init_resource::<diff::CostRequests<DT>>()
 			.add_systems(
 				PropagateDirtySchedule,
 				dirty::<DT>.in_set(DataSet::<DT>::PropagateDirty).run_if(|dirties: Query<&fulfiller::Dirties<DT>>, failures: Query<&fulfiller::Failures<DT>>| {

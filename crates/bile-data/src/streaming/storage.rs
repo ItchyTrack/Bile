@@ -302,9 +302,13 @@ pub trait BileAddStreamingStorage {
 
 impl BileAddStreamingStorage for App {
 	fn add_streaming_storage<DT: DataType>(&mut self) -> &mut Self {
-		super::configure::<DT>(self);
+		if !self.is_plugin_added::<fulfiller::FulfillerApiPlugin<DT>>() {
+			self.add_plugins(fulfiller::FulfillerApiPlugin::<DT>::default());
+		}
+		if !self.is_plugin_added::<requester::RequesterApiPlugin<DT>>() {
+			self.add_plugins(requester::RequesterApiPlugin::<DT>::default());
+		}
 		self.init_resource::<Storage<DT>>()
-			.init_resource::<fulfiller::CostRequests<DT>>()
 			.add_systems(
 				CancelSchedule,
 				cancel::<DT>

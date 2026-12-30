@@ -19,10 +19,8 @@ use super::super::{
 	query::{NodeQuery, QueryMapper},
 };
 use crate::{
-	BileNotifier,
 	BileWork,
 	DataType,
-	DirtyNotifier,
 	DirtyState,
 	ParamId,
 	PropagateDirtySchedule,
@@ -425,7 +423,6 @@ impl<Q: NodeQuery> Default for SimplePropagateScratch<Q> {
 }
 
 fn propagate_dirty<DT, Q, Map, Func, Marker>(
-	mut work: DirtyNotifier,
 	mut params: ParamSet<(
 		Query<(Entity, &mut SimpleAsyncNode<DT, Q, Map, Func, Marker>)>,
 		Q::DirtyAccess,
@@ -503,7 +500,6 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 	}
 
 	if !to_mark_dirty.is_empty() {
-		work.notify();
 		let mut dirtier = params.p2();
 		for (entity, param_id) in to_mark_dirty.drain(..) {
 			dirtier.get_mut(entity).unwrap().push(simple_api::DirtyDataArgs { param_id, diff: None });
@@ -988,7 +984,6 @@ fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
 
 fn pass_outputs<DT, Q, Map, Func, Marker>(
 	mut nodes: Query<(&mut SimpleAsyncNode<DT, Q, Map, Func, Marker>, &mut simple_api::Passes<DT>)>, mut messages: Local<Vec<SimpleOutputMsg<DT>>>,
-	mut bile_work: BileNotifier,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -1022,7 +1017,6 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 							discard_simple_delivered::<Q>(entry_id, old_deps, &mut node.dep_tracker, &mut node.to_release);
 						}
 						output.push(simple_api::PassDataArgs { param_id: entry.param_id, dirty_state: run.dirty_state, data });
-						bile_work.notify();
 					} else {
 						Q::untrack_held(&run.deps, &entry_id, false, &mut node.dep_tracker);
 						node.to_release.push(run.deps);

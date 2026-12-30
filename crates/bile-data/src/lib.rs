@@ -38,6 +38,8 @@ pub use setup::{
 	DirtyWork,
 	Notifier,
 	PassDataSchedule,
+	PreBileTickSchedule,
+	PrePropagateDirtySchedule,
 	PropagateDirtySchedule,
 	RequestSchedule,
 	StateTick,

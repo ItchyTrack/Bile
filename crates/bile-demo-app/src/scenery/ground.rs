@@ -2,7 +2,6 @@ use std::{collections::{HashMap, HashSet}, sync::Arc};
 
 use bevy::prelude::*;
 use bile_data::{
-	BileNotifier,
 	DirtyState,
 	IdAllocator,
 	IdMap,
@@ -92,7 +91,7 @@ impl RockGround {
 	}
 }
 
-pub(super) fn cancel_ground(source: Single<(&mut ScenerySource, &mut simple_api::Cancels<Heightmap>)>, mut bile_work: BileNotifier) {
+pub(super) fn cancel_ground(source: Single<(&mut ScenerySource, &mut simple_api::Cancels<Heightmap>)>) {
 	let (mut source, mut output) = source.into_inner();
 	let used: HashSet<TileKey> = source.read_rocks().map(|(_, tile_key)| tile_key).collect();
 	let ScenerySource { ground: RockGround { ids, tiles, by_param, .. }, .. } = &mut *source;
@@ -101,23 +100,18 @@ pub(super) fn cancel_ground(source: Single<(&mut ScenerySource, &mut simple_api:
 		by_param.remove(tile.param_id);
 		ids.free(tile.param_id);
 		output.push(simple_api::CancelArgs { param_id: tile.param_id, range: CancelRange::ALL });
-		bile_work.notify();
 		false
 	});
 }
 
 /// Requests heights again that were dirtied or failed, if a waiting rock needs them.
-pub(super) fn restart_stale_ground(source: Single<(&mut ScenerySource, &mut simple_api::Requests<Heightmap>)>, mut bile_work: BileNotifier) {
+pub(super) fn restart_stale_ground(source: Single<(&mut ScenerySource, &mut simple_api::Requests<Heightmap>)>) {
 	let (mut source, mut requests) = source.into_inner();
 	let ScenerySource { ground, readers, waiting, .. } = &mut *source;
-	let before = requests.len();
 	for reader in waiting.iter().filter_map(|id| readers.get(id)) {
 		let SceneryNode::Rock { cell, index } = reader.node else { continue };
 		let Some(&allowed_tick) = reader.waiting.iter().max() else { continue };
 		ground.request(&mut requests, rock_tile(cell, index), allowed_tick);
-	}
-	if requests.len() != before {
-		bile_work.notify();
 	}
 }
 

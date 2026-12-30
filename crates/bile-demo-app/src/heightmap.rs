@@ -5,7 +5,6 @@ use bevy::{
 	tasks::{AsyncComputeTaskPool, Task, block_on},
 };
 use bile_data::{
-	BileNotifier,
 	DataType,
 	DirtyState,
 	IdMap,
@@ -188,9 +187,7 @@ fn cancel(mut source: Single<&mut HeightmapSource>, mut node: Single<&mut api::C
 
 fn handle(mut source: Single<&mut HeightmapSource>, mut node: Single<&mut api::Requests<Heightmap>>) { source.request(&mut node); }
 
-fn apply_diffs(
-	mut applier: Single<&mut diff_api::Requests<Heightmap>>, mut output: Single<&mut diff_api::Passes<Heightmap>>, mut bile_work: BileNotifier,
-) {
+fn apply_diffs(mut applier: Single<&mut diff_api::Requests<Heightmap>>, mut output: Single<&mut diff_api::Passes<Heightmap>>) {
 	for DiffApplyArgs { param_id, data: mut heights, diffs, last_applied_tick, .. } in applier.drain(..) {
 		let heights_mut = Arc::make_mut(&mut heights);
 		for (index, value) in heights_mut.values.iter_mut().enumerate() {
@@ -198,7 +195,6 @@ fn apply_diffs(
 			*value += diffs.iter().map(|raised| offset(raised, position)).sum::<f32>();
 		}
 		output.push(diff_api::StorageDiffPassDataArgs { param_id, last_applied_tick, data: heights });
-		bile_work.notify();
 	}
 }
 
@@ -210,7 +206,6 @@ fn footprint(tile_key: TileKey) -> Rect {
 
 fn apply_height_edits(
 	mut field: ResMut<HeightField>, source: Single<&mut HeightmapSource>, mut node: Single<&mut api::Dirties<Heightmap>>, tick: Res<StateTick>,
-	mut bile_work: BileNotifier,
 ) {
 	if field.edited.is_empty() { return; }
 	let edited = std::mem::take(&mut field.edited);
@@ -223,7 +218,6 @@ fn apply_height_edits(
 	for (_, _, dirty_state) in source.tasks.iter_mut().filter(|(tile_key, ..)| touched(tile_key)) {
 		*dirty_state = (*dirty_state).min(DirtyState::Dirty(tick));
 	}
-	let before = node.len();
 	node.extend(
 		source
 			.live
@@ -231,12 +225,9 @@ fn apply_height_edits(
 			.filter(|(tile_key, _)| touched(tile_key))
 			.map(|(_, &(param_id, ..))| DirtyDataArgs { param_id, diff: Some(raised.clone()) }),
 	);
-	if node.len() != before {
-		bile_work.notify();
-	}
 }
 
-fn finish_heightmaps(mut source: Single<&mut HeightmapSource>, mut node: Single<&mut api::Passes<Heightmap>>, mut bile_work: BileNotifier) {
+fn finish_heightmaps(mut source: Single<&mut HeightmapSource>, mut node: Single<&mut api::Passes<Heightmap>>) {
 	let finished: Vec<_> = source.tasks.extract_if(.., |(_, task, _)| task.is_finished()).collect();
 	if finished.is_empty() { return; }
 	let mut keys_states: SmallVec<[(TileKey, DirtyState); 8]> = SmallVec::with_capacity(finished.len());
@@ -246,7 +237,6 @@ fn finish_heightmaps(mut source: Single<&mut HeightmapSource>, mut node: Single<
 		};
 		node.push(PassDataArgs { param_id, dirty_state, data: Arc::new(block_on(task)) });
 		keys_states.push((tile_key, dirty_state));
-		bile_work.notify();
 	}
 	for (tile_key, dirty_state) in keys_states {
 		let Some((_, waiting, used)) = source.live.get_mut(&tile_key) else { continue; };

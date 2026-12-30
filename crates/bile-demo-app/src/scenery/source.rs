@@ -2,8 +2,6 @@ use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::*;
 use bile_data::{
-	BileNotifier,
-	DirtyNotifier,
 	DirtyState,
 	IdMap,
 	ParamId,
@@ -265,7 +263,6 @@ impl SceneryView<'_> {
 pub(super) fn dirty_lists(
 	mut source: Single<&mut ScenerySource>, mut ids: ResMut<SceneryIds>, mut allocator: ResMut<SceneNodeAllocator>,
 	mut dirtier: Single<&mut gather::ProducerDirties<SceneNodesData>, With<ScenerySource>>,
-	mut bile_work: BileNotifier,
 ) {
 	let ScenerySource { lost, lists, lists_changed, .. } = &mut **source;
 	if !std::mem::take(lists_changed) { return; }
@@ -283,25 +280,17 @@ pub(super) fn dirty_lists(
 	}
 	if diffs.is_empty() { return; }
 	dirtier.extend(diffs.into_iter().map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id, diff }));
-	bile_work.notify();
 }
 
-pub(super) fn dirty_rocks(
-	mut source: Single<&mut ScenerySource>, mut dirtier: Single<&mut simple_api::Dirties<SceneNodeData>, With<ScenerySource>>,
-	mut work: DirtyNotifier,
-) {
+pub(super) fn dirty_rocks(mut source: Single<&mut ScenerySource>, mut dirtier: Single<&mut simple_api::Dirties<SceneNodeData>, With<ScenerySource>>) {
 	if source.ground.dirtied.is_empty() {
 		return;
 	}
 	let ground_dirtied = std::mem::take(&mut source.ground.dirtied);
-	let before = dirtier.len();
 	dirtier.extend(source.read_rocks().filter(|(reader, _)| reader.used).filter_map(|(reader, tile_key)| {
 		ground_dirtied.get(&tile_key)?;
 		Some(simple_api::DirtyDataArgs { param_id: reader.param_id, diff: None })
 	}));
-	if dirtier.len() != before {
-		work.notify();
-	}
 }
 
 // ============================ Passing ============================
@@ -309,7 +298,6 @@ pub(super) fn dirty_rocks(
 pub(super) fn pass_lists(
 	mut source: Single<&mut ScenerySource>, mut passer: Single<&mut gather::ProducerPushes<SceneNodesData>, With<ScenerySource>>,
 	mut passer_ends: Single<&mut gather::ProducerFinishes<SceneNodesData>, With<ScenerySource>>,
-	mut bile_work: BileNotifier,
 ) {
 	let ScenerySource { lists, .. } = &mut **source;
 	for (_, NodesList { unanswered, listed, .. }) in lists.iter_mut() {
@@ -317,7 +305,6 @@ pub(super) fn pass_lists(
 		for stream_id in unanswered.drain(..) {
 			passer.extend(listed.iter().map(|&data| streaming_api::PushArgs { stream_id, dirty_state: DirtyState::UpToDate, data }));
 			passer_ends.push(stream_id);
-			bile_work.notify();
 		}
 	}
 }
@@ -326,7 +313,6 @@ pub(super) fn pass_children_lists(
 	mut source: Single<&mut ScenerySource>, mut ids: ResMut<SceneryIds>, mut allocator: ResMut<SceneNodeAllocator>,
 	mut passer: Single<&mut streaming_api::Pushes<SceneChildrenData>, With<ScenerySource>>,
 	mut passer_ends: Single<&mut streaming_api::Finishes<SceneChildrenData>, With<ScenerySource>>,
-	mut bile_work: BileNotifier,
 ) {
 	for (_, ChildrenList { node, unanswered, dirty_state, .. }) in source.children_lists.iter_mut() {
 		if unanswered.is_empty() { continue; }
@@ -334,7 +320,6 @@ pub(super) fn pass_children_lists(
 		for stream_id in unanswered.drain(..) {
 			passer.extend(children.iter().map(|&data| streaming_api::PushArgs { stream_id, dirty_state: *dirty_state, data }));
 			passer_ends.push(stream_id);
-			bile_work.notify();
 		}
 	}
 }
@@ -344,10 +329,8 @@ pub(super) fn pass_nodes(
 	mut ids: ResMut<SceneryIds>,
 	mut allocator: ResMut<SceneNodeAllocator>,
 	mut passer: Single<&mut simple_api::Passes<SceneNodeData>, With<ScenerySource>>,
-	mut bile_work: BileNotifier,
 ) {
 	let ScenerySource { ground, lost, readers, readers_by_param, waiting, .. } = &mut **source;
-	let before = passer.len();
 	waiting.retain(|id| {
 		let Some(reader) = readers.get_mut(id) else { return false };
 		let param_id = reader.param_id;
@@ -372,9 +355,6 @@ pub(super) fn pass_nodes(
 		}
 		is_waiting
 	});
-	if passer.len() != before {
-		bile_work.notify();
-	}
 }
 
 impl ScenerySource {
@@ -419,30 +399,17 @@ impl ScenerySource {
 			&mut simple_req::Requests<Heightmap>,
 		)>,
 		ids: Res<SceneryIds>,
-		mut bile_work: BileNotifier,
 	) {
 		for (mut source, mut children, mut nodes, mut heightmap_requests) in sources {
 			if !lists.is_empty() {
 				source.request_lists(&lists);
-				bile_work.notify();
-			}
-			if !children.is_empty() {
-				bile_work.notify();
 			}
 			source.request_children(&ids, &mut children);
-			let before_nodes = nodes.len();
-			let before_hm = heightmap_requests.len();
 			source.request_nodes(&ids, &mut heightmap_requests, &mut nodes);
-			if before_nodes != nodes.len() || before_hm != heightmap_requests.len() {
-				bile_work.notify();
-			}
 		}
 	}
 
-	fn transfer(
-		sources: Query<(&mut Self, &mut Take<SceneNodeData>, &mut simple_api::Failures<SceneNodeData>)>, ids: Res<SceneryIds>,
-		mut bile_work: BileNotifier,
-	) {
+	fn transfer(sources: Query<(&mut Self, &mut Take<SceneNodeData>, &mut simple_api::Failures<SceneNodeData>)>, ids: Res<SceneryIds>) {
 		for (mut source, mut changes, mut output) in sources {
 			let mut by_tick: std::collections::HashMap<DirtiedTick, Vec<SceneNodeId>> = default();
 			for (id, tick) in changes.entries.drain(..) {
@@ -452,7 +419,6 @@ impl ScenerySource {
 				let failed = source.lose_ownership(&ids, &lost, tick);
 				if !failed.is_empty() {
 					output.extend(failed.into_iter().map(|param_id| simple_api::FailArgs { param_id, oldest: Some(tick) }));
-					bile_work.notify();
 				}
 			}
 		}

@@ -170,7 +170,7 @@ pub(crate) fn update_wants(
 	}
 }
 
-fn cancel_lists(mut loaders: Query<(&mut LoaderRequests, &mut streaming_api::Cancels<SceneNodesData>)>, mut bile_work: BileNotifier) {
+fn cancel_lists(mut loaders: Query<(&mut LoaderRequests, &mut streaming_api::Cancels<SceneNodesData>)>) {
 	for (mut requests, mut output) in &mut loaders {
 		let LoaderRequests { used, next, ids, stream_ids, requested, by_param, .. } = &mut *requests;
 		requested.retain(|request, nodes| {
@@ -183,14 +183,13 @@ fn cancel_lists(mut loaders: Query<(&mut LoaderRequests, &mut streaming_api::Can
 					stream_ids.free(nodes.stream_id);
 				}
 				output.push(CancelArgs { param_id: nodes.param_id, range: CancelRange::ALL });
-				bile_work.notify();
 			}
 			is_wanted
 		});
 	}
 }
 
-fn request_lists(mut loaders: Query<(&mut LoaderRequests, &mut streaming_api::Requests<SceneNodesData>)>, mut bile_work: BileNotifier) {
+fn request_lists(mut loaders: Query<(&mut LoaderRequests, &mut streaming_api::Requests<SceneNodesData>)>) {
 	for (mut requests, mut column) in &mut loaders {
 		let LoaderRequests { used, next, ids, stream_ids, requested, by_param, .. } = &mut *requests;
 		let missing: FxHashSet<SceneNodeRequest> = used.iter().chain(&*next)
@@ -201,7 +200,6 @@ fn request_lists(mut loaders: Query<(&mut LoaderRequests, &mut streaming_api::Re
 			let param_id = ids.alloc();
 			let stream_id = stream_ids.alloc();
 			column.push(RequestArgs { stream_id, param_id, params: request, allowed_tick: DirtyState::UpToDate });
-			bile_work.notify();
 			by_param.insert(param_id, request);
 			let listed = requested.remove(&request).and_then(|nodes| nodes.listed);
 			requested.insert(request, RequestedNodes { param_id, stream_id, listed, incoming: FxHashSet::default(), streaming: true, stale: false });

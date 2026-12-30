@@ -1,15 +1,36 @@
 //! Gather fans each request out to every producer and finishes once all of them have finished.
 use super::{DataSet, fulfiller_api::*};
-use crate::{BileNotifier, CancelSchedule, DataType, DirtyNotifier, DirtyState, ParamId, PassDataSchedule, PropagateDirtySchedule, RequestSchedule, bile_column, bile_resource_column};
+use crate::{BileNotifier, CancelSchedule, DataType, DirtyNotifier, DirtyState, ParamId, PassDataSchedule, PreBileTickSchedule, PrePropagateDirtySchedule, PropagateDirtySchedule, RequestSchedule, bile_column, bile_resource_column};
 use bevy::prelude::*;
 use rustc_hash::FxHashMap;
 use small_map::FxSmallSet;
 use smallvec::SmallVec;
 
 bile_column!(ProducerPushes<DT>, PushArgs<DT>);
+pub fn notify_producer_pushes<DT: DataType>(items: Query<&ProducerPushes<DT>>, mut work: BileNotifier) {
+	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
+}
+
 bile_column!(ProducerFinishes<DT>, StreamId);
+pub fn notify_producer_finishes<DT: DataType>(items: Query<&ProducerFinishes<DT>>, mut work: BileNotifier) {
+	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
+}
+
 bile_column!(ProducerDirties<DT>, DirtyDataArgs<DT>);
+pub fn notify_producer_dirties<DT: DataType>(items: Query<&ProducerDirties<DT>>, mut work: BileNotifier) {
+	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
+}
+pub fn notify_producer_dirties_dirty<DT: DataType>(items: Query<&ProducerDirties<DT>>, mut work: DirtyNotifier) {
+	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
+}
+
 bile_column!(ProducerFailures<DT>, FailArgs);
+pub fn notify_producer_failures<DT: DataType>(items: Query<&ProducerFailures<DT>>, mut work: BileNotifier) {
+	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
+}
+pub fn notify_producer_failures_dirty<DT: DataType>(items: Query<&ProducerFailures<DT>>, mut work: DirtyNotifier) {
+	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
+}
 
 bile_resource_column!(GatherRequests<DT>, RequestArgs<DT>);
 bile_resource_column!(GatherCancels<DT>, CancelArgs);
@@ -71,14 +92,12 @@ pub fn distribute<DT: DataType>(
 pub fn collect<DT: DataType>(
 	gather: Single<(&mut Gather<DT>, &mut Pushes<DT>, &mut Finishes<DT>)>,
 	mut producers: Query<(Entity, &mut ProducerPushes<DT>, &mut ProducerFinishes<DT>)>,
-	mut bile_work: BileNotifier,
 ) {
 	let (mut gather, mut node, mut finishes) = gather.into_inner();
 	for (entity, mut producer, mut finished) in &mut producers {
 		for push in producer.drain(..) {
 			if gather.streams.get(&push.stream_id).is_some_and(|s| s.remaining.contains(&entity)) {
 				node.push(push);
-				bile_work.notify();
 			}
 		}
 		for id in finished.drain(..) {
@@ -93,7 +112,6 @@ pub fn collect<DT: DataType>(
 					gather.by_param.remove(&param_id);
 				}
 				finishes.push(id);
-				bile_work.notify();
 			}
 		}
 	}
@@ -130,19 +148,18 @@ pub fn cancel<DT: DataType>(
 
 /// Forward producer invalidations to streaming storage.
 pub fn dirty<DT: DataType>(
-	mut node: Single<&mut Dirties<DT>, With<Gather<DT>>>, mut producers: Query<&mut ProducerDirties<DT>>, mut work: DirtyNotifier,
+	mut node: Single<&mut Dirties<DT>, With<Gather<DT>>>, mut producers: Query<&mut ProducerDirties<DT>>,
 ) {
 	for mut producer in &mut producers {
 		if !producer.is_empty() {
 			node.append(&mut *producer);
-			work.notify();
 		}
 	}
 }
 
 /// Forward producer failures to streaming storage and drop affected active streams.
 pub fn fail<DT: DataType>(
-	gather: Single<(&mut Gather<DT>, &mut Failures<DT>)>, mut producers: Query<(Entity, &mut ProducerFailures<DT>)>, mut work: DirtyNotifier,
+	gather: Single<(&mut Gather<DT>, &mut Failures<DT>)>, mut producers: Query<(Entity, &mut ProducerFailures<DT>)>,
 ) {
 	let (mut gather, mut node) = gather.into_inner();
 	let gather = &mut *gather;
@@ -166,7 +183,6 @@ pub fn fail<DT: DataType>(
 			}
 			if failed {
 				node.push(args);
-				work.notify();
 			}
 		}
 	}
@@ -193,6 +209,22 @@ impl BileRegisterGather for App {
 			Finishes::<DT>::default(),
 		));
 		self.add_systems(
+			PreBileTickSchedule,
+			(
+				notify_producer_pushes::<DT>,
+				notify_producer_finishes::<DT>,
+				notify_producer_dirties::<DT>,
+				notify_producer_failures::<DT>,
+			),
+		)
+		.add_systems(
+			PrePropagateDirtySchedule,
+			(
+				notify_producer_dirties_dirty::<DT>,
+				notify_producer_failures_dirty::<DT>,
+			),
+		)
+		.add_systems(
 			RequestSchedule,
 			(
 				cost::<DT>.in_set(DataSet::<DT>::ReturnCosts).run_if(CostRequests::<DT>::pending),

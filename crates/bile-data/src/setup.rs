@@ -131,6 +131,10 @@ pub struct BileDataSchedule;
 /// Each stage has its own schedule. The API for a data type orders its
 /// storage and nodes within that schedule, independently of other types.
 #[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PreBileTickSchedule;
+#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PrePropagateDirtySchedule;
+#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PropagateDirtySchedule;
 #[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CancelSchedule;
@@ -216,10 +220,12 @@ impl WorkFlag for DirtyWork {
 
 pub fn run(world: &mut World) {
 	for _ in 0..4 {
+		world.run_schedule(PreBileTickSchedule);
 		if !world.resource::<BileWork>().take() {
 			break;
 		}
 		loop {
+			world.run_schedule(PrePropagateDirtySchedule);
 			if !world.resource::<DirtyWork>().0.swap(false, Ordering::Relaxed) {
 				break;
 			}
@@ -240,6 +246,8 @@ impl Plugin for BileDataDefaultPlugin {
 		app.init_resource::<StateTick>()
 			.init_resource::<BileWork>()
 			.init_resource::<DirtyWork>()
+			.init_schedule(PreBileTickSchedule)
+			.init_schedule(PrePropagateDirtySchedule)
 			.init_schedule(PropagateDirtySchedule)
 			.init_schedule(CancelSchedule)
 			.init_schedule(RequestSchedule)

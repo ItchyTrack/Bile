@@ -21,7 +21,6 @@ use super::super::{
 use crate::{
 	BileWork,
 	DataType,
-	DirtyNotifier,
 	DirtyState,
 	ParamId,
 	PropagateDirtySchedule,
@@ -1077,8 +1076,6 @@ pub(crate) fn stream_poll_node<DT, Q, Map, Func>(
 	Func: Send + Sync + 'static,
 {
 	let StreamPollScratch { messages } = scratch;
-	let initial_pushes = pushes.len();
-	let initial_finishes = finishes.len();
 	finishes.append(&mut core.pending_finishes);
 	messages.clear();
 	{
@@ -1120,9 +1117,6 @@ pub(crate) fn stream_poll_node<DT, Q, Map, Func>(
 				}
 			}
 		}
-	}
-	if pushes.len() != initial_pushes || finishes.len() != initial_finishes {
-		core.bile_work.notify();
 	}
 }
 
@@ -1178,7 +1172,6 @@ where
 }
 
 fn propagate_dirty<DT, Q, Map, Func, Marker>(
-	mut work: DirtyNotifier,
 	mut params: ParamSet<(
 		Query<(Entity, &mut StreamAsyncNode<DT, Q, Map, Func, Marker>)>,
 		Q::DirtyAccess,
@@ -1198,7 +1191,6 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 		|node| &node.core,
 		|node| &mut node.core,
 		|dirtier, entries| {
-			work.notify();
 			for &(entity, param_id) in entries {
 				dirtier.get_mut(entity).unwrap().push(streaming_api::DirtyDataArgs { param_id, diff: None });
 			}

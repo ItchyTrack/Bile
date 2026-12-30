@@ -26,7 +26,6 @@ use super::{
 use crate::{
 	BileWork,
 	DataType,
-	DirtyNotifier,
 	PropagateDirtySchedule,
 	RequestSchedule,
 	async_compute::{Propagate, SlotActivity},
@@ -73,7 +72,6 @@ where
 }
 
 fn propagate_dirty<DT, Q, Map, Func, Marker>(
-	mut work: DirtyNotifier,
 	mut params: ParamSet<(
 		Query<(Entity, &mut GatherAsyncNode<DT, Q, Map, Func, Marker>)>,
 		Q::DirtyAccess,
@@ -93,7 +91,6 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 		|node| &node.core,
 		|node| &mut node.core,
 		|dirtier, entries| {
-			work.notify();
 			for &(entity, param_id) in entries {
 				dirtier.get_mut(entity).unwrap().push(streaming_api::DirtyDataArgs { param_id, diff: None });
 			}
