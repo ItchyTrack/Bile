@@ -68,8 +68,6 @@ pub fn register_scene_source<C: Component, Cost, Cancel, Handle, Transfer>(
 		.add_systems(
 			bile_data::CancelSchedule,
 			cancel
-				.after(simple::DataSet::<SceneNodeData>::Cancel)
-				.after(streaming::DataSet::<SceneChildrenData>::Cancel)
 				.after(streaming::gather::cancel::<SceneNodesData>)
 				.run_if(has_cancels::<C>),
 		)
@@ -82,8 +80,6 @@ pub fn register_scene_source<C: Component, Cost, Cancel, Handle, Transfer>(
 					},
 				),
 				handle
-					.after(simple::DataSet::<SceneNodeData>::RequestData)
-					.after(streaming::DataSet::<SceneChildrenData>::RequestData)
 					.after(streaming::gather::distribute::<SceneNodesData>)
 					.run_if(has_input::<C>),
 			),

@@ -1,6 +1,7 @@
 use crate::{SceneCosts, register_scene_source};
 use bevy::prelude::*;
 use bile_data::{
+	BileNotifier,
 	DirtyState,
 	ParamId,
 	StateTick,
@@ -147,6 +148,7 @@ impl SceneStore {
 pub(super) fn update_lists(
 	store: Single<(&mut SceneStore, &mut ForeignNodes, &mut ForeignChildren)>, scene: SceneNodes,
 	mut dirtier: Single<&mut gather::ProducerDirties<SceneNodesData>, With<SceneStore>>,
+	mut bile_work: BileNotifier,
 ) {
 	let (mut store, mut foreign, mut children) = store.into_inner();
 	let requests_changed = std::mem::take(&mut store.requests_changed);
@@ -193,10 +195,12 @@ pub(super) fn update_lists(
 	(foreign.wanted, children.wanted) = (needed.nodes, needed.children);
 	if diffs.is_empty() { return; }
 	dirtier.extend(diffs.into_iter().map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id, diff }));
+	bile_work.notify();
 }
 
 pub(super) fn update_children_lists(
 	mut store: Single<&mut SceneStore>, scene: SceneNodes, mut dirtier: Single<&mut streaming_api::Dirties<SceneChildrenData>, With<SceneStore>>,
+	mut bile_work: BileNotifier,
 ) {
 	if !store.changed || store.children_lists.is_empty() {
 		return;
@@ -217,14 +221,21 @@ pub(super) fn update_children_lists(
 	store.children_lists = lists;
 	if diffs.is_empty() { return; }
 	dirtier.extend(diffs.into_iter().map(|(param_id, diff)| streaming_api::DirtyDataArgs { param_id, diff: Some(diff) }));
+	bile_work.notify();
 }
 
-pub(super) fn dirty_nodes(mut store: Single<&mut SceneStore>, mut dirtier: Single<&mut simple_api::Dirties<SceneNodeData>, With<SceneStore>>) {
+pub(super) fn dirty_nodes(
+	mut store: Single<&mut SceneStore>, mut dirtier: Single<&mut simple_api::Dirties<SceneNodeData>, With<SceneStore>>,
+	mut bile_work: BileNotifier,
+) {
 	store.changed = false;
 	if store.diffs.is_empty() { return; }
 	let diffs = std::mem::take(&mut store.diffs);
-	dirtier
-		.extend(diffs.iter().filter_map(|(id, diff)| Some(simple_api::DirtyDataArgs { param_id: store.readers.get(id)?.param_id, diff: *diff })));
+	let before = dirtier.len();
+	dirtier.extend(diffs.iter().filter_map(|(id, diff)| Some(simple_api::DirtyDataArgs { param_id: store.readers.get(id)?.param_id, diff: *diff })));
+	if dirtier.len() != before {
+		bile_work.notify();
+	}
 }
 
 // ============================ Passing ============================
@@ -232,6 +243,7 @@ pub(super) fn dirty_nodes(mut store: Single<&mut SceneStore>, mut dirtier: Singl
 pub(super) fn pass_lists(
 	mut store: Single<&mut SceneStore>, mut passer: Single<&mut gather::ProducerPushes<SceneNodesData>, With<SceneStore>>,
 	mut passer_ends: Single<&mut gather::ProducerFinishes<SceneNodesData>, With<SceneStore>>,
+	mut bile_work: BileNotifier,
 ) {
 	let store = &mut **store;
 	for (_, NodesList { unanswered, listed, lost, .. }) in store.lists.iter_mut() {
@@ -241,6 +253,7 @@ pub(super) fn pass_lists(
 			passer.extend(lost.map(|(data, dirty_state)| streaming_api::PushArgs { stream_id, dirty_state, data }));
 			passer.extend(listed.keys().map(|&data| streaming_api::PushArgs { stream_id, dirty_state: DirtyState::UpToDate, data }));
 			passer_ends.push(stream_id);
+			bile_work.notify();
 		}
 	}
 }
@@ -248,19 +261,25 @@ pub(super) fn pass_lists(
 pub(super) fn pass_children_lists(
 	mut store: Single<&mut SceneStore>, mut passer: Single<&mut streaming_api::Pushes<SceneChildrenData>, With<SceneStore>>,
 	mut passer_ends: Single<&mut streaming_api::Finishes<SceneChildrenData>, With<SceneStore>>,
+	mut bile_work: BileNotifier,
 ) {
 	for (_, ChildrenList { unanswered, listed, dirty_state, .. }) in store.children_lists.iter_mut() {
 		for stream_id in unanswered.drain(..) {
 			passer.extend(listed.iter().map(|&data| streaming_api::PushArgs { stream_id, dirty_state: *dirty_state, data }));
 			passer_ends.push(stream_id);
+			bile_work.notify();
 		}
 	}
 }
 
-pub(super) fn pass_nodes(mut store: Single<&mut SceneStore>, mut passer: Single<&mut simple_api::Passes<SceneNodeData>, With<SceneStore>>) {
+pub(super) fn pass_nodes(
+	mut store: Single<&mut SceneStore>, mut passer: Single<&mut simple_api::Passes<SceneNodeData>, With<SceneStore>>,
+	mut bile_work: BileNotifier,
+) {
 	let store = &mut **store;
 	let SceneStore { waiting, awaited, lost, handoff, .. } = &mut *store;
 	handoff.clear();
+	let before = passer.len();
 	passer.extend(
 		lost.extract_if(.., |node| node.awaited.is_none()).map(|LostNode { param_id, entry, dirty_state, .. }| simple_api::PassDataArgs {
 			param_id,
@@ -275,6 +294,9 @@ pub(super) fn pass_nodes(mut store: Single<&mut SceneStore>, mut passer: Single<
 		reader.waiting.clear();
 		reader.used = true;
 		passer.push(simple_api::PassDataArgs { param_id: reader.param_id, dirty_state: DirtyState::UpToDate, data });
+	}
+	if passer.len() != before {
+		bile_work.notify();
 	}
 }
 
@@ -323,6 +345,7 @@ impl SceneStore {
 	fn transfer(
 		sources: Query<(&mut Self, &mut Take<SceneNodeData>, &mut simple_api::Failures<SceneNodeData>)>,
 		mut allocator: ResMut<crate::SceneNodeAllocator>,
+		mut bile_work: BileNotifier,
 	) {
 		for (mut source, mut changes, mut output) in sources {
 			let mut by_tick: rustc_hash::FxHashMap<bile_data::setup::DirtiedTick, Vec<SceneNodeId>> = default();
@@ -331,7 +354,10 @@ impl SceneStore {
 			}
 			for (tick, lost) in by_tick {
 				let failed = source.lose_ownership(&mut allocator, &lost, tick);
-				output.extend(failed.into_iter().map(|param_id| simple_api::FailArgs { param_id, oldest: Some(tick) }));
+				if !failed.is_empty() {
+					output.extend(failed.into_iter().map(|param_id| simple_api::FailArgs { param_id, oldest: Some(tick) }));
+					bile_work.notify();
+				}
 			}
 		}
 	}

@@ -1,9 +1,21 @@
 use std::{
 	hash::Hash,
-	sync::atomic::{AtomicBool, Ordering},
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
 };
 
-use bevy::{app::MainScheduleOrder, ecs::schedule::ScheduleLabel, prelude::*};
+use bevy::{
+	app::MainScheduleOrder,
+	ecs::{
+		change_detection::Tick,
+		schedule::ScheduleLabel,
+		system::{SystemAccess, SystemMeta, SystemParam, SystemParamValidationError},
+		world::unsafe_world_cell::UnsafeWorldCell,
+	},
+	prelude::*,
+};
 
 /// The [`Resource`] responsible for storing which tick Bile is currently at.
 ///
@@ -127,12 +139,79 @@ pub struct RequestSchedule;
 #[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PassDataSchedule;
 
+/// Resource flag coalesced by [`Notifier`].
+pub trait WorkFlag: Resource {
+	fn set(&self);
+}
+
+/// [`SystemParam`] that coalesces [`WorkFlag::set`] calls for the duration of a system run.
+pub struct Notifier<'w, R: WorkFlag> {
+	work: Res<'w, R>,
+	dirty: bool,
+}
+
+impl<R: WorkFlag> Notifier<'_, R> {
+	/// Marks the flag to be set when this system finishes.
+	pub fn notify(&mut self) { self.dirty = true; }
+}
+
+impl<R: WorkFlag> Drop for Notifier<'_, R> {
+	fn drop(&mut self) {
+		if self.dirty {
+			self.work.set();
+		}
+	}
+}
+
+// SAFETY: Delegates state, access, and validation directly to `Res<'static, R>`.
+unsafe impl<R: WorkFlag> SystemParam for Notifier<'_, R> {
+	type State = <Res<'static, R> as SystemParam>::State;
+	type Item<'w, 's> = Notifier<'w, R>;
+
+	fn init_state(world: &mut World) -> Self::State {
+		<Res<'static, R> as SystemParam>::init_state(world)
+	}
+
+	fn init_access(state: &Self::State, system_meta: &mut SystemMeta, system_access: &mut SystemAccess, world: &mut World) {
+		<Res<'static, R> as SystemParam>::init_access(state, system_meta, system_access, world);
+	}
+
+	unsafe fn get_param<'w, 's>(
+		state: &'s mut Self::State, system_meta: &SystemMeta, world: UnsafeWorldCell<'w>, change_tick: Tick,
+	) -> Result<Self::Item<'w, 's>, SystemParamValidationError> {
+		// SAFETY: Upheld by caller and identical to `Res<R>::get_param`.
+		let work = unsafe { <Res<'static, R> as SystemParam>::get_param(state, system_meta, world, change_tick) }?;
+		Ok(Notifier { work, dirty: false })
+	}
+}
+
+pub type BileNotifier<'w> = Notifier<'w, BileWork>;
+pub type DirtyNotifier<'w> = Notifier<'w, DirtyWork>;
+
+#[derive(Resource, Clone, Default)]
+pub struct BileWork(Arc<AtomicBool>);
+
+impl BileWork {
+	/// Signals that Bile has work to process.
+	pub fn notify(&self) { self.0.store(true, Ordering::Relaxed); }
+
+	fn take(&self) -> bool { self.0.swap(false, Ordering::Relaxed) }
+}
+
+impl WorkFlag for BileWork {
+	fn set(&self) { self.notify(); }
+}
+
 #[derive(Resource, Default)]
 pub struct DirtyWork(AtomicBool);
 
 impl DirtyWork {
 	/// A receiver can forward a notification after downstream storage has already run.
 	pub fn propagate_again(&self) { self.0.store(true, Ordering::Relaxed); }
+}
+
+impl WorkFlag for DirtyWork {
+	fn set(&self) { self.propagate_again(); }
 }
 
 fn propagate_dirty(world: &mut World) {
@@ -150,11 +229,16 @@ fn request(world: &mut World) { world.run_schedule(RequestSchedule); }
 fn pass_data(world: &mut World) { world.run_schedule(PassDataSchedule); }
 
 pub fn run(world: &mut World) {
-	propagate_dirty(world);
-	cancel(world);
-	request(world);
-	pass_data(world);
-	world.get_resource_mut::<StateTick>().unwrap().current_tick += 1;
+	for _ in 0..4 {
+		if !world.resource::<BileWork>().take() {
+			break;
+		}
+		propagate_dirty(world);
+		cancel(world);
+		request(world);
+		pass_data(world);
+		world.get_resource_mut::<StateTick>().unwrap().current_tick += 1;
+	}
 }
 
 pub struct BileDataDefaultPlugin;
@@ -162,6 +246,7 @@ pub struct BileDataDefaultPlugin;
 impl Plugin for BileDataDefaultPlugin {
 	fn build(&self, app: &mut App) {
 		app.init_resource::<StateTick>()
+			.init_resource::<BileWork>()
 			.init_resource::<DirtyWork>()
 			.init_schedule(PropagateDirtySchedule)
 			.init_schedule(CancelSchedule)

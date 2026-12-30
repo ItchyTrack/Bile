@@ -1,5 +1,6 @@
 use bevy::prelude::*;
 use bile_data::{
+	BileNotifier,
 	DirtyState,
 	ParamId,
 	StateTick,
@@ -30,6 +31,7 @@ pub(super) fn take_nodes(
 	mut takes: Query<(Entity, &mut Take<SceneNodeData>)>,
 	tick: Res<StateTick>,
 	streams: Res<bile_data::streaming::storage::Storage<crate::SceneChildrenData>>,
+	mut bile_work: BileNotifier,
 ) {
 	let (store_entity, mut store, foreign, children) = store.into_inner();
 	if store.missing.is_empty() { return; }
@@ -62,6 +64,7 @@ pub(super) fn take_nodes(
 				column.entries.extend(taken.iter().map(|&id| (id, dirtied_tick)));
 			}
 		}
+		bile_work.notify();
 	}
 }
 

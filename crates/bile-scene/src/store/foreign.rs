@@ -1,6 +1,6 @@
 use bevy::prelude::*;
 use bile_data::{
-	DirtyState, IdAllocator, IdMap, StateTick, cancel_range::CancelRange,
+	BileNotifier, DirtyState, IdAllocator, IdMap, StateTick, cancel_range::CancelRange,
 	simple::requester_api::{CancelArgs, Cancels, DirtyDataArgs, FailArgs, PassDataArgs, RequestArgs, RequesterParamId, Requests},
 	streaming::requester_api::{self as streaming_api, RequesterStreamId},
 };
@@ -69,18 +69,22 @@ impl ForeignNodes {
 	}
 }
 
-pub(super) fn cancel_foreign_nodes(store: Single<(&mut ForeignNodes, &mut Cancels<SceneNodeData>)>) {
+pub(super) fn cancel_foreign_nodes(
+	store: Single<(&mut ForeignNodes, &mut Cancels<SceneNodeData>)>, mut bile_work: BileNotifier,
+) {
 	let (mut foreign, mut output) = store.into_inner();
 	let ForeignNodes { wanted, ids, requested, by_param, .. } = &mut *foreign;
 	for (_, node) in requested.extract_if(|id, _| !wanted.contains(id)) {
 		by_param.remove(node.param_id);
 		ids.free(node.param_id);
 		output.push(CancelArgs { param_id: node.param_id, range: CancelRange::ALL });
+		bile_work.notify();
 	}
 }
 
 pub(super) fn request_foreign_nodes(
 	store: Single<(&super::SceneStore, &mut ForeignNodes, &mut Requests<SceneNodeData>)>, tick: Res<StateTick>,
+	mut bile_work: BileNotifier,
 ) {
 	let (store, mut foreign, mut requests) = store.into_inner();
 	let ForeignNodes { wanted, ids, requested, by_param, .. } = &mut *foreign;
@@ -102,6 +106,7 @@ pub(super) fn request_foreign_nodes(
 		node.waiting = true;
 		node.stale = false;
 		requests.push(RequestArgs { param_id: node.param_id, params: id, allowed_tick });
+		bile_work.notify();
 	}
 }
 
@@ -176,7 +181,9 @@ impl ForeignChildren {
 	}
 }
 
-pub(super) fn cancel_foreign_children(store: Single<(&mut ForeignChildren, &mut streaming_api::Cancels<SceneChildrenData>)>) {
+pub(super) fn cancel_foreign_children(
+	store: Single<(&mut ForeignChildren, &mut streaming_api::Cancels<SceneChildrenData>)>, mut bile_work: BileNotifier,
+) {
 	let (mut foreign, mut output) = store.into_inner();
 	let ForeignChildren { wanted, ids, stream_ids, requested, by_param, .. } = &mut *foreign;
 	requested.retain(|id, node| {
@@ -189,12 +196,15 @@ pub(super) fn cancel_foreign_children(store: Single<(&mut ForeignChildren, &mut 
 				stream_ids.free(node.stream_id);
 			}
 			output.push(streaming_api::CancelArgs { param_id: node.param_id, range: CancelRange::ALL });
+			bile_work.notify();
 		}
 		is_wanted
 	});
 }
 
-pub(super) fn request_foreign_children(store: Single<(&mut ForeignChildren, &mut streaming_api::Requests<SceneChildrenData>)>) {
+pub(super) fn request_foreign_children(
+	store: Single<(&mut ForeignChildren, &mut streaming_api::Requests<SceneChildrenData>)>, mut bile_work: BileNotifier,
+) {
 	let (mut foreign, mut requests) = store.into_inner();
 	let ForeignChildren { wanted, ids, stream_ids, requested, by_param, .. } = &mut *foreign;
 	let missing: Vec<SceneNodeId> = wanted.iter().copied().filter(|id| requested.get(id).is_none_or(|node| node.stale && !node.streaming)).collect();
@@ -207,4 +217,5 @@ pub(super) fn request_foreign_children(store: Single<(&mut ForeignChildren, &mut
 		let children = requested.remove(&id).and_then(|node| node.children);
 		requested.insert(id, RequestedChildren { param_id, stream_id, children, incoming: Vec::new(), streaming: true, stale: false });
 	}
+	bile_work.notify();
 }

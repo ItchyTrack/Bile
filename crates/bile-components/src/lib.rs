@@ -4,6 +4,7 @@ use bevy::{
 };
 use bile_data::{
 	BileDataSchedule,
+	BileNotifier,
 	CancelSchedule,
 	DataType,
 	DirtyState,
@@ -152,28 +153,41 @@ fn read<DT: ComponentData>(holders: &Holders, components: &Query<&DT::Component>
 	components.get(entity).ok().cloned()
 }
 
-fn dirty<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: DirtyIo<DT>, components: Query<&DT::Component>) {
+fn dirty<DT: ComponentData>(
+	mut storage: ResMut<ComponentStorage<DT>>, mut io: DirtyIo<DT>, components: Query<&DT::Component>,
+) {
 	let ComponentStorage { entity, core, moved, unsatisfied, .. } = &mut *storage;
+	let mut queued = false;
 	core.receive_dirty(&mut io, |h| read::<DT>(h, &components), None, |event| {
 		match event {
 			DirtyEvent::Changed(id) => {
 				moved.insert(id);
 				unsatisfied.insert(id);
+				queued = true;
 			}
 			DirtyEvent::Failed(requester, id) if requester == *entity => {
 				unsatisfied.insert(id);
+				queued = true;
 			}
 			_ => {}
 		}
 	});
+	if queued {
+		io.bile_work.notify();
+	}
 }
 
 fn passes<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: PassIo<DT>) {
 	let storage = &mut *storage;
+	let mut queued = false;
 	storage.core.receive_passes(&mut io, |id| {
 		storage.moved.insert(id);
 		storage.unsatisfied.insert(id);
+		queued = true;
 	});
+	if queued {
+		io.bile_work.notify();
+	}
 }
 
 fn cancels<DT: ComponentData>(
@@ -215,7 +229,9 @@ fn request_wanted<DT: ComponentData>(
 }
 
 // Right away, so a want that moves to another entity in the same frame keeps the data
-fn want_inserted<DT: ComponentData>(insert: On<Insert<Want<DT>>>, wants: Query<&Want<DT>>, mut storage: ResMut<ComponentStorage<DT>>) {
+fn want_inserted<DT: ComponentData>(
+	insert: On<Insert<Want<DT>>>, wants: Query<&Want<DT>>, mut storage: ResMut<ComponentStorage<DT>>, mut bile_work: BileNotifier,
+) {
 	let params = &wants.get(insert.entity).expect("It was just inserted").params;
 	let storage = &mut *storage;
 	let (param_id, _) = storage.core.params.allocate(params);
@@ -224,10 +240,12 @@ fn want_inserted<DT: ComponentData>(insert: On<Insert<Want<DT>>>, wants: Query<&
 	entry.pinned = true;
 	storage.moved.insert(param_id);
 	storage.unsatisfied.insert(param_id);
+	bile_work.notify();
 }
 
 fn want_discarded<DT: ComponentData>(
 	discard: On<Discard<Want<DT>>>, wants: Query<(&Want<DT>, Option<&DT::Component>)>, mut storage: ResMut<ComponentStorage<DT>>,
+	mut bile_work: BileNotifier,
 ) {
 	let (want, component) = wants.get(discard.entity).expect("The old Want is still present during Discard");
 	let storage = &mut *storage;
@@ -249,6 +267,7 @@ fn want_discarded<DT: ComponentData>(
 	}
 	if !entry.pinned {
 		storage.released.insert(param_id);
+		bile_work.notify();
 	}
 }
 
@@ -333,7 +352,6 @@ impl AddComponentData for App {
 				CancelSchedule,
 				(
 					cancel_unwanted::<DT>
-						.before(DataSet::<DT>::Cancel)
 						.run_if(|storage: Res<ComponentStorage<DT>>| !storage.released.is_empty()),
 					cancels::<DT>
 						.in_set(DataSet::<DT>::Cancel)
@@ -344,7 +362,6 @@ impl AddComponentData for App {
 				RequestSchedule,
 				(
 					request_wanted::<DT>
-						.before(DataSet::<DT>::RequestCosts)
 						.run_if(|storage: Res<ComponentStorage<DT>>| !storage.unsatisfied.is_empty()),
 					requests::<DT>
 						.in_set(DataSet::<DT>::RequestCosts)

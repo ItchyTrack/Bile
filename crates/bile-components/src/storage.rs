@@ -1,9 +1,10 @@
 //! Storage for values that move between Bevy entities and the cache.
 use bevy::{ecs::system::SystemParam, prelude::*};
 use bile_data::{
+	BileNotifier,
 	DataType,
+	DirtyNotifier,
 	DirtyState,
-	DirtyWork,
 	IdMap,
 	ParamId,
 	ParamIdAllocator,
@@ -107,6 +108,7 @@ impl<DT: DataType, E: Send + Sync + 'static> Default for Storage<DT, E> {
 #[derive(SystemParam)]
 pub struct CancelIo<'w, 's, DT: DataType> {
 	fulfillers: Query<'w, 's, &'static mut fulfiller::Cancels<DT>>,
+	bile_work: BileNotifier<'w>,
 }
 
 #[derive(SystemParam)]
@@ -121,6 +123,7 @@ pub struct PassIo<'w, 's, DT: DataType> {
 	replies: Query<'w, 's, &'static mut requester::Passed<DT>>,
 	fulfillers: Query<'w, 's, (Entity, &'static mut fulfiller::Passes<DT>)>,
 	appliers: Query<'w, 's, (Entity, &'static mut diff::Passes<DT>)>,
+	pub bile_work: BileNotifier<'w>,
 }
 
 #[derive(SystemParam)]
@@ -131,6 +134,7 @@ pub struct DispatchIo<'w, 's, DT: DataType> {
 	diff_requests: Query<'w, 's, &'static mut diff::Requests<DT>>,
 	costs: ResMut<'w, fulfiller::CostRequests<DT>>,
 	diff_costs: ResMut<'w, diff::CostRequests<DT>>,
+	bile_work: BileNotifier<'w>,
 }
 
 #[derive(SystemParam)]
@@ -140,7 +144,8 @@ pub struct DirtyIo<'w, 's, DT: DataType> {
 	dirties: Query<'w, 's, &'static mut fulfiller::Dirties<DT>>,
 	failures: Query<'w, 's, (Entity, &'static mut fulfiller::Failures<DT>)>,
 	tick: Res<'w, StateTick>,
-	work: Res<'w, DirtyWork>,
+	work: DirtyNotifier<'w>,
+	pub bile_work: BileNotifier<'w>,
 }
 
 impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
@@ -203,6 +208,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 		let send = |entity, range, io: &mut CancelIo<DT>| {
 			if let Ok(mut inbox) = io.fulfillers.get_mut(entity) {
 				inbox.push(fulfiller::CancelArgs { param_id, range });
+				io.bile_work.notify();
 			}
 		};
 		if entry.requesters.is_empty() {
@@ -313,6 +319,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 					&& let Ok(mut replies) = io.replies.get_mut(entity)
 				{
 					replies.push(requester::PassDataArgs { param_id, dirty_state: stored.dirty_state, data: stored.data.as_ref().unwrap().clone() });
+					io.bile_work.notify();
 				}
 				true
 			});
@@ -326,7 +333,6 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 		mut notify: impl FnMut(DirtyEvent),
 	) {
 		let dirtied_tick = io.tick.dirtied_tick();
-		let mut notified = false;
 		for mut output in &mut io.dirties {
 			for fulfiller::DirtyDataArgs { param_id: id, mut diff } in output.drain(..) {
 				let Some(entry) = self.entries.get_mut(id) else { continue };
@@ -347,7 +353,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 					if let Ok(mut replies) = io.replies.get_mut(entity) {
 						let diff = if readers.peek().is_none() { diff.take() } else { diff.clone() };
 						replies.push(requester::DirtyDataArgs { param_id, diff });
-						notified = true;
+						io.work.notify();
 					}
 				}
 			}
@@ -374,7 +380,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 							&& let Ok(mut replies) = io.replies.get_mut(entity)
 						{
 							replies.push(requester::DirtyDataArgs { param_id, diff: None });
-							notified = true;
+							io.work.notify();
 						}
 					}
 				}
@@ -405,15 +411,13 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 							&& let Ok(mut out) = io.failed_replies.get_mut(entity)
 						{
 							out.push(requester::FailArgs { param_id, oldest });
+							io.bile_work.notify();
 						}
 						notify(DirtyEvent::Failed(entity, id));
 					}
 					!interest.waiting.is_empty() || !interest.used.is_empty()
 				});
 			}
-		}
-		if notified {
-			io.work.propagate_again();
 		}
 	}
 
@@ -448,6 +452,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 				let data = entry.data(&read).expect("diff candidate has a base");
 				let request = self.diffs.start(entity, candidate, data);
 				io.diff_requests.get_mut(entity).unwrap().push(request);
+				io.bile_work.notify();
 			} else if let Some((_, entity)) = regular {
 				if let Some(ticks) = entry.fulfillers.get_mut(&entity) {
 					if let Err(pos) = ticks.binary_search(&tick) {
@@ -457,6 +462,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 					entry.fulfillers.insert(entity, smallvec::smallvec![tick]);
 				}
 				io.requests.get_mut(entity).unwrap().push(arg);
+				io.bile_work.notify();
 			} else {
 				panic!("No fulfiller of {} can fulfill the request", std::any::type_name::<DT>());
 			}

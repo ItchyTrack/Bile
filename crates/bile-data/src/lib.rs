@@ -6,8 +6,9 @@
 //!
 //! Each API orders its storage and node systems per data type. For example,
 //! [`simple::DataSet`] orders cost collection, bidding and dispatch.
-//! Only [`PropagateDirtySchedule`] repeats. Cancellation, requests and delivery
-//! run once, then [`StateTick`] advances. See [`simple::requester_api`],
+//! [`BileDataSchedule`] runs only while [`BileWork`] is set (up to 4 iterations),
+//! advancing [`StateTick`] after each iteration. Within each iteration,
+//! [`PropagateDirtySchedule`] loops while [`DirtyWork`] is set. See [`simple::requester_api`],
 //! [`simple::fulfiller_api`], [`streaming::requester_api`], and [`streaming::fulfiller_api`].
 
 pub mod async_compute;
@@ -28,14 +29,19 @@ pub use id::{ArenaId, IdAllocator, IdMap};
 pub use params::{ParamId, ParamIdAllocator};
 pub use setup::{
 	BileDataSchedule,
+	BileNotifier,
+	BileWork,
 	CancelSchedule,
 	DataType,
+	DirtyNotifier,
 	DirtyState,
 	DirtyWork,
+	Notifier,
 	PassDataSchedule,
 	PropagateDirtySchedule,
 	RequestSchedule,
 	StateTick,
+	WorkFlag,
 };
 
 #[derive(Default)]

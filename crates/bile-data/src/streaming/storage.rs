@@ -5,10 +5,11 @@ use smallvec::SmallVec;
 
 use super::{fulfiller_api as fulfiller, requester_api as requester};
 use crate::{
+	BileNotifier,
 	CancelSchedule,
 	DataType,
+	DirtyNotifier,
 	DirtyState,
-	DirtyWork,
 	IdAllocator,
 	IdMap,
 	ParamId,
@@ -88,7 +89,10 @@ impl<DT: DataType> Storage<DT> {
 		Some(stream)
 	}
 
-	fn cancel(&mut self, entity: Entity, param_id: ParamId, range: CancelRange, nodes: &mut Query<&mut fulfiller::Cancels<DT>>) {
+	fn cancel(
+		&mut self, entity: Entity, param_id: ParamId, range: CancelRange, nodes: &mut Query<&mut fulfiller::Cancels<DT>>,
+		bile_work: &mut BileNotifier,
+	) {
 		let Some(ids) = self.by_param.get_mut(param_id) else { return };
 		let mut cancelled = SmallVec::<[DirtyState; 4]>::new();
 		ids.retain(|&mut id| {
@@ -116,6 +120,7 @@ impl<DT: DataType> Storage<DT> {
 			if cancelled.iter().any(|&tick| range.contains(tick)) {
 				for mut node in &mut *nodes {
 					node.push(fulfiller::CancelArgs { param_id, range });
+					bile_work.notify();
 				}
 			}
 		});
@@ -128,6 +133,7 @@ impl<DT: DataType> Storage<DT> {
 
 fn cancel<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>, mut requests: Query<(Entity, &mut requester::Cancels<DT>)>, mut nodes: Query<&mut fulfiller::Cancels<DT>>,
+	mut bile_work: BileNotifier,
 ) {
 	for (entity, mut column) in &mut requests {
 		for requester::CancelArgs { param_id: local, range } in column.drain(..) {
@@ -140,7 +146,7 @@ fn cancel<DT: DataType>(
 				param_id
 			};
 			if let Some(param_id) = param_id {
-				storage.cancel(entity, param_id, range, &mut nodes);
+				storage.cancel(entity, param_id, range, &mut nodes, &mut bile_work);
 			}
 		}
 	}
@@ -158,7 +164,7 @@ fn request<DT: DataType>(
 
 fn pass<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>, mut nodes: Query<(&mut fulfiller::Pushes<DT>, &mut fulfiller::Finishes<DT>)>,
-	mut replies: Query<&mut requester::Pushed<DT>>, mut finished: Query<&mut requester::Finished<DT>>,
+	mut replies: Query<&mut requester::Pushed<DT>>, mut finished: Query<&mut requester::Finished<DT>>, mut bile_work: BileNotifier,
 ) {
 	for (mut node, mut ends) in &mut nodes {
 		for fulfiller::PushArgs { stream_id, dirty_state, data } in node.drain(..) {
@@ -167,10 +173,12 @@ fn pass<DT: DataType>(
 			for sub in others {
 				if let Ok(mut reply) = replies.get_mut(sub.entity) {
 					reply.push(requester::PushArgs { stream_id: sub.stream_id, param_id: sub.param_id, dirty_state, data: data.clone() });
+					bile_work.notify();
 				}
 			}
 			if let Ok(mut reply) = replies.get_mut(last.entity) {
 				reply.push(requester::PushArgs { stream_id: last.stream_id, param_id: last.param_id, dirty_state, data });
+				bile_work.notify();
 			}
 		}
 		for id in ends.drain(..) {
@@ -179,6 +187,7 @@ fn pass<DT: DataType>(
 			for sub in &stream.subscribers {
 				if let Ok(mut reply) = finished.get_mut(sub.entity) {
 					reply.push(requester::FinishArgs { stream_id: sub.stream_id, param_id: sub.param_id });
+					bile_work.notify();
 				}
 			}
 		}
@@ -187,10 +196,10 @@ fn pass<DT: DataType>(
 
 fn dirty<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>, mut dirties: Query<&mut fulfiller::Dirties<DT>>, mut failures: Query<(Entity, &mut fulfiller::Failures<DT>)>,
-	mut replies: Query<&mut requester::Dirtied<DT>>, mut failed_replies: Query<&mut requester::Failed<DT>>, work: Res<DirtyWork>,
+	mut replies: Query<&mut requester::Dirtied<DT>>, mut failed_replies: Query<&mut requester::Failed<DT>>, mut work: DirtyNotifier,
+	mut bile_work: BileNotifier,
 ) {
 	let storage = &mut *storage;
-	let mut notified = false;
 	for mut node in &mut dirties {
 		for fulfiller::DirtyDataArgs { param_id, mut diff } in node.drain(..) {
 			let Some(ids) = storage.by_param.get(param_id) else { continue };
@@ -206,7 +215,7 @@ fn dirty<DT: DataType>(
 				if let Ok(mut reply) = replies.get_mut(sub.entity) {
 					let diff = if readers.peek().is_none() { diff.take() } else { diff.clone() };
 					reply.push(requester::DirtyDataArgs { param_id: sub.param_id, diff });
-					notified = true;
+					work.notify();
 				}
 			}
 		}
@@ -231,7 +240,7 @@ fn dirty<DT: DataType>(
 						&& let Ok(mut reply) = replies.get_mut(sub.entity)
 					{
 						reply.push(requester::DirtyDataArgs { param_id: sub.param_id, diff: None });
-						notified = true;
+						work.notify();
 					}
 					failed_subs
 						.entry((sub.entity, sub.param_id))
@@ -255,6 +264,7 @@ fn dirty<DT: DataType>(
 				let oldest = args.oldest.max(max_kept_below);
 				if let Ok(mut out) = failed_replies.get_mut(entity) {
 					out.push(requester::FailArgs { param_id: local, oldest });
+					bile_work.notify();
 				}
 			}
 			if ids.is_empty() {
@@ -263,14 +273,11 @@ fn dirty<DT: DataType>(
 			}
 		}
 	}
-	if notified {
-		work.propagate_again();
-	}
 }
 
 fn dispatch<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>, mut costs: ResMut<fulfiller::CostRequests<DT>>, mut nodes: Query<(Entity, &mut fulfiller::Costs<DT>)>,
-	mut requests: Query<&mut fulfiller::Requests<DT>>,
+	mut requests: Query<&mut fulfiller::Requests<DT>>, mut bile_work: BileNotifier,
 ) {
 	for (_, node) in &nodes {
 		assert_eq!(node.len(), costs.len(), "expected one cost per stream");
@@ -282,6 +289,7 @@ fn dispatch<DT: DataType>(
 			stream.source = Some(entity);
 		}
 		requests.get_mut(entity).unwrap().push(request);
+		bile_work.notify();
 	}
 	for (_, mut node) in &mut nodes {
 		node.clear();

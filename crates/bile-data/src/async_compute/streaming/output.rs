@@ -19,9 +19,10 @@ use super::super::{
 	query::{NodeQuery, QueryMapper},
 };
 use crate::{
+	BileWork,
 	DataType,
+	DirtyNotifier,
 	DirtyState,
-	DirtyWork,
 	ParamId,
 	PropagateDirtySchedule,
 	RequestSchedule,
@@ -48,6 +49,7 @@ struct StreamSenderInner<DT: DataType> {
 	entry_id: EntryId,
 	run_id: u64,
 	inbox: Arc<Mutex<Vec<StreamOutputMsg<DT>>>>,
+	bile_work: BileWork,
 	cancelled: AtomicBool,
 	refs: AtomicUsize,
 }
@@ -59,6 +61,7 @@ impl<DT: DataType> StreamSenderInner<DT> {
 				entry_id: self.entry_id,
 				run_id: self.run_id,
 			});
+			self.bile_work.notify();
 		}
 	}
 }
@@ -95,6 +98,7 @@ impl<DT: DataType> StreamSender<DT> {
 				run_id: self.inner.run_id,
 				data,
 			});
+			self.inner.bile_work.notify();
 		}
 	}
 }
@@ -133,12 +137,13 @@ impl<DT: DataType> Clone for StreamContext<DT> {
 }
 
 impl<DT: DataType> StreamContext<DT> {
-	fn new(entry_id: EntryId, run_id: u64, inbox: Arc<Mutex<Vec<StreamOutputMsg<DT>>>>) -> Self {
+	fn new(entry_id: EntryId, run_id: u64, inbox: Arc<Mutex<Vec<StreamOutputMsg<DT>>>>, bile_work: BileWork) -> Self {
 		Self {
 			inner: Arc::new(StreamSenderInner {
 				entry_id,
 				run_id,
 				inbox,
+				bile_work,
 				cancelled: AtomicBool::new(false),
 				refs: AtomicUsize::new(0),
 			}),
@@ -357,6 +362,7 @@ pub(crate) struct StreamCore<DT: DataType, Q: NodeQuery, Map, Func> {
 	to_release: Vec<Q::HeldDeps>,
 	wake_inbox: Arc<Mutex<Vec<u64>>>,
 	output_inbox: Arc<Mutex<Vec<StreamOutputMsg<DT>>>>,
+	bile_work: BileWork,
 }
 
 impl<DT: DataType, Q: NodeQuery, Map, Func> StreamCore<DT, Q, Map, Func> {
@@ -374,6 +380,8 @@ impl<DT: DataType, Q: NodeQuery, Map, Func> StreamCore<DT, Q, Map, Func> {
 
 impl<DT: DataType, Q: NodeQuery, Map, Func> StreamCore<DT, Q, Map, Func> {
 	pub(crate) fn new(app: &mut App, map: Map, func: Func) -> Self {
+		app.init_resource::<BileWork>();
+		let bile_work = app.world().resource::<BileWork>().clone();
 		let mut slots = Vec::new();
 		Q::register_and_spawn_slots(app, &mut slots);
 		Self {
@@ -393,6 +401,7 @@ impl<DT: DataType, Q: NodeQuery, Map, Func> StreamCore<DT, Q, Map, Func> {
 			to_release: Vec::new(),
 			wake_inbox: Arc::new(Mutex::new(Vec::new())),
 			output_inbox: Arc::new(Mutex::new(Vec::new())),
+			bile_work,
 		}
 	}
 }
@@ -613,7 +622,7 @@ impl<DT: DataType, Q: NodeQuery> Default for StreamUpdateScratch<DT, Q> {
 }
 
 pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
-	params: &mut ParamSet<(Query<&mut C>, Q::Access)>, scratch: &mut StreamUpdateScratch<DT, Q>,
+	params: &mut ParamSet<(Query<&mut C>, Q::Access)>, scratch: &mut StreamUpdateScratch<DT, Q>, bile_work: &BileWork,
 	core_ref: impl Fn(&C) -> &StreamCore<DT, Q, Map, Func>, mut core_mut: impl FnMut(&mut C) -> &mut StreamCore<DT, Q, Map, Func>,
 ) where
 	C: Component<Mutability = Mutable>,
@@ -659,11 +668,13 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 	}
 
 	completed_per_node.resize_with(node_count, Default::default);
+	let mut touched_slots = false;
 	{
 		let mut access = params.p1();
 		for (slots, releases) in slot_batches.iter().zip(initial_to_release.iter_mut()) {
 			if !releases.is_empty() {
 				Q::release_deps(std::mem::take(releases), slots, &mut 0, &mut access);
+				touched_slots = true;
 			}
 		}
 		for (slots, completed) in slot_batches.iter().zip(completed_per_node.iter_mut()) {
@@ -772,7 +783,7 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 								run.dirty_state = run.dirty_state.min(ready_dirty);
 								if entry.stream.any_waiting_satisfied(run.dirty_state) {
 									let StreamRunPhase::Waiting { query } = run.phase else { unreachable!() };
-									let context = StreamContext::new(entry_id, run.run_id, core.output_inbox.clone());
+									let context = StreamContext::new(entry_id, run.run_id, core.output_inbox.clone(), core.bile_work.clone());
 									core.pending_spawns.push(StreamPendingSpawn {
 										entry_id,
 										params: entry.out_params.clone(),
@@ -838,10 +849,12 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 		for ((batch, completed), begun) in batches.iter_mut().zip(completed_per_node.iter()).zip(begun_per_node.iter_mut()) {
 			if !batch.to_release.is_empty() {
 				Q::release_deps(std::mem::take(&mut batch.to_release), &batch.slots, &mut 0, &mut access);
+				touched_slots = true;
 			}
 			for (entry_id, run) in &mut batch.running {
 				if let StreamRunPhase::Running { query, .. } = &mut run.phase {
 					Q::pump(query, &mut run.deps, completed, entry_id, &mut batch.tracker, &batch.slots, &mut 0, &mut access, &mut run.dirty_state);
+					touched_slots = true;
 				}
 			}
 			begun.clear();
@@ -851,13 +864,17 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 					.map(|(entry_id, target_tick, query_params, _)| (query_params, *target_tick, entry_id.to_raw()))
 					.collect();
 				started_buf.clear();
-				Q::begin_runs(&begin_reqs, wake_inbox, &batch.slots, &mut 0, &mut access, started_buf);
+				Q::begin_runs(&begin_reqs, wake_inbox, bile_work, &batch.slots, &mut 0, &mut access, started_buf);
+				touched_slots = true;
 				drop(begin_reqs);
 				for ((entry_id, target_tick, _, run_id), (query, deps)) in batch.to_begin.drain(..).zip(started_buf.drain(..)) {
 					begun.push(StreamBegunRun { entry_id, run_id, target_tick, query, deps });
 				}
 			}
 		}
+	}
+	if touched_slots {
+		bile_work.notify();
 	}
 
 	// Step 3: restore tracker, pumped runs, and queue any immediately-ready begun runs.
@@ -895,7 +912,7 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 				let (input, ready_dirty) = Q::take_output(&mut begun.query, begun.target_tick);
 				if entry.stream.any_waiting_satisfied(ready_dirty) {
 					Q::track_held(&begun.deps, &begun.entry_id, false, &mut core.dep_tracker);
-					let context = StreamContext::new(begun.entry_id, begun.run_id, core.output_inbox.clone());
+					let context = StreamContext::new(begun.entry_id, begun.run_id, core.output_inbox.clone(), core.bile_work.clone());
 					core.pending_spawns.push(StreamPendingSpawn {
 						entry_id: begun.entry_id,
 						params: entry.out_params.clone(),
@@ -1060,6 +1077,8 @@ pub(crate) fn stream_poll_node<DT, Q, Map, Func>(
 	Func: Send + Sync + 'static,
 {
 	let StreamPollScratch { messages } = scratch;
+	let initial_pushes = pushes.len();
+	let initial_finishes = finishes.len();
 	finishes.append(&mut core.pending_finishes);
 	messages.clear();
 	{
@@ -1101,6 +1120,9 @@ pub(crate) fn stream_poll_node<DT, Q, Map, Func>(
 				}
 			}
 		}
+	}
+	if pushes.len() != initial_pushes || finishes.len() != initial_finishes {
+		core.bile_work.notify();
 	}
 }
 
@@ -1156,7 +1178,7 @@ where
 }
 
 fn propagate_dirty<DT, Q, Map, Func, Marker>(
-	work: Res<DirtyWork>,
+	mut work: DirtyNotifier,
 	mut params: ParamSet<(
 		Query<(Entity, &mut StreamAsyncNode<DT, Q, Map, Func, Marker>)>,
 		Q::DirtyAccess,
@@ -1176,7 +1198,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 		|node| &node.core,
 		|node| &mut node.core,
 		|dirtier, entries| {
-			work.propagate_again();
+			work.notify();
 			for &(entity, param_id) in entries {
 				dirtier.get_mut(entity).unwrap().push(streaming_api::DirtyDataArgs { param_id, diff: None });
 			}
@@ -1186,6 +1208,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 
 fn update_requests<DT, Q, Map, Func, Marker>(
 	mut params: ParamSet<(Query<&mut StreamAsyncNode<DT, Q, Map, Func, Marker>>, Q::Access)>, mut scratch: Local<StreamUpdateScratch<DT, Q>>,
+	bile_work: Res<BileWork>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -1193,7 +1216,7 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	stream_update_requests(&mut params, &mut scratch, |node| &node.core, |node| &mut node.core);
+	stream_update_requests(&mut params, &mut scratch, &bile_work, |node| &node.core, |node| &mut node.core);
 }
 
 fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(
@@ -1262,7 +1285,7 @@ impl<DT: DataType> ComputeTarget for StreamTarget<DT> {
 		register_node_once::<StreamAsyncNode<DT, Q, Map, Func, Marker>>(app, |app| {
 			app.add_systems(
 				crate::CancelSchedule,
-				cancel::<DT, Q, Map, Func, Marker>.after(crate::streaming::DataSet::<DT>::Cancel).run_if(
+				cancel::<DT, Q, Map, Func, Marker>.run_if(
 					|nodes: Query<&streaming_api::Cancels<DT>, With<StreamAsyncNode<DT, Q, Map, Func, Marker>>>| {
 						nodes.iter().any(|n| !n.is_empty())
 					},
@@ -1274,7 +1297,7 @@ impl<DT: DataType> ComputeTarget for StreamTarget<DT> {
 					cost::<DT, Q, Map, Func, Marker>
 						.in_set(crate::streaming::DataSet::<DT>::ReturnCosts)
 						.run_if(streaming_api::CostRequests::<DT>::pending),
-					handle::<DT, Q, Map, Func, Marker>.after(crate::streaming::DataSet::<DT>::RequestData).run_if(
+					handle::<DT, Q, Map, Func, Marker>.run_if(
 						|nodes: Query<&streaming_api::Requests<DT>, With<StreamAsyncNode<DT, Q, Map, Func, Marker>>>| {
 							nodes.iter().any(|n| !n.is_empty())
 						},
@@ -1303,7 +1326,6 @@ impl<DT: DataType> ComputeTarget for StreamTarget<DT> {
 			app.add_systems(
 				crate::PassDataSchedule,
 				pass_outputs::<DT, Q, Map, Func, Marker>
-					.before(crate::streaming::DataSet::<DT>::PassData)
 					.run_if(|nodes: Query<&StreamAsyncNode<DT, Q, Map, Func, Marker>>| nodes.iter().any(|node| node.core.has_output())),
 			);
 		});

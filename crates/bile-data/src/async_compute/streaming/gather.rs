@@ -24,8 +24,9 @@ use super::{
 	},
 };
 use crate::{
+	BileWork,
 	DataType,
-	DirtyWork,
+	DirtyNotifier,
 	PropagateDirtySchedule,
 	RequestSchedule,
 	async_compute::{Propagate, SlotActivity},
@@ -72,7 +73,7 @@ where
 }
 
 fn propagate_dirty<DT, Q, Map, Func, Marker>(
-	work: Res<DirtyWork>,
+	mut work: DirtyNotifier,
 	mut params: ParamSet<(
 		Query<(Entity, &mut GatherAsyncNode<DT, Q, Map, Func, Marker>)>,
 		Q::DirtyAccess,
@@ -92,7 +93,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 		|node| &node.core,
 		|node| &mut node.core,
 		|dirtier, entries| {
-			work.propagate_again();
+			work.notify();
 			for &(entity, param_id) in entries {
 				dirtier.get_mut(entity).unwrap().push(streaming_api::DirtyDataArgs { param_id, diff: None });
 			}
@@ -102,6 +103,7 @@ fn propagate_dirty<DT, Q, Map, Func, Marker>(
 
 fn update_requests<DT, Q, Map, Func, Marker>(
 	mut params: ParamSet<(Query<&mut GatherAsyncNode<DT, Q, Map, Func, Marker>>, Q::Access)>, mut scratch: Local<StreamUpdateScratch<DT, Q>>,
+	bile_work: Res<BileWork>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -109,7 +111,7 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 	Func: Send + Sync + 'static,
 	Marker: 'static,
 {
-	stream_update_requests(&mut params, &mut scratch, |node| &node.core, |node| &mut node.core);
+	stream_update_requests(&mut params, &mut scratch, &bile_work, |node| &node.core, |node| &mut node.core);
 }
 
 fn spawn_ready_tasks<DT, Q, Map, Func, Marker>(

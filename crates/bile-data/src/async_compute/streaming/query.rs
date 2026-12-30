@@ -106,20 +106,23 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 						slot.dirty = !replies.is_empty();
 					}
 				})
-				.after(crate::streaming::DataSet::<DT>::PropagateDirty)
 				.before(Propagate),
 			);
 			app.add_systems(
 				crate::PassDataSchedule,
-				(|mut slots: Query<
+				|mut slots: Query<
 					(&streaming_api::Pushed<DT>, &streaming_api::Finished<DT>, &mut SlotActivity),
 					(With<StreamQuerySlot<DT>>, Or<(Changed<streaming_api::Pushed<DT>>, Changed<streaming_api::Finished<DT>>)>),
-				>| {
+				>,
+				 mut bile_work: crate::BileNotifier| {
 					for (replies, end, mut slot) in &mut slots {
-						slot.completed = !replies.is_empty() || !end.is_empty();
+						let is_completed = !replies.is_empty() || !end.is_empty();
+						slot.completed = is_completed;
+						if is_completed {
+							bile_work.notify();
+						}
 					}
-				})
-				.after(crate::streaming::DataSet::<DT>::PassData),
+				},
 			);
 		});
 		app.world_mut()

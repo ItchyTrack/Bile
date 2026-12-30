@@ -52,6 +52,7 @@ fn read(node: &Option<Entity>, nodes: &NodeQuery) -> Option<SceneNodeEntry> { no
 
 fn dirty(mut storage: ResMut<SceneStorage>, mut io: DirtyIo<SceneNodeData>, nodes: NodeQuery) {
 	let SceneStorage { entity, core, needs_loading, needs_requests, .. } = &mut *storage;
+	let mut queued = false;
 	core.receive_dirty(
 		&mut io,
 		|node| read(node, &nodes),
@@ -64,18 +65,31 @@ fn dirty(mut storage: ResMut<SceneStorage>, mut io: DirtyIo<SceneNodeData>, node
 			DirtyEvent::Changed(_) => {
 				*needs_loading = true;
 				*needs_requests = true;
+				queued = true;
 			}
-			DirtyEvent::Failed(requester, _) => *needs_requests |= *entity == requester,
+			DirtyEvent::Failed(requester, _) => {
+				let is_self = *entity == requester;
+				*needs_requests |= is_self;
+				queued |= is_self;
+			}
 		},
 	);
+	if queued {
+		io.bile_work.notify();
+	}
 }
 
 fn passes(mut storage: ResMut<SceneStorage>, mut io: PassIo<SceneNodeData>) {
 	let storage = &mut *storage;
+	let mut queued = false;
 	storage.core.receive_passes(&mut io, |_| {
 		storage.needs_loading = true;
 		storage.needs_requests = true;
+		queued = true;
 	});
+	if queued {
+		io.bile_work.notify();
+	}
 }
 
 fn cancels(
@@ -169,7 +183,6 @@ impl AddSceneStorage for App {
 				(
 					loading::cancel_unwanted
 						.after(update_wants)
-						.before(DataSet::<SceneNodeData>::Cancel)
 						.run_if(|storage: Res<SceneStorage>| storage.needs_requests),
 					cancels
 						.in_set(DataSet::<SceneNodeData>::Cancel)
@@ -180,7 +193,6 @@ impl AddSceneStorage for App {
 				RequestSchedule,
 				(
 					loading::request_wanted
-						.before(DataSet::<SceneNodeData>::RequestCosts)
 						.run_if(|storage: Res<SceneStorage>| storage.needs_requests),
 					requests
 						.in_set(DataSet::<SceneNodeData>::RequestCosts)
