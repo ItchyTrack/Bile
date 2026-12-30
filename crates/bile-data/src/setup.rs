@@ -214,29 +214,21 @@ impl WorkFlag for DirtyWork {
 	fn set(&self) { self.propagate_again(); }
 }
 
-fn propagate_dirty(world: &mut World) {
-	loop {
-		let _zone = tracy_client::span!("bile_data::propagate_dirty");
-		world.run_schedule(PropagateDirtySchedule);
-		if !world.resource::<DirtyWork>().0.swap(false, Ordering::Relaxed) {
-			break;
-		}
-	}
-}
-
-fn cancel(world: &mut World) { world.run_schedule(CancelSchedule); }
-fn request(world: &mut World) { world.run_schedule(RequestSchedule); }
-fn pass_data(world: &mut World) { world.run_schedule(PassDataSchedule); }
-
 pub fn run(world: &mut World) {
 	for _ in 0..4 {
 		if !world.resource::<BileWork>().take() {
 			break;
 		}
-		propagate_dirty(world);
-		cancel(world);
-		request(world);
-		pass_data(world);
+		loop {
+			if !world.resource::<DirtyWork>().0.swap(false, Ordering::Relaxed) {
+				break;
+			}
+			let _zone = tracy_client::span!("bile_data::propagate_dirty");
+			world.run_schedule(PropagateDirtySchedule);
+		}
+		world.run_schedule(CancelSchedule);
+		world.run_schedule(RequestSchedule);
+		world.run_schedule(PassDataSchedule);
 		world.get_resource_mut::<StateTick>().unwrap().current_tick += 1;
 	}
 }
