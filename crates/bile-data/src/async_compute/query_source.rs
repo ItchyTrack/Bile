@@ -7,7 +7,10 @@ use crate::{
 	setup::DirtiedTick,
 };
 use bevy::{
-	ecs::system::{SystemParam, SystemParamItem},
+	ecs::{
+		schedule::InternedSystemSet,
+		system::{SystemParam, SystemParamItem},
+	},
 	prelude::*,
 };
 use rustc_hash::FxHashMap;
@@ -27,6 +30,9 @@ pub trait QuerySource: Send + Sync + 'static {
 	type Output: Clone + Send + Sync + 'static;
 
 	fn register_and_spawn_slot(app: &mut App) -> Entity;
+
+	/// Appends upstream requester cancel sets that must run after a node's `update_requests` system.
+	fn upstream_cancels(out: &mut Vec<InternedSystemSet>) { let _ = out; }
 
 	/// Acquires holds on `(params, allowed_tick)` for this slot and issues any upstream requests in bulk.
 	/// Returns `(param_id, Some((output, dirty_state)))` per entry where available synchronously.

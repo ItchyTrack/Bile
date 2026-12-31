@@ -1,6 +1,6 @@
 use std::marker::PhantomData;
 
-use bevy::{ecs::system::SystemParamItem, prelude::*};
+use bevy::{ecs::{schedule::InternedSystemSet, system::SystemParamItem}, prelude::*};
 use rustc_hash::FxHashMap;
 use small_map::FxSmallMap;
 use smallvec::SmallVec;
@@ -92,6 +92,10 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 	>;
 	type DirtyAccess =
 		(Res<'static, crate::StateTick>, Query<'static, 'static, (&'static mut StreamQuerySlot<DT>, &'static mut streaming_api::Dirtied<DT>)>);
+
+	fn upstream_cancels(out: &mut Vec<InternedSystemSet>) {
+		out.push(streaming_api::DataSet::<DT>::Cancel.intern());
+	}
 
 	fn register_and_spawn_slot(app: &mut App) -> Entity {
 		use crate::async_compute::{Propagate, SlotActivity, builder::register_node_once};

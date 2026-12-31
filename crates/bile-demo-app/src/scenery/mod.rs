@@ -75,7 +75,8 @@ impl Plugin for SceneryPlugin {
 				(
 					cancel_ground
 						.in_set(BileDataSet)
-						.after(bile_scene::SceneSourceCancel),
+						.after(bile_scene::SceneSourceCancel)
+						.before(simple_api::DataSet::<crate::heightmap::Heightmap>::Cancel),
 					restart_stale_ground
 						.in_set(BileDataSet)
 						.after(bile_scene::SceneSourceHandle)

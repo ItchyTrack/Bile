@@ -8,7 +8,10 @@ use std::{
 };
 
 use bevy::{
-	ecs::system::{SystemParam, SystemParamItem},
+	ecs::{
+		schedule::InternedSystemSet,
+		system::{SystemParam, SystemParamItem},
+	},
 	prelude::*,
 };
 use rustc_hash::FxHashMap;
@@ -35,6 +38,8 @@ pub trait QueryBatch: Send + Sync + 'static {
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static>: Default + Send + Sync + 'static;
 
 	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>);
+
+	fn upstream_cancels(out: &mut Vec<InternedSystemSet>) { let _ = out; }
 
 	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::DirtyAccess>, out: &mut Self::Dirtied);
 
@@ -122,6 +127,8 @@ impl<S: QuerySource> QueryBatch for S {
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = SingleDepTracker<ParamId, Out>;
 
 	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) { slots.push(S::register_and_spawn_slot(app)); }
+
+	fn upstream_cancels(out: &mut Vec<InternedSystemSet>) { S::upstream_cancels(out); }
 
 	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::DirtyAccess>, out: &mut Self::Dirtied) {
 		let slot = slots[*cursor];
@@ -255,6 +262,8 @@ impl<B: QueryBatch> QueryBatch for Option<B> {
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = B::Tracker<Out>;
 
 	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) { B::register_and_spawn_slots(app, slots); }
+
+	fn upstream_cancels(out: &mut Vec<InternedSystemSet>) { B::upstream_cancels(out); }
 
 	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::DirtyAccess>, out: &mut Self::Dirtied) {
 		B::drain_dirtied(slots, cursor, access, out);
@@ -416,6 +425,8 @@ impl<B: QueryBatch> QueryBatch for Vec<B> {
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = B::Tracker<Out>;
 
 	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) { B::register_and_spawn_slots(app, slots); }
+
+	fn upstream_cancels(out: &mut Vec<InternedSystemSet>) { B::upstream_cancels(out); }
 
 	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::DirtyAccess>, out: &mut Self::Dirtied) {
 		B::drain_dirtied(slots, cursor, access, out);
@@ -818,6 +829,8 @@ pub trait NodeQuery: Send + Sync + 'static {
 
 	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>);
 
+	fn upstream_cancels(out: &mut Vec<InternedSystemSet>) { let _ = out; }
+
 	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::DirtyAccess>, out: &mut Self::Dirtied);
 
 	fn drain_completed(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Completed);
@@ -907,6 +920,8 @@ impl<B: QueryBatch> NodeQuery for Before<B> {
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = B::Tracker<Out>;
 
 	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) { B::register_and_spawn_slots(app, slots); }
+
+	fn upstream_cancels(out: &mut Vec<InternedSystemSet>) { B::upstream_cancels(out); }
 
 	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::DirtyAccess>, out: &mut Self::Dirtied) {
 		B::drain_dirtied(slots, cursor, access, out);
@@ -1046,6 +1061,8 @@ impl<S: QuerySource> NodeQuery for During<S> {
 	type Tracker<Out: Eq + Hash + Clone + Send + Sync + 'static> = SingleDepTracker<ParamId, Out>;
 
 	fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) { slots.push(S::register_and_spawn_slot(app)); }
+
+	fn upstream_cancels(out: &mut Vec<InternedSystemSet>) { S::upstream_cancels(out); }
 
 	fn drain_dirtied(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::DirtyAccess>, out: &mut Self::Dirtied) {
 		let slot = slots[*cursor];
@@ -1318,6 +1335,10 @@ macro_rules! impl_node_query_tuple {
 
 			fn register_and_spawn_slots(app: &mut App, slots: &mut Vec<Entity>) {
 				$($query::register_and_spawn_slots(app, slots);)*
+			}
+
+			fn upstream_cancels(out: &mut Vec<InternedSystemSet>) {
+				$($query::upstream_cancels(out);)*
 			}
 
 			fn drain_dirtied(

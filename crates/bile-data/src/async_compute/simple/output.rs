@@ -1077,6 +1077,18 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 			},
 		));
 		register_node_once::<SimpleAsyncNode<DT, Q, Map, Func, Marker>>(app, |app| {
+			let mut upstream_cancels = Vec::new();
+			Q::upstream_cancels(&mut upstream_cancels);
+			let mut update_cfg = update_requests::<DT, Q, Map, Func, Marker>
+				.in_set(BileDataSet)
+				.after(handle::<DT, Q, Map, Func, Marker>)
+				.after(cancel::<DT, Q, Map, Func, Marker>)
+				.run_if(|nodes: Query<&SimpleAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
+					nodes.iter().any(|node| node.needs_update() || SlotActivity::any_completed(&node.slots, &slots))
+				});
+			for cancel_set in upstream_cancels {
+				update_cfg = update_cfg.before(cancel_set);
+			}
 			app.add_systems(
 				Update,
 				(
@@ -1093,13 +1105,7 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 						.run_if(|nodes: Query<&simple_api::Requests<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>| {
 							nodes.iter().any(|n| !n.is_empty())
 						}),
-					update_requests::<DT, Q, Map, Func, Marker>
-						.in_set(BileDataSet)
-						.after(handle::<DT, Q, Map, Func, Marker>)
-						.after(cancel::<DT, Q, Map, Func, Marker>)
-						.run_if(|nodes: Query<&SimpleAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
-							nodes.iter().any(|node| node.needs_update() || SlotActivity::any_completed(&node.slots, &slots))
-						}),
+					update_cfg,
 					pass_outputs::<DT, Q, Map, Func, Marker>
 						.in_set(BileDataSet)
 						.before(simple_api::DataSet::<DT>::PassData)
