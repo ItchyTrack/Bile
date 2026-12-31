@@ -161,14 +161,7 @@ impl HeightmapSource {
 	fn cancel(&mut self, cancels: &[CancelArgs]) {
 		for &CancelArgs { param_id, range } in cancels {
 			let Some(&tile_key) = self.by_param.get(param_id) else { continue; };
-			let Some((live_param_id, waiting, used)) = self.live.get_mut(&tile_key) else {
-				self.by_param.remove(param_id);
-				continue;
-			};
-			if *live_param_id != param_id {
-				self.by_param.remove(param_id);
-				continue;
-			}
+			let Some((_, waiting, used)) = self.live.get_mut(&tile_key) else { continue; };
 			waiting.retain(|&dirty_state| !range.contains(dirty_state));
 			if used.is_some_and(|used| range.contains(used)) { *used = None; }
 			if waiting.is_empty() && used.is_none() {
