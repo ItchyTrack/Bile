@@ -66,7 +66,15 @@ impl<DT: DataType> Default for RequesterApiPlugin<DT> {
 
 impl<DT: DataType> Plugin for RequesterApiPlugin<DT> {
 	fn build(&self, app: &mut App) {
-		app.configure_sets(Update, (DataSet::<DT>::Cancel, DataSet::<DT>::Request).chain().in_set(BileDataSet))
+		app.configure_sets(
+				Update,
+				(
+					DataSet::<DT>::Cancel,
+					DataSet::<DT>::Request
+				)
+					.chain()
+					.in_set(BileDataSet)
+			)
 			.configure_sets(Update, DataSet::<DT>::PassData.in_set(BileDataSet));
 	}
 }

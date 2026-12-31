@@ -2,7 +2,6 @@ use bevy::prelude::*;
 use bile_data::{
 	BileDataSet, DirtyState, IdAllocator, IdMap, cancel_range::CancelRange,
 	streaming::{
-		self,
 		requester_api::{self as streaming_api, CancelArgs, DirtyDataArgs, FinishArgs, PushArgs, RequestArgs, RequesterParamId, RequesterStreamId},
 		storage::BileAddStreamingStorage,
 	},
