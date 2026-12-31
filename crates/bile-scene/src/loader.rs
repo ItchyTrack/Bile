@@ -1,7 +1,8 @@
 use bevy::prelude::*;
 use bile_data::{
-	BileNotifier, CancelSchedule, DirtyState, IdAllocator, IdMap, RequestSchedule, cancel_range::CancelRange,
+	BileDataSet, DirtyState, IdAllocator, IdMap, cancel_range::CancelRange,
 	streaming::{
+		self,
 		requester_api::{self as streaming_api, CancelArgs, DirtyDataArgs, FinishArgs, PushArgs, RequestArgs, RequesterParamId, RequesterStreamId},
 		storage::BileAddStreamingStorage,
 	},
@@ -143,7 +144,6 @@ pub(crate) fn update_wants(
 	mut storage: ResMut<SceneStorage>,
 	nodes: NodeQuery,
 	mut loaders: Query<(Ref<SceneLoader>, &mut LoaderRequests, &mut LoaderWants)>,
-	mut bile_work: BileNotifier,
 ) {
 	for (loader, mut requests, mut wants) in &mut loaders {
 		let mut changed = std::mem::take(&mut requests.changed) | loader.is_changed();
@@ -166,7 +166,6 @@ pub(crate) fn update_wants(
 		listed.extend(requests.listed_for_used());
 		nodes.clone_from(&loader.nodes);
 		storage.wants_changed();
-		bile_work.notify();
 	}
 }
 
@@ -207,9 +206,8 @@ fn request_lists(mut loaders: Query<(&mut LoaderRequests, &mut streaming_api::Re
 	}
 }
 
-fn unload_removed(remove: On<Remove<SceneLoader>>, mut commands: Commands, mut storage: ResMut<SceneStorage>, mut bile_work: BileNotifier) {
+fn unload_removed(remove: On<Remove<SceneLoader>>, mut commands: Commands, mut storage: ResMut<SceneStorage>) {
 	storage.wants_changed();
-	bile_work.notify();
 	commands.entity(remove.entity).try_remove::<(
 		LoaderRequests,
 		LoaderWants,
@@ -238,32 +236,43 @@ impl Plugin for SceneLoaderPlugin {
 			.register_required_components::<LoaderRequests, streaming_api::Pushed<SceneNodesData>>()
 			.register_required_components::<LoaderRequests, streaming_api::Finished<SceneNodesData>>()
 			.add_systems(
-				bile_data::PassDataSchedule,
-				(|mut nodes: Query<(&mut LoaderRequests, &mut streaming_api::Pushed<SceneNodesData>, &mut streaming_api::Finished<SceneNodesData>)>,
-				  mut bile_work: BileNotifier| {
-					for (mut node, mut data, mut end) in &mut nodes {
-						if !data.is_empty() {
-							node.push(&mut *data);
+				Update,
+				(
+					(|mut nodes: Query<(&mut LoaderRequests, &mut streaming_api::Pushed<SceneNodesData>, &mut streaming_api::Finished<SceneNodesData>)>| {
+						for (mut node, mut data, mut end) in &mut nodes {
+							if !data.is_empty() {
+								node.push(&mut *data);
+							}
+							if !end.is_empty() {
+								node.finish(&*end);
+								end.clear();
+							}
 						}
-						if !end.is_empty() {
-							node.finish(&*end);
-							end.clear();
-							bile_work.notify();
-						}
-					}
-				})
-				.run_if(|nodes: Query<(&streaming_api::Pushed<SceneNodesData>, &streaming_api::Finished<SceneNodesData>), With<LoaderRequests>>| {
-					nodes.iter().any(|(a, b)| !a.is_empty() || !b.is_empty())
-				}),
+					})
+					.in_set(BileDataSet)
+					.after(streaming::DataSet::<SceneNodesData>::PassData)
+					.run_if(|nodes: Query<(&streaming_api::Pushed<SceneNodesData>, &streaming_api::Finished<SceneNodesData>), With<LoaderRequests>>| {
+						nodes.iter().any(|(a, b)| !a.is_empty() || !b.is_empty())
+					}),
+					update_wants
+						.in_set(BileDataSet)
+						.before(cancel_lists),
+					cancel_lists
+						.in_set(BileDataSet)
+						.before(streaming::DataSet::<SceneNodesData>::Cancel),
+					request_lists
+						.in_set(BileDataSet)
+						.after(cancel_lists)
+						.before(streaming::DataSet::<SceneNodesData>::RequestCosts),
+				),
 			)
 			.add_systems(
 				bile_data::PropagateDirtySchedule,
-				(|mut nodes: Query<(&mut LoaderRequests, &mut streaming_api::Dirtied<SceneNodesData>)>, mut bile_work: BileNotifier| {
+				(|mut nodes: Query<(&mut LoaderRequests, &mut streaming_api::Dirtied<SceneNodesData>)>| {
 					for (mut node, mut data) in &mut nodes {
 						if !data.is_empty() {
 							node.dirty_data(&*data);
 							data.clear();
-							bile_work.notify();
 						}
 					}
 				})
@@ -274,14 +283,6 @@ impl Plugin for SceneLoaderPlugin {
 			.add_streaming_storage::<SceneNodesData>()
 			.add_streaming_storage::<SceneChildrenData>()
 			.add_scene_storage()
-			.add_observer(unload_removed)
-			.add_systems(
-				CancelSchedule,
-				(update_wants, cancel_lists).chain(),
-			)
-			.add_systems(
-				RequestSchedule,
-				request_lists,
-			);
+			.add_observer(unload_removed);
 	}
 }

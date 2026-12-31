@@ -1,5 +1,4 @@
 use bevy::prelude::*;
-use bile_data::BileNotifier;
 use bile_math::NonZeroRegion;
 use bile_scene::{SceneLoader, SceneNodeId, SceneNodeRequest, SceneQuery, UnloadedNode, store::SceneStore};
 
@@ -16,7 +15,6 @@ pub(super) fn follow_camera(
 	settings: Res<LodCameraSettings>,
 	camera: Single<&GlobalTransform, With<LodCamera>>,
 	mut loader: Single<&mut SceneLoader, With<MainRendering>>,
-	mut bile_work: BileNotifier,
 ) {
 	if settings.frozen { return; }
 	let center = (camera.translation() / CELL_SIZE as f32).round().as_ivec3() * CELL_SIZE as i32;
@@ -27,7 +25,6 @@ pub(super) fn follow_camera(
 	let requests = vec![request(CELL_SIZE * 2, 0), request(CELL_SIZE * 8, CELL_SIZE * 2), request(CELL_SIZE * 32, CELL_SIZE * 8)];
 	if loader.requests != requests {
 		loader.requests = requests;
-		bile_work.notify();
 	}
 }
 

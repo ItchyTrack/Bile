@@ -52,20 +52,17 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 				.before(Propagate),
 			);
 			app.add_systems(
-				crate::PassDataSchedule,
-				|mut slots: Query<
+				Update,
+				(|mut slots: Query<
 					(&simple_api::Passed<DT>, &simple_api::Failed<DT>, &mut SlotActivity),
 					(With<SimpleQuerySlot<DT>>, Or<(Changed<simple_api::Passed<DT>>, Changed<simple_api::Failed<DT>>)>),
-				>,
-				 mut bile_work: crate::BileNotifier| {
+				>| {
 					for (replies, end, mut slot) in &mut slots {
-						let is_completed = !replies.is_empty() || !end.is_empty();
-						slot.completed = is_completed;
-						if is_completed {
-							bile_work.notify();
-						}
+						slot.completed = !replies.is_empty() || !end.is_empty();
 					}
-				},
+				})
+				.in_set(crate::BileDataSet)
+				.after(crate::simple::DataSet::<DT>::PassData),
 			);
 		});
 		app.world_mut()

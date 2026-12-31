@@ -16,7 +16,7 @@ use smallvec::SmallVec;
 use variadics_please::all_tuples_enumerated;
 
 use super::query_source::{CompletedBatch, QuerySource, SingleDepTracker};
-use crate::{BileWork, DirtyState, ParamId, id::IdMap, setup::DirtiedTick};
+use crate::{DirtyState, ParamId, id::IdMap, setup::DirtiedTick};
 
 // ============================ QueryBatch (for Before<B>) ============================
 
@@ -586,12 +586,11 @@ struct DuringSharedInner<S: QuerySource> {
 	wakers: FxHashMap<u64, Waker>,
 	run_id: u64,
 	inbox: Arc<Mutex<Vec<u64>>>,
-	bile_work: BileWork,
 	inbox_queued: bool,
 }
 
 impl<S: QuerySource> DuringSharedInner<S> {
-	fn new(run_id: u64, inbox: Arc<Mutex<Vec<u64>>>, bile_work: BileWork) -> Self {
+	fn new(run_id: u64, inbox: Arc<Mutex<Vec<u64>>>) -> Self {
 		Self {
 			next_call_id: 0,
 			outgoing: Vec::new(),
@@ -600,7 +599,6 @@ impl<S: QuerySource> DuringSharedInner<S> {
 			wakers: FxHashMap::default(),
 			run_id,
 			inbox,
-			bile_work,
 			inbox_queued: false,
 		}
 	}
@@ -609,7 +607,6 @@ impl<S: QuerySource> DuringSharedInner<S> {
 		if !self.inbox_queued {
 			self.inbox_queued = true;
 			self.inbox.lock().unwrap().push(self.run_id);
-			self.bile_work.notify();
 		}
 	}
 }
@@ -741,9 +738,9 @@ fn remove_waiting_by_id(
 }
 
 impl<S: QuerySource> DuringRunState<S> {
-	fn new(run_id: u64, inbox: Arc<Mutex<Vec<u64>>>, bile_work: BileWork) -> Self {
+	fn new(run_id: u64, inbox: Arc<Mutex<Vec<u64>>>) -> Self {
 		Self {
-			shared: Arc::new(Mutex::new(DuringSharedInner::new(run_id, inbox, bile_work))),
+			shared: Arc::new(Mutex::new(DuringSharedInner::new(run_id, inbox))),
 			waiting: FxHashMap::default(),
 			waiting_by_id: IdMap::default(),
 			outgoing_buf: Vec::new(),
@@ -826,7 +823,7 @@ pub trait NodeQuery: Send + Sync + 'static {
 	fn drain_completed(slots: &[Entity], cursor: &mut usize, access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Self::Completed);
 
 	fn begin_runs(
-		requests: &[(&Self::Params, DirtyState, u64)], wake_inbox: &Arc<Mutex<Vec<u64>>>, bile_work: &BileWork, slots: &[Entity], cursor: &mut usize,
+		requests: &[(&Self::Params, DirtyState, u64)], wake_inbox: &Arc<Mutex<Vec<u64>>>, slots: &[Entity], cursor: &mut usize,
 		access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Vec<(Self::State, Self::HeldDeps)>,
 	);
 
@@ -920,7 +917,7 @@ impl<B: QueryBatch> NodeQuery for Before<B> {
 	}
 
 	fn begin_runs(
-		requests: &[(&Self::Params, DirtyState, u64)], _: &Arc<Mutex<Vec<u64>>>, _: &BileWork, slots: &[Entity], cursor: &mut usize,
+		requests: &[(&Self::Params, DirtyState, u64)], _: &Arc<Mutex<Vec<u64>>>, slots: &[Entity], cursor: &mut usize,
 		access: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Vec<(Self::State, Self::HeldDeps)>,
 	) {
 		if requests.is_empty() {
@@ -1063,14 +1060,14 @@ impl<S: QuerySource> NodeQuery for During<S> {
 	}
 
 	fn begin_runs(
-		requests: &[(&Self::Params, DirtyState, u64)], wake_inbox: &Arc<Mutex<Vec<u64>>>, bile_work: &BileWork, slots: &[Entity], cursor: &mut usize,
+		requests: &[(&Self::Params, DirtyState, u64)], wake_inbox: &Arc<Mutex<Vec<u64>>>, slots: &[Entity], cursor: &mut usize,
 		_: &mut SystemParamItem<'_, '_, Self::Access>, out: &mut Vec<(Self::State, Self::HeldDeps)>,
 	) {
 		let _ = slots[*cursor];
 		*cursor += 1;
 		out.reserve(requests.len());
 		for &(_, _, run_id) in requests {
-			out.push((DuringRunState::new(run_id, wake_inbox.clone(), bile_work.clone()), Vec::new()));
+			out.push((DuringRunState::new(run_id, wake_inbox.clone()), Vec::new()));
 		}
 	}
 
@@ -1344,7 +1341,6 @@ macro_rules! impl_node_query_tuple {
 			fn begin_runs(
 				requests: &[(&Self::Params, DirtyState, u64)],
 				wake_inbox: &Arc<Mutex<Vec<u64>>>,
-				bile_work: &BileWork,
 				slots: &[Entity],
 				cursor: &mut usize,
 				access: &mut SystemParamItem<'_, '_, Self::Access>,
@@ -1361,7 +1357,7 @@ macro_rules! impl_node_query_tuple {
 				}
 				let ($(mut $query,)*) = ($({
 					let mut tmp = Vec::with_capacity(count);
-					$query::begin_runs(&$query, wake_inbox, bile_work, slots, cursor, &mut slot_access!(access, $index), &mut tmp);
+					$query::begin_runs(&$query, wake_inbox, slots, cursor, &mut slot_access!(access, $index), &mut tmp);
 					tmp.into_iter()
 				},)*);
 				out.reserve(count);

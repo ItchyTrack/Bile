@@ -19,12 +19,11 @@ use super::super::{
 	query::{NodeQuery, QueryMapper},
 };
 use crate::{
-	BileWork,
+	BileDataSet,
 	DataType,
 	DirtyState,
 	ParamId,
 	PropagateDirtySchedule,
-	RequestSchedule,
 	async_compute::{Propagate, SlotActivity},
 	cancel_range::CancelRange,
 	id::{EntryId, IdAllocator, IdMap},
@@ -48,7 +47,6 @@ struct SimpleSenderInner<DT: DataType> {
 	entry_id: EntryId,
 	run_id: u64,
 	inbox: Arc<Mutex<Vec<SimpleOutputMsg<DT>>>>,
-	bile_work: BileWork,
 	passed: AtomicBool,
 	cancelled: AtomicBool,
 	refs: AtomicUsize,
@@ -64,7 +62,6 @@ impl<DT: DataType> SimpleSenderInner<DT> {
 				entry_id: self.entry_id,
 				run_id: self.run_id,
 			});
-			self.bile_work.notify();
 		}
 	}
 }
@@ -109,7 +106,6 @@ impl<DT: DataType> SimpleSender<DT> {
 				run_id: self.inner.run_id,
 				data,
 			});
-			self.inner.bile_work.notify();
 		}
 	}
 }
@@ -148,13 +144,12 @@ impl<DT: DataType> Clone for SimpleContext<DT> {
 }
 
 impl<DT: DataType> SimpleContext<DT> {
-	fn new(entry_id: EntryId, run_id: u64, inbox: Arc<Mutex<Vec<SimpleOutputMsg<DT>>>>, bile_work: BileWork) -> Self {
+	fn new(entry_id: EntryId, run_id: u64, inbox: Arc<Mutex<Vec<SimpleOutputMsg<DT>>>>) -> Self {
 		Self {
 			inner: Arc::new(SimpleSenderInner {
 				entry_id,
 				run_id,
 				inbox,
-				bile_work,
 				passed: AtomicBool::new(false),
 				cancelled: AtomicBool::new(false),
 				refs: AtomicUsize::new(0),
@@ -289,7 +284,6 @@ pub struct SimpleAsyncNode<DT: DataType, Q: NodeQuery, Map, Func, Marker> {
 	to_release: Vec<Q::HeldDeps>,
 	wake_inbox: Arc<Mutex<Vec<u64>>>,
 	output_inbox: Arc<Mutex<Vec<SimpleOutputMsg<DT>>>>,
-	bile_work: BileWork,
 	_marker: PhantomData<fn() -> Marker>,
 }
 
@@ -569,7 +563,6 @@ impl<DT: DataType, Q: NodeQuery> Default for SimpleUpdateScratch<DT, Q> {
 
 fn update_requests<DT, Q, Map, Func, Marker>(
 	mut params: ParamSet<(Query<&mut SimpleAsyncNode<DT, Q, Map, Func, Marker>>, Q::Access)>, mut scratch: Local<SimpleUpdateScratch<DT, Q>>,
-	bile_work: Res<BileWork>,
 ) where
 	DT: DataType,
 	Q: NodeQuery,
@@ -613,13 +606,11 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 	}
 
 	completed_per_node.resize_with(node_count, Default::default);
-	let mut touched_slots = false;
 	{
 		let mut access = params.p1();
 		for (slots, releases) in slot_batches.iter().zip(initial_to_release.iter_mut()) {
 			if !releases.is_empty() {
 				Q::release_deps(std::mem::take(releases), slots, &mut 0, &mut access);
-				touched_slots = true;
 			}
 		}
 		for (slots, completed) in slot_batches.iter().zip(completed_per_node.iter_mut()) {
@@ -723,7 +714,7 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 								run.dirty_state = run.dirty_state.min(ready_dirty);
 								if entry.any_waiting_satisfied(run.dirty_state) {
 									let SimpleRunPhase::Waiting { query } = run.phase else { unreachable!() };
-									let context = SimpleContext::new(entry_id, run.run_id, node.output_inbox.clone(), node.bile_work.clone());
+									let context = SimpleContext::new(entry_id, run.run_id, node.output_inbox.clone());
 									node.pending_spawns.push(SimplePendingSpawn {
 										entry_id,
 										params: entry.out_params.clone(),
@@ -788,12 +779,10 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 		for ((batch, completed), begun) in batches.iter_mut().zip(completed_per_node.iter()).zip(begun_per_node.iter_mut()) {
 			if !batch.to_release.is_empty() {
 				Q::release_deps(std::mem::take(&mut batch.to_release), &batch.slots, &mut 0, &mut access);
-				touched_slots = true;
 			}
 			for (entry_id, run) in &mut batch.running {
 				if let SimpleRunPhase::Running { query, .. } = &mut run.phase {
 					Q::pump(query, &mut run.deps, completed, entry_id, &mut batch.tracker, &batch.slots, &mut 0, &mut access, &mut run.dirty_state);
-					touched_slots = true;
 				}
 			}
 			begun.clear();
@@ -803,17 +792,13 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 					.map(|(entry_id, target_tick, query_params, _)| (query_params, *target_tick, entry_id.to_raw()))
 					.collect();
 				started_buf.clear();
-				Q::begin_runs(&begin_reqs, wake_inbox, &bile_work, &batch.slots, &mut 0, &mut access, started_buf);
-				touched_slots = true;
+				Q::begin_runs(&begin_reqs, wake_inbox, &batch.slots, &mut 0, &mut access, started_buf);
 				drop(begin_reqs);
 				for ((entry_id, target_tick, _, run_id), (query, deps)) in batch.to_begin.drain(..).zip(started_buf.drain(..)) {
 					begun.push(SimpleBegunRun { entry_id, run_id, target_tick, query, deps });
 				}
 			}
 		}
-	}
-	if touched_slots {
-		bile_work.notify();
 	}
 
 	// Step 3: restore tracker, pumped runs, and queue any immediately-ready begun runs.
@@ -846,7 +831,7 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 				let (input, ready_dirty) = Q::take_output(&mut begun.query, begun.target_tick);
 				if entry.any_waiting_satisfied(ready_dirty) {
 					Q::track_held(&begun.deps, &begun.entry_id, false, &mut node.dep_tracker);
-					let context = SimpleContext::new(begun.entry_id, begun.run_id, node.output_inbox.clone(), node.bile_work.clone());
+					let context = SimpleContext::new(begun.entry_id, begun.run_id, node.output_inbox.clone());
 					node.pending_spawns.push(SimplePendingSpawn {
 						entry_id: begun.entry_id,
 						params: entry.out_params.clone(),
@@ -1061,8 +1046,6 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 		Marker: 'static,
 		Func: NodeFunction<DT::Params, SimpleSender<DT>, Marker, Query = Q>,
 	{
-		app.init_resource::<BileWork>();
-		let bile_work = app.world().resource::<BileWork>().clone();
 		let mut slots = Vec::new();
 		Q::register_and_spawn_slots(app, &mut slots);
 		let _ = Func::SysParam::init_state(app.world_mut());
@@ -1090,35 +1073,39 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 				to_release: Vec::new(),
 				wake_inbox: Arc::new(Mutex::new(Vec::new())),
 				output_inbox: Arc::new(Mutex::new(Vec::new())),
-				bile_work,
 				_marker: PhantomData,
 			},
 		));
 		register_node_once::<SimpleAsyncNode<DT, Q, Map, Func, Marker>>(app, |app| {
 			app.add_systems(
-				crate::CancelSchedule,
-				cancel::<DT, Q, Map, Func, Marker>.run_if(
-					|nodes: Query<&simple_api::Cancels<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>| {
-						nodes.iter().any(|n| !n.is_empty())
-					},
-				),
-			);
-			app.add_systems(
-				RequestSchedule,
+				Update,
 				(
+					cancel::<DT, Q, Map, Func, Marker>
+						.in_set(BileDataSet)
+						.after(crate::simple::DataSet::<DT>::Cancel)
+						.run_if(|nodes: Query<&simple_api::Cancels<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>| {
+							nodes.iter().any(|n| !n.is_empty())
+						}),
 					cost::<DT, Q, Map, Func, Marker>
 						.in_set(crate::simple::DataSet::<DT>::ReturnCosts)
 						.run_if(simple_api::CostRequests::<DT>::pending),
-					handle::<DT, Q, Map, Func, Marker>.run_if(
-						|nodes: Query<&simple_api::Requests<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>| {
+					handle::<DT, Q, Map, Func, Marker>
+						.in_set(BileDataSet)
+						.after(crate::simple::DataSet::<DT>::RequestData)
+						.run_if(|nodes: Query<&simple_api::Requests<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>| {
 							nodes.iter().any(|n| !n.is_empty())
-						},
-					),
+						}),
 					update_requests::<DT, Q, Map, Func, Marker>
+						.in_set(BileDataSet)
 						.after(handle::<DT, Q, Map, Func, Marker>)
+						.after(cancel::<DT, Q, Map, Func, Marker>)
 						.run_if(|nodes: Query<&SimpleAsyncNode<DT, Q, Map, Func, Marker>>, slots: Query<&SlotActivity>| {
 							nodes.iter().any(|node| node.needs_update() || SlotActivity::any_completed(&node.slots, &slots))
 						}),
+					pass_outputs::<DT, Q, Map, Func, Marker>
+						.in_set(BileDataSet)
+						.before(crate::simple::DataSet::<DT>::PassData)
+						.run_if(|nodes: Query<&SimpleAsyncNode<DT, Q, Map, Func, Marker>>| nodes.iter().any(|node| node.has_output())),
 				),
 			);
 			app.add_systems(
@@ -1134,11 +1121,6 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 				spawn_ready_tasks::<DT, Q, Map, Func, Marker>.run_if(|nodes: Query<&SimpleAsyncNode<DT, Q, Map, Func, Marker>>| {
 					nodes.iter().any(|node| node.has_pending_spawns())
 				}),
-			);
-			app.add_systems(
-				crate::PassDataSchedule,
-				pass_outputs::<DT, Q, Map, Func, Marker>
-					.run_if(|nodes: Query<&SimpleAsyncNode<DT, Q, Map, Func, Marker>>| nodes.iter().any(|node| node.has_output())),
 			);
 		});
 	}

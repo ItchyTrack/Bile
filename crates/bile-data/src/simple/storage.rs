@@ -6,17 +6,13 @@ use smallvec::SmallVec;
 
 use super::{diff, fulfiller_api as fulfiller, requester_api as requester};
 use crate::{
-	BileNotifier,
-	CancelSchedule,
 	DataType,
 	DirtyNotifier,
 	DirtyState,
 	IdMap,
 	ParamId,
 	ParamIdAllocator,
-	PassDataSchedule,
 	PropagateDirtySchedule,
-	RequestSchedule,
 	StateTick,
 	cancel_range::{CancelRange, cancel_sorted},
 	simple::DataSet,
@@ -110,7 +106,6 @@ impl<DT: DataType> Storage<DT> {
 
 	fn cancel(
 		&mut self, fulfillers: &mut Query<&mut fulfiller::Cancels<DT>>, entity: Entity, cancel: fulfiller::CancelArgs,
-		bile_work: &mut BileNotifier,
 	) {
 		let fulfiller::CancelArgs { param_id, range } = cancel;
 		let Some(entry) = self.entries.get_mut(param_id) else { return };
@@ -127,7 +122,6 @@ impl<DT: DataType> Storage<DT> {
 		let mut send = |entity, range| {
 			if let Ok(mut inbox) = fulfillers.get_mut(entity) {
 				inbox.push(fulfiller::CancelArgs { param_id, range });
-				bile_work.notify();
 			}
 		};
 		if entry.requesters.is_empty() {
@@ -156,7 +150,6 @@ impl<DT: DataType> Storage<DT> {
 
 fn cancels<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>, mut fulfillers: Query<&mut fulfiller::Cancels<DT>>, mut requests: Query<(Entity, &mut requester::Cancels<DT>)>,
-	mut bile_work: BileNotifier,
 ) {
 	for (entity, mut column) in &mut requests {
 		for requester::CancelArgs { param_id: local, range } in column.drain(..) {
@@ -169,7 +162,7 @@ fn cancels<DT: DataType>(
 				param_id
 			};
 			if let Some(param_id) = param_id {
-				storage.cancel(&mut fulfillers, entity, fulfiller::CancelArgs { param_id, range }, &mut bile_work);
+				storage.cancel(&mut fulfillers, entity, fulfiller::CancelArgs { param_id, range });
 			}
 		}
 	}
@@ -206,7 +199,7 @@ fn requests<DT: DataType>(
 
 fn passes<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>, mut fulfillers: Query<(Entity, &mut fulfiller::Passes<DT>)>, mut appliers: Query<(Entity, &mut diff::Passes<DT>)>,
-	mut replies: Query<&mut requester::Passed<DT>>, mut bile_work: BileNotifier,
+	mut replies: Query<&mut requester::Passed<DT>>,
 ) {
 	let storage = &mut *storage;
 	let mut delivered = Vec::new();
@@ -254,7 +247,6 @@ fn passes<DT: DataType>(
 				&& let Ok(mut replies) = replies.get_mut(entity)
 			{
 				replies.push(requester::PassDataArgs { param_id: interest.local, dirty_state: stored.dirty_state, data: stored.data.clone() });
-				bile_work.notify();
 			}
 			true
 		});
@@ -266,7 +258,7 @@ fn passes<DT: DataType>(
 fn dirty<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>, mut dirties: Query<&mut fulfiller::Dirties<DT>>, mut failures: Query<(Entity, &mut fulfiller::Failures<DT>)>,
 	mut replies: Query<&mut requester::Dirtied<DT>>, mut failed_replies: Query<&mut requester::Failed<DT>>, tick: Res<StateTick>,
-	mut work: DirtyNotifier, mut bile_work: BileNotifier,
+	mut work: DirtyNotifier,
 ) {
 	let storage = &mut *storage;
 	let dirtied_tick = tick.dirtied_tick();
@@ -335,7 +327,6 @@ fn dirty<DT: DataType>(
 					let oldest = args.oldest.max(max_kept_below);
 					if let Ok(mut out) = failed_replies.get_mut(entity) {
 						out.push(requester::FailArgs { param_id: interest.local, oldest });
-						bile_work.notify();
 					}
 				}
 				!interest.waiting.is_empty() || !interest.used.is_empty()
@@ -348,7 +339,7 @@ fn dirty<DT: DataType>(
 fn dispatch<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>, mut costs: ResMut<fulfiller::CostRequests<DT>>, mut diff_costs: ResMut<diff::CostRequests<DT>>,
 	mut fulfillers: Query<(Entity, &mut fulfiller::Costs<DT>)>, mut appliers: Query<(Entity, &mut diff::Costs<DT>)>,
-	mut requests: Query<&mut fulfiller::Requests<DT>>, mut diff_requests: Query<&mut diff::Requests<DT>>, mut bile_work: BileNotifier,
+	mut requests: Query<&mut fulfiller::Requests<DT>>, mut diff_requests: Query<&mut diff::Requests<DT>>,
 ) {
 	let storage = &mut *storage;
 	for (_, node) in &fulfillers {
@@ -376,7 +367,6 @@ fn dispatch<DT: DataType>(
 			let data = entry.stored.as_ref().expect("diff candidate has a base").data.clone();
 			let request = storage.diffs.start(entity, candidate, data);
 			diff_requests.get_mut(entity).unwrap().push(request);
-			bile_work.notify();
 		} else if let Some((_, entity)) = regular {
 			if let Some(ticks) = entry.fulfillers.get_mut(&entity) {
 				if let Err(pos) = ticks.binary_search(&tick) {
@@ -386,7 +376,6 @@ fn dispatch<DT: DataType>(
 				entry.fulfillers.insert(entity, smallvec::smallvec![tick]);
 			}
 			requests.get_mut(entity).unwrap().push(arg);
-			bile_work.notify();
 		} else {
 			panic!("No fulfiller of {} can fulfill the request", std::any::type_name::<DT>());
 		}
@@ -422,25 +411,19 @@ impl BileAddSimpleStorage for App {
 				}),
 			)
 			.add_systems(
-				CancelSchedule,
-				cancels::<DT>
-					.in_set(DataSet::<DT>::Cancel)
-					.run_if(|requests: Query<&requester::Cancels<DT>>| requests.iter().any(|r| !r.is_empty())),
-			)
-			.add_systems(
-				RequestSchedule,
+				Update,
 				(
+					cancels::<DT>
+						.in_set(DataSet::<DT>::Cancel)
+						.run_if(|requests: Query<&requester::Cancels<DT>>| requests.iter().any(|r| !r.is_empty())),
 					requests::<DT>
 						.in_set(DataSet::<DT>::RequestCosts)
 						.run_if(|requests: Query<&requester::Requests<DT>>| requests.iter().any(|r| !r.is_empty())),
 					dispatch::<DT>.in_set(DataSet::<DT>::RequestData).run_if(fulfiller::CostRequests::<DT>::pending),
+					passes::<DT>.in_set(DataSet::<DT>::PassData).run_if(|nodes: Query<&fulfiller::Passes<DT>>, appliers: Query<&diff::Passes<DT>>| {
+						nodes.iter().any(|n| !n.is_empty()) || appliers.iter().any(|a| !a.is_empty())
+					}),
 				),
-			)
-			.add_systems(
-				PassDataSchedule,
-				passes::<DT>.in_set(DataSet::<DT>::PassData).run_if(|nodes: Query<&fulfiller::Passes<DT>>, appliers: Query<&diff::Passes<DT>>| {
-					nodes.iter().any(|n| !n.is_empty()) || appliers.iter().any(|a| !a.is_empty())
-				}),
 			)
 	}
 }

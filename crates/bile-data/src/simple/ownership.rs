@@ -1,16 +1,15 @@
 //! Data with one owner at a time. The owner is the only fulfiller that accepts requests for the data.
 //!
-//! Ownership only defines the take step before [`BileDataSchedule`](crate::BileDataSchedule) via [`OwnershipSet<DT>`]
-//! and the [`Take<DT>`] column recording which parameters were taken and at what tick. How a source reacts to losing
-//! ownership (for example, failing outstanding requests after [`OwnershipSet<DT>`] and before `BileDataSchedule`) is up to
-//! the implementation.
+//! Ownership only defines the take step via [`OwnershipSet<DT>`] and the [`Take<DT>`] column recording which parameters were
+//! taken and at what tick. How a source reacts to losing ownership (for example, failing outstanding requests after
+//! [`OwnershipSet<DT>`] in [`PreStateUpdateSchedule`](crate::PreStateUpdateSchedule)) is up to the implementation.
 
 use std::marker::PhantomData;
 
 use crate::{DataType, setup::DirtiedTick};
 use bevy::prelude::*;
 
-/// Single marker set for systems that take ownership of `DT` before [`BileDataSchedule`](crate::BileDataSchedule).
+/// Single marker set for systems that take ownership of `DT` before dirty propagation.
 ///
 /// Systems reacting to [`Take<DT>`] order `.after(OwnershipSet::<DT>::default())`.
 #[derive(SystemSet)]

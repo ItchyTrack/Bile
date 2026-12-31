@@ -1,7 +1,7 @@
 //! Streaming columns for requesters. Each requester owns its request, cancel, and reply columns using requester-local
 //! [`RequesterParamId`] and [`RequesterStreamId`]. Storage remaps them per requester entity to shared upstream work.
 use super::fulfiller_api::StreamId;
-use crate::{ArenaId, BileNotifier, DataType, DirtyState, ParamId, PreBileTickSchedule, bile_column, cancel_range::CancelRange, setup::DirtiedTick};
+use crate::{ArenaId, DataType, DirtyState, ParamId, bile_column, cancel_range::CancelRange, setup::DirtiedTick};
 use bevy::prelude::*;
 
 /// Requester <-> Storage parameter ID
@@ -39,10 +39,6 @@ pub struct RequestArgs<DT: DataType> {
 }
 bile_column!(Requests<DT>, RequestArgs<DT>);
 
-pub fn notify_requests<DT: DataType>(items: Query<&Requests<DT>>, mut work: BileNotifier) {
-	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
-}
-
 /// Cancellation sent from a requester to storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CancelArgs {
@@ -50,10 +46,6 @@ pub struct CancelArgs {
 	pub range: CancelRange,
 }
 bile_column!(Cancels<DT>, CancelArgs);
-
-pub fn notify_cancels<DT: DataType>(items: Query<&Cancels<DT>>, mut work: BileNotifier) {
-	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
-}
 
 /// Invalidation sent from storage to a requester. Always applies to the current state tick.
 pub struct DirtyDataArgs<DT: DataType> {
@@ -96,7 +88,5 @@ impl<DT: DataType> Default for RequesterApiPlugin<DT> {
 }
 
 impl<DT: DataType> Plugin for RequesterApiPlugin<DT> {
-	fn build(&self, app: &mut App) {
-		app.add_systems(PreBileTickSchedule, (notify_requests::<DT>, notify_cancels::<DT>));
-	}
+	fn build(&self, _app: &mut App) {}
 }

@@ -1,7 +1,7 @@
 use std::num::NonZeroU64;
 
 use bevy::prelude::*;
-use bile_data::{ArenaId, BileDataPlugin, BileDataSchedule, IdAllocator, IdMap};
+use bile_data::{ArenaId, BileDataPlugin, BileDataSet, IdAllocator, IdMap};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -116,8 +116,8 @@ impl Plugin for SceneNodePlugin {
 			.add_observer(on_insert_scene_node_id)
 			.add_observer(on_remove_scene_node_id)
 			.add_systems(
-				BileDataSchedule,
-				update_scene_bvhs.after(bile_data::setup::run).after(crate::storage::LoadSceneNodes),
+				Update,
+				update_scene_bvhs.after(BileDataSet).after(crate::storage::LoadSceneNodes),
 			);
 	}
 }

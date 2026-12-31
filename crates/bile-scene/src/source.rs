@@ -32,7 +32,8 @@ impl SceneNodeRequest {
 ///
 /// Changing the owner of a node does not change which nodes exist. When a node without a parent is taken, the previous source
 /// stops listing it and its descendants, and the new source starts listing the same nodes. Neither of them dirties its list for
-/// that. The node has to be taken after `PropagateDirtySchedule` and before [`CancelSchedule`](bile_data::CancelSchedule), when both
+/// that. The node has to be taken in [`PreStateUpdateSchedule`](bile_data::PreStateUpdateSchedule) before
+/// [`PropagateDirtySchedule`](bile_data::PropagateDirtySchedule) and before requests are handled, when both
 /// sources have the same requests.
 ///
 /// There are two cases in which a list has to be dirtied, with `None` as the diff. The previous source does it if it listed an

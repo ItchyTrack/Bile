@@ -3,7 +3,6 @@ use bevy::prelude::*;
 use bile_data::{
 	DirtyState,
 	ParamId,
-	StateTick,
 	simple::{fulfiller_api as simple_api, ownership::Take},
 	streaming::{fulfiller_api as streaming_api, gather},
 };
@@ -55,7 +54,7 @@ impl SceneStore {
 		self.nodes.contains_key(&id) || self.groups.key(id).is_some() || self.readers.contains_key(&id)
 	}
 
-	fn owns(&self, id: SceneNodeId, allowed_tick: DirtyState, now: DirtyState) -> bool {
+	fn owns(&self, id: SceneNodeId, allowed_tick: DirtyState) -> bool {
 		if let Some(&awaited) = self.awaited.get(&id) {
 			return allowed_tick > awaited;
 		}
@@ -63,9 +62,9 @@ impl SceneStore {
 			return true;
 		}
 		if let Some(&(_, lost_at, _)) = self.handoff.get(&id) {
-			return lost_at == now && allowed_tick <= lost_at;
+			return allowed_tick <= lost_at;
 		}
-		self.lost.iter().any(|node| node.id == id && node.dirty_state == now && allowed_tick <= node.dirty_state)
+		self.lost.iter().any(|node| node.id == id && allowed_tick <= node.dirty_state)
 	}
 
 	fn children(&self, id: SceneNodeId) -> FxHashSet<SceneNodeId> {
@@ -280,9 +279,8 @@ pub(super) fn pass_nodes(mut store: Single<&mut SceneStore>, mut passer: Single<
 impl SceneStore {
 	pub(super) fn register(app: &mut App) { register_scene_source::<Self, _, _, _, _>(app, Self::cost, Self::cancel, Self::handle, Self::transfer); }
 
-	fn cost(mut costs: SceneCosts<Self>, tick: Res<StateTick>) {
-		let now = DirtyState::Dirty(tick.dirtied_tick());
-		costs.bid(|source, id, allowed_tick| source.owns(id, allowed_tick, now));
+	fn cost(mut costs: SceneCosts<Self>) {
+		costs.bid(Self::owns);
 	}
 
 	fn cancel(

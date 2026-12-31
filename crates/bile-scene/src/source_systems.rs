@@ -4,8 +4,9 @@ use bevy::{
 	prelude::*,
 };
 use bile_data::{
+	BileDataSet,
 	DirtyState,
-	RequestSchedule,
+	PreStateUpdateSchedule,
 	simple,
 	simple::{
 		fulfiller_api as api,
@@ -19,6 +20,18 @@ use bile_data::{
 };
 
 use crate::{SceneChildrenData, SceneNodeData, SceneNodeId, SceneNodesData};
+
+/// Runs after [`OwnershipSet<SceneNodeData>`] in [`PreStateUpdateSchedule`] when sources handle lost ownership.
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SceneSourceTransfer;
+
+/// Runs after cancels for all three scene data types have been distributed.
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SceneSourceCancel;
+
+/// Runs after requests for all three scene data types have been distributed.
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SceneSourceHandle;
 
 /// A node and its list of children are always provided by the same owner.
 #[derive(SystemParam)]
@@ -60,27 +73,35 @@ pub fn register_scene_source<C: Component, Cost, Cancel, Handle, Transfer>(
 		.register_required_components::<C, api::Failures<SceneNodeData>>()
 		.register_required_components::<C, Take<SceneNodeData>>()
 		.add_systems(
-			Update,
+			PreStateUpdateSchedule,
 			transfer
+				.in_set(SceneSourceTransfer)
 				.after(OwnershipSet::<SceneNodeData>::default())
 				.run_if(|nodes: Query<&Take<SceneNodeData>, With<C>>| nodes.iter().any(|n| !n.is_empty())),
 		)
 		.add_systems(
-			bile_data::CancelSchedule,
-			cancel
-				.after(streaming::gather::cancel::<SceneNodesData>)
-				.run_if(has_cancels::<C>),
-		)
-		.add_systems(
-			RequestSchedule,
+			Update,
 			(
-				cost.in_set(simple::DataSet::<SceneNodeData>::ReturnCosts).in_set(streaming::DataSet::<SceneChildrenData>::ReturnCosts).run_if(
-					|nodes: Res<api::CostRequests<SceneNodeData>>, children: Res<stream::CostRequests<SceneChildrenData>>| {
+				cancel
+					.in_set(SceneSourceCancel)
+					.in_set(BileDataSet)
+					.after(streaming::gather::cancel::<SceneNodesData>)
+					.after(simple::DataSet::<SceneNodeData>::Cancel)
+					.after(streaming::DataSet::<SceneChildrenData>::Cancel)
+					.run_if(has_cancels::<C>),
+				cost
+					.in_set(simple::DataSet::<SceneNodeData>::ReturnCosts)
+					.in_set(streaming::DataSet::<SceneChildrenData>::ReturnCosts)
+					.run_if(|nodes: Res<api::CostRequests<SceneNodeData>>, children: Res<stream::CostRequests<SceneChildrenData>>| {
 						!nodes.is_empty() || !children.is_empty()
-					},
-				),
+					}),
 				handle
+					.in_set(SceneSourceHandle)
+					.in_set(BileDataSet)
+					.after(SceneSourceCancel)
 					.after(streaming::gather::distribute::<SceneNodesData>)
+					.after(simple::DataSet::<SceneNodeData>::RequestData)
+					.after(streaming::DataSet::<SceneChildrenData>::RequestData)
 					.run_if(has_input::<C>),
 			),
 		);

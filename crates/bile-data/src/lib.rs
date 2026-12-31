@@ -4,12 +4,12 @@
 //! Parameter and stream IDs in those columns are local to the requester. Storage
 //! maps them to shared work and sends the original IDs back with each reply.
 //!
-//! Each API orders its storage and node systems per data type. For example,
-//! [`simple::DataSet`] orders cost collection, bidding and dispatch.
-//! [`BileDataSchedule`] runs only while [`BileWork`] is set (up to 4 iterations),
-//! advancing [`StateTick`] after each iteration. Within each iteration,
-//! [`PropagateDirtySchedule`] loops while [`DirtyWork`] is set. See [`simple::requester_api`],
-//! [`simple::fulfiller_api`], [`streaming::requester_api`], and [`streaming::fulfiller_api`].
+//! Each API orders its storage and node systems per data type inside [`BileDataSet`].
+//! For example, [`simple::DataSet`] orders cancel, cost collection, bidding, dispatch,
+//! and delivery. [`setup::run_state_update`] runs [`PreStateUpdateSchedule`], loops
+//! [`PropagateDirtySchedule`] while [`DirtyWork`] is set, and advances [`StateTick`].
+//! See [`simple::requester_api`], [`simple::fulfiller_api`], [`streaming::requester_api`],
+//! and [`streaming::fulfiller_api`].
 
 pub mod async_compute;
 pub mod setup;
@@ -28,22 +28,18 @@ pub use column::BileColumn;
 pub use id::{ArenaId, IdAllocator, IdMap};
 pub use params::{ParamId, ParamIdAllocator};
 pub use setup::{
-	BileDataSchedule,
-	BileNotifier,
-	BileWork,
-	CancelSchedule,
+	BileDataSet,
 	DataType,
 	DirtyNotifier,
 	DirtyState,
 	DirtyWork,
 	Notifier,
-	PassDataSchedule,
-	PreBileTickSchedule,
 	PrePropagateDirtySchedule,
+	PreStateUpdateSchedule,
 	PropagateDirtySchedule,
-	RequestSchedule,
 	StateTick,
 	WorkFlag,
+	run_state_update,
 };
 
 #[derive(Default)]

@@ -1,33 +1,19 @@
 //! Gather fans each request out to every producer and finishes once all of them have finished.
 use super::{DataSet, fulfiller_api::*};
-use crate::{BileNotifier, CancelSchedule, DataType, DirtyNotifier, DirtyState, ParamId, PassDataSchedule, PreBileTickSchedule, PrePropagateDirtySchedule, PropagateDirtySchedule, RequestSchedule, bile_column, bile_resource_column};
+use crate::{BileDataSet, DataType, DirtyNotifier, DirtyState, ParamId, PrePropagateDirtySchedule, PropagateDirtySchedule, bile_column, bile_resource_column};
 use bevy::prelude::*;
 use rustc_hash::FxHashMap;
 use small_map::FxSmallSet;
 use smallvec::SmallVec;
 
 bile_column!(ProducerPushes<DT>, PushArgs<DT>);
-pub fn notify_producer_pushes<DT: DataType>(items: Query<&ProducerPushes<DT>>, mut work: BileNotifier) {
-	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
-}
-
 bile_column!(ProducerFinishes<DT>, StreamId);
-pub fn notify_producer_finishes<DT: DataType>(items: Query<&ProducerFinishes<DT>>, mut work: BileNotifier) {
-	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
-}
-
 bile_column!(ProducerDirties<DT>, DirtyDataArgs<DT>);
-pub fn notify_producer_dirties<DT: DataType>(items: Query<&ProducerDirties<DT>>, mut work: BileNotifier) {
-	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
-}
 pub fn notify_producer_dirties_dirty<DT: DataType>(items: Query<&ProducerDirties<DT>>, mut work: DirtyNotifier) {
 	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
 }
 
 bile_column!(ProducerFailures<DT>, FailArgs);
-pub fn notify_producer_failures<DT: DataType>(items: Query<&ProducerFailures<DT>>, mut work: BileNotifier) {
-	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
-}
 pub fn notify_producer_failures_dirty<DT: DataType>(items: Query<&ProducerFailures<DT>>, mut work: DirtyNotifier) {
 	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
 }
@@ -61,7 +47,6 @@ pub fn distribute<DT: DataType>(
 	gather: Single<(&mut Gather<DT>, &mut Requests<DT>, &mut Finishes<DT>)>,
 	producers: Query<Entity, With<ProducerFinishes<DT>>>,
 	mut shared: ResMut<GatherRequests<DT>>,
-	mut bile_work: BileNotifier,
 ) {
 	if !shared.is_empty() {
 		shared.clear();
@@ -73,7 +58,6 @@ pub fn distribute<DT: DataType>(
 	let entities: SmallVec<[Entity; 4]> = producers.iter().collect();
 	if entities.is_empty() {
 		finishes.extend(node.drain(..).map(|request| request.stream_id));
-		bile_work.notify();
 		return;
 	}
 	for request in node.iter() {
@@ -85,7 +69,6 @@ pub fn distribute<DT: DataType>(
 		gather.streams.insert(request.stream_id, Stream { param_id: request.param_id, tick: request.allowed_tick, remaining });
 	}
 	shared.append(&mut *node);
-	bile_work.notify();
 }
 
 /// Producers submit pushes and finishes before this system.
@@ -119,7 +102,7 @@ pub fn collect<DT: DataType>(
 
 /// Producer cancellation handlers run after this system.
 pub fn cancel<DT: DataType>(
-	gather: Single<(&mut Gather<DT>, &mut Cancels<DT>)>, mut shared: ResMut<GatherCancels<DT>>, mut bile_work: BileNotifier,
+	gather: Single<(&mut Gather<DT>, &mut Cancels<DT>)>, mut shared: ResMut<GatherCancels<DT>>,
 ) {
 	if !shared.is_empty() {
 		shared.clear();
@@ -129,7 +112,6 @@ pub fn cancel<DT: DataType>(
 		return;
 	}
 	shared.extend_from_slice(&node);
-	bile_work.notify();
 	let gather = &mut *gather;
 	for CancelArgs { param_id, range } in node.drain(..) {
 		let Some(ids) = gather.by_param.get_mut(&param_id) else { continue };
@@ -209,15 +191,6 @@ impl BileRegisterGather for App {
 			Finishes::<DT>::default(),
 		));
 		self.add_systems(
-			PreBileTickSchedule,
-			(
-				notify_producer_pushes::<DT>,
-				notify_producer_finishes::<DT>,
-				notify_producer_dirties::<DT>,
-				notify_producer_failures::<DT>,
-			),
-		)
-		.add_systems(
 			PrePropagateDirtySchedule,
 			(
 				notify_producer_dirties_dirty::<DT>,
@@ -225,22 +198,27 @@ impl BileRegisterGather for App {
 			),
 		)
 		.add_systems(
-			RequestSchedule,
+			Update,
 			(
 				cost::<DT>.in_set(DataSet::<DT>::ReturnCosts).run_if(CostRequests::<DT>::pending),
-				distribute::<DT>.run_if(
-					|node: Single<&Requests<DT>, With<Gather<DT>>>, shared: Res<GatherRequests<DT>>| {
+				cancel::<DT>
+					.in_set(BileDataSet)
+					.after(DataSet::<DT>::Cancel)
+					.run_if(|node: Single<&Cancels<DT>, With<Gather<DT>>>, shared: Res<GatherCancels<DT>>| {
 						!node.is_empty() || !shared.is_empty()
-					},
-				),
-			),
-		)
-		.add_systems(
-			CancelSchedule,
-			cancel::<DT>.run_if(
-				|node: Single<&Cancels<DT>, With<Gather<DT>>>, shared: Res<GatherCancels<DT>>| {
-					!node.is_empty() || !shared.is_empty()
-				},
+					}),
+				distribute::<DT>
+					.in_set(BileDataSet)
+					.after(DataSet::<DT>::RequestData)
+					.run_if(|node: Single<&Requests<DT>, With<Gather<DT>>>, shared: Res<GatherRequests<DT>>| {
+						!node.is_empty() || !shared.is_empty()
+					}),
+				collect::<DT>
+					.in_set(BileDataSet)
+					.before(DataSet::<DT>::PassData)
+					.run_if(|nodes: Query<(&ProducerPushes<DT>, &ProducerFinishes<DT>)>| {
+						nodes.iter().any(|(n, f)| !n.is_empty() || !f.is_empty())
+					}),
 			),
 		)
 		.add_systems(
@@ -249,12 +227,6 @@ impl BileRegisterGather for App {
 				dirty::<DT>.run_if(|nodes: Query<&ProducerDirties<DT>>| nodes.iter().any(|n| !n.is_empty())),
 				fail::<DT>.run_if(|nodes: Query<&ProducerFailures<DT>>| nodes.iter().any(|n| !n.is_empty())),
 			),
-		)
-		.add_systems(
-			PassDataSchedule,
-			collect::<DT>.run_if(|nodes: Query<(&ProducerPushes<DT>, &ProducerFinishes<DT>)>| {
-				nodes.iter().any(|(n, f)| !n.is_empty() || !f.is_empty())
-			}),
 		)
 	}
 }

@@ -10,7 +10,7 @@
 
 use bevy::prelude::*;
 use bile_components::AddComponentData;
-use bile_data::{BileNotifier, CancelSchedule, PassDataSchedule, RequestSchedule, async_compute::BileAddAsyncComputeSimple, simple::requester_api as simple_api};
+use bile_data::{BileDataSet, PreStateUpdateSchedule, async_compute::BileAddAsyncComputeSimple, simple::{self, requester_api as simple_api}};
 use bile_scene::{SceneNodeId, store::SceneStorePlugin};
 
 mod camera;
@@ -39,22 +39,21 @@ impl Plugin for SceneryPlugin {
 			.register_required_components::<ScenerySource, simple_api::Passed<crate::heightmap::Heightmap>>()
 			.register_required_components::<ScenerySource, simple_api::Failed<crate::heightmap::Heightmap>>()
 			.add_systems(
-				bile_data::PassDataSchedule,
-				(|mut nodes: Query<(&mut ScenerySource, &mut simple_api::Passed<crate::heightmap::Heightmap>, &mut simple_api::Failed<crate::heightmap::Heightmap>)>,
-				  mut bile_work: BileNotifier| {
+				Update,
+				(|mut nodes: Query<(&mut ScenerySource, &mut simple_api::Passed<crate::heightmap::Heightmap>, &mut simple_api::Failed<crate::heightmap::Heightmap>)>| {
 					for (mut node, mut data, mut end) in &mut nodes {
 						if !data.is_empty() {
 							node.pass_data(&*data);
 							data.clear();
-							bile_work.notify();
 						}
 						if !end.is_empty() {
 							node.fail(&*end);
 							end.clear();
-							bile_work.notify();
 						}
 					}
 				})
+				.in_set(BileDataSet)
+				.after(simple::DataSet::<crate::heightmap::Heightmap>::PassData)
 				.run_if(|nodes: Query<(&simple_api::Passed<crate::heightmap::Heightmap>, &simple_api::Failed<crate::heightmap::Heightmap>), With<ScenerySource>>| {
 					nodes.iter().any(|(a, b)| !a.is_empty() || !b.is_empty())
 				}),
@@ -65,26 +64,35 @@ impl Plugin for SceneryPlugin {
 			.compute_simple::<SceneryMesh>()
 			.run(build_scenery_mesh)
 			.add_systems(Startup, (add_materials, spawn_loader))
-			.add_systems(Update, (follow_camera, edit_scenery, draw_unloaded_nodes, want_meshes, dirty_lists))
+			.add_systems(Update, (follow_camera, edit_scenery, draw_unloaded_nodes, want_meshes))
+			.add_systems(PreStateUpdateSchedule, dirty_lists.after(bile_scene::SceneSourceTransfer))
 			.add_systems(PostUpdate, add_scenery_materials)
 			.add_systems(
 				bile_data::PropagateDirtySchedule,
 				(ScenerySource::dirty_data, dirty_rocks).chain(),
 			)
 			.add_systems(
-				CancelSchedule,
-				cancel_ground,
-			)
-			.add_systems(
-				RequestSchedule,
-				restart_stale_ground,
-			)
-			.add_systems(
-				PassDataSchedule,
+				Update,
 				(
-					pass_lists.before(bile_data::streaming::gather::collect::<bile_scene::SceneNodesData>),
-					pass_children_lists,
-					pass_nodes,
+					cancel_ground
+						.in_set(BileDataSet)
+						.after(bile_scene::SceneSourceCancel),
+					restart_stale_ground
+						.in_set(BileDataSet)
+						.after(bile_scene::SceneSourceHandle)
+						.before(simple::DataSet::<crate::heightmap::Heightmap>::RequestCosts),
+					pass_lists
+						.in_set(BileDataSet)
+						.after(bile_scene::SceneSourceHandle)
+						.before(bile_data::streaming::gather::collect::<bile_scene::SceneNodesData>),
+					pass_children_lists
+						.in_set(BileDataSet)
+						.after(bile_scene::SceneSourceHandle)
+						.before(bile_data::streaming::DataSet::<bile_scene::SceneChildrenData>::PassData),
+					pass_nodes
+						.in_set(BileDataSet)
+						.after(bile_scene::SceneSourceHandle)
+						.before(simple::DataSet::<bile_scene::SceneNodeData>::PassData),
 				),
 			);
 		app.world_mut().spawn((Name::new("ScenerySource"), ScenerySource::new()));

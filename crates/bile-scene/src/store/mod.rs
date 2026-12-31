@@ -10,16 +10,14 @@
 
 use bevy::prelude::*;
 use bile_data::{
-	BileNotifier,
-	CancelSchedule,
+	BileDataSet,
 	DirtyState,
 	IdMap,
 	ParamId,
-	PassDataSchedule,
+	PreStateUpdateSchedule,
 	PropagateDirtySchedule,
-	RequestSchedule,
-	simple::{ownership::OwnershipSet, requester_api as simple_api},
-	streaming::{fulfiller_api::StreamId, requester_api as streaming_api},
+	simple::{self, ownership::OwnershipSet, requester_api as simple_api},
+	streaming::{self, fulfiller_api::StreamId, requester_api as streaming_api},
 };
 use bile_math::NonZeroRegion;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -165,7 +163,7 @@ impl Plugin for SceneStorePlugin {
 			.register_required_components::<ForeignChildren, streaming_api::Pushed<crate::SceneChildrenData>>()
 			.register_required_components::<ForeignChildren, streaming_api::Finished<crate::SceneChildrenData>>()
 			.add_systems(
-				PassDataSchedule,
+				Update,
 				(
 					(|mut nodes: Query<(&mut ForeignNodes, &mut simple_api::Passed<crate::SceneNodeData>, &mut simple_api::Failed<crate::SceneNodeData>)>| {
 						for (mut node, mut data, mut end) in &mut nodes {
@@ -179,6 +177,8 @@ impl Plugin for SceneStorePlugin {
 							}
 						}
 					})
+					.in_set(BileDataSet)
+					.after(simple::DataSet::<crate::SceneNodeData>::PassData)
 					.run_if(|nodes: Query<(&simple_api::Passed<crate::SceneNodeData>, &simple_api::Failed<crate::SceneNodeData>), With<ForeignNodes>>| {
 						nodes.iter().any(|(a, b)| !a.is_empty() || !b.is_empty())
 					}),
@@ -193,6 +193,8 @@ impl Plugin for SceneStorePlugin {
 							}
 						}
 					})
+					.in_set(BileDataSet)
+					.after(streaming::DataSet::<crate::SceneChildrenData>::PassData)
 					.run_if(|nodes: Query<(&streaming_api::Pushed<crate::SceneChildrenData>, &streaming_api::Finished<crate::SceneChildrenData>), With<ForeignChildren>>| {
 						nodes.iter().any(|(a, b)| !a.is_empty() || !b.is_empty())
 					}),
@@ -201,24 +203,22 @@ impl Plugin for SceneStorePlugin {
 			.add_systems(
 				PropagateDirtySchedule,
 				(
-					(|mut nodes: Query<(&mut ForeignNodes, &mut simple_api::Dirtied<crate::SceneNodeData>)>, mut bile_work: BileNotifier| {
+					(|mut nodes: Query<(&mut ForeignNodes, &mut simple_api::Dirtied<crate::SceneNodeData>)>| {
 						for (mut node, mut data) in &mut nodes {
 							if !data.is_empty() {
 								node.dirty_data(&*data);
 								data.clear();
-								bile_work.notify();
 							}
 						}
 					})
 					.run_if(|nodes: Query<&simple_api::Dirtied<crate::SceneNodeData>, With<ForeignNodes>>| {
 						nodes.iter().any(|r| !r.is_empty())
 					}),
-					(|mut nodes: Query<(&mut ForeignChildren, &mut streaming_api::Dirtied<crate::SceneChildrenData>)>, mut bile_work: BileNotifier| {
+					(|mut nodes: Query<(&mut ForeignChildren, &mut streaming_api::Dirtied<crate::SceneChildrenData>)>| {
 						for (mut node, mut data) in &mut nodes {
 							if !data.is_empty() {
 								node.dirty_data(&*data);
 								data.clear();
-								bile_work.notify();
 							}
 						}
 					})
@@ -228,35 +228,44 @@ impl Plugin for SceneStorePlugin {
 				),
 			);
 		app.add_systems(
-			Update,
+			PreStateUpdateSchedule,
 			(
 				take_nodes.in_set(OwnershipSet::<crate::SceneNodeData>::default()),
-				(apply_edits, update_lists, update_children_lists, dirty_nodes)
+				(update_lists, update_children_lists, dirty_nodes)
 					.chain()
-					.after(OwnershipSet::<crate::SceneNodeData>::default()),
+					.after(crate::SceneSourceTransfer),
 			),
 		)
 		.add_systems(
-			CancelSchedule,
+			Update,
 			(
-				cancel_foreign_nodes,
-				cancel_foreign_children,
-			),
-		)
-		.add_systems(
-			RequestSchedule,
-			(
-				request_foreign_nodes,
-				request_foreign_children,
-			)
-				.chain(),
-		)
-		.add_systems(
-			PassDataSchedule,
-			(
-				pass_lists.before(bile_data::streaming::gather::collect::<crate::SceneNodesData>),
-				pass_children_lists,
-				pass_nodes,
+				apply_edits.before(bile_data::run_state_update),
+				cancel_foreign_nodes
+					.in_set(BileDataSet)
+					.before(simple::DataSet::<crate::SceneNodeData>::Cancel),
+				cancel_foreign_children
+					.in_set(BileDataSet)
+					.before(streaming::DataSet::<crate::SceneChildrenData>::Cancel),
+				request_foreign_nodes
+					.in_set(BileDataSet)
+					.after(cancel_foreign_nodes)
+					.before(simple::DataSet::<crate::SceneNodeData>::RequestCosts),
+				request_foreign_children
+					.in_set(BileDataSet)
+					.after(cancel_foreign_children)
+					.before(streaming::DataSet::<crate::SceneChildrenData>::RequestCosts),
+				pass_lists
+					.in_set(BileDataSet)
+					.after(crate::SceneSourceHandle)
+					.before(bile_data::streaming::gather::collect::<crate::SceneNodesData>),
+				pass_children_lists
+					.in_set(BileDataSet)
+					.after(crate::SceneSourceHandle)
+					.before(streaming::DataSet::<crate::SceneChildrenData>::PassData),
+				pass_nodes
+					.in_set(BileDataSet)
+					.after(crate::SceneSourceHandle)
+					.before(simple::DataSet::<crate::SceneNodeData>::PassData),
 			),
 		);
 		app.world_mut().spawn((Name::new("SceneStore"), SceneStore::default()));

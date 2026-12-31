@@ -26,6 +26,7 @@ struct ForeignNode {
 	param_id: RequesterParamId,
 	known: bool, // if data was passed
 	waiting: bool,
+	requested_tick: Option<DirtyState>, // allowed_tick of the in-flight request
 	stale: bool, // if it has to be requested again, once it is not waiting
 }
 
@@ -48,7 +49,7 @@ impl ForeignNodes {
 	pub(super) fn pass_data(&mut self, passed: &[PassDataArgs<SceneNodeData>]) {
 		for &PassDataArgs { param_id, dirty_state, .. } in passed {
 			let Some(node) = self.get_mut(param_id) else { continue };
-			*node = ForeignNode { param_id, known: true, waiting: false, stale: dirty_state != DirtyState::UpToDate };
+			*node = ForeignNode { param_id, known: true, waiting: false, requested_tick: None, stale: dirty_state != DirtyState::UpToDate };
 			self.changed = true;
 		}
 	}
@@ -63,7 +64,7 @@ impl ForeignNodes {
 		for &FailArgs { param_id, .. } in fails {
 			let Some(&id) = self.by_param.get(param_id) else { continue };
 			let Some(node) = self.requested.get_mut(&id) else { continue };
-			(node.waiting, node.stale) = (false, true);
+			(node.waiting, node.requested_tick, node.stale) = (false, None, true);
 			self.failed.push(id);
 		}
 	}
@@ -84,11 +85,10 @@ pub(super) fn request_foreign_nodes(
 ) {
 	let (store, mut foreign, mut requests) = store.into_inner();
 	let ForeignNodes { wanted, ids, requested, by_param, .. } = &mut *foreign;
-	let now = DirtyState::Dirty(tick.dirtied_tick());
 	for &id in wanted.iter() {
-		// A handoff needs the previous owner's snapshot. Queue it only if the store still awaits it after cancellation.
+		// A handoff needs the previous owner's snapshot. Queue it once while awaited.
 		let allowed_tick = if let Some(&awaited) = store.awaited.get(&id) {
-			if awaited != now { continue; }
+			if requested.get(&id).is_some_and(|node| node.waiting && node.requested_tick == Some(awaited)) { continue; }
 			awaited
 		} else {
 			if requested.get(&id).is_some_and(|node| node.waiting || !node.stale) { continue; }
@@ -97,9 +97,10 @@ pub(super) fn request_foreign_nodes(
 		let node = requested.entry(id).or_insert_with(|| {
 			let param_id = ids.alloc();
 			by_param.insert(param_id, id);
-			ForeignNode { param_id, known: false, waiting: false, stale: false }
+			ForeignNode { param_id, known: false, waiting: false, requested_tick: None, stale: false }
 		});
 		node.waiting = true;
+		node.requested_tick = Some(allowed_tick);
 		node.stale = false;
 		requests.push(RequestArgs { param_id: node.param_id, params: id, allowed_tick });
 	}

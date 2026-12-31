@@ -1,6 +1,5 @@
 use bevy::prelude::*;
 use bile_data::{
-	BileNotifier,
 	DirtyState,
 	ParamId,
 	StateTick,
@@ -22,8 +21,8 @@ use crate::{SceneNodeAllocator, SceneNodeData, SceneNodeEntry, SceneNodeId, Scen
 
 // ============================ Taking ============================
 
-/// Runs in [`OwnershipSet`](bile_data::simple::ownership::OwnershipSet) in `Update`, using the nodes prepared by
-/// the previous tick's `apply_edits` (re-validating them in case anything changed).
+/// Runs in [`OwnershipSet`](bile_data::simple::ownership::OwnershipSet) in [`PreStateUpdateSchedule`](bile_data::PreStateUpdateSchedule),
+/// using the nodes prepared by `apply_edits` (re-validating them in case anything changed).
 pub(super) fn take_nodes(
 	store: Single<(Entity, &mut SceneStore, &ForeignNodes, &ForeignChildren)>,
 	scene: SceneNodes,
@@ -31,7 +30,6 @@ pub(super) fn take_nodes(
 	mut takes: Query<(Entity, &mut Take<SceneNodeData>)>,
 	tick: Res<StateTick>,
 	streams: Res<bile_data::streaming::storage::Storage<crate::SceneChildrenData>>,
-	mut bile_work: BileNotifier,
 ) {
 	let (store_entity, mut store, foreign, children) = store.into_inner();
 	if store.missing.is_empty() { return; }
@@ -64,7 +62,6 @@ pub(super) fn take_nodes(
 				column.entries.extend(taken.iter().map(|&id| (id, dirtied_tick)));
 			}
 		}
-		bile_work.notify();
 	}
 }
 

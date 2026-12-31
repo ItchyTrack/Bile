@@ -3,15 +3,11 @@ use bevy::{
 	prelude::*,
 };
 use bile_data::{
-	BileDataSchedule,
-	BileNotifier,
-	CancelSchedule,
+	BileDataSet,
 	DataType,
 	DirtyState,
 	ParamId,
-	PassDataSchedule,
 	PropagateDirtySchedule,
-	RequestSchedule,
 	cancel_range::CancelRange,
 	simple::{
 		DataSet,
@@ -157,37 +153,26 @@ fn dirty<DT: ComponentData>(
 	mut storage: ResMut<ComponentStorage<DT>>, mut io: DirtyIo<DT>, components: Query<&DT::Component>,
 ) {
 	let ComponentStorage { entity, core, moved, unsatisfied, .. } = &mut *storage;
-	let mut queued = false;
 	core.receive_dirty(&mut io, |h| read::<DT>(h, &components), None, |event| {
 		match event {
 			DirtyEvent::Changed(id) => {
 				moved.insert(id);
 				unsatisfied.insert(id);
-				queued = true;
 			}
 			DirtyEvent::Failed(requester, id) if requester == *entity => {
 				unsatisfied.insert(id);
-				queued = true;
 			}
 			_ => {}
 		}
 	});
-	if queued {
-		io.bile_work.notify();
-	}
 }
 
 fn passes<DT: ComponentData>(mut storage: ResMut<ComponentStorage<DT>>, mut io: PassIo<DT>) {
 	let storage = &mut *storage;
-	let mut queued = false;
 	storage.core.receive_passes(&mut io, |id| {
 		storage.moved.insert(id);
 		storage.unsatisfied.insert(id);
-		queued = true;
 	});
-	if queued {
-		io.bile_work.notify();
-	}
 }
 
 fn cancels<DT: ComponentData>(
@@ -230,7 +215,7 @@ fn request_wanted<DT: ComponentData>(
 
 // Right away, so a want that moves to another entity in the same frame keeps the data
 fn want_inserted<DT: ComponentData>(
-	insert: On<Insert<Want<DT>>>, wants: Query<&Want<DT>>, mut storage: ResMut<ComponentStorage<DT>>, mut bile_work: BileNotifier,
+	insert: On<Insert<Want<DT>>>, wants: Query<&Want<DT>>, mut storage: ResMut<ComponentStorage<DT>>,
 ) {
 	let params = &wants.get(insert.entity).expect("It was just inserted").params;
 	let storage = &mut *storage;
@@ -240,12 +225,10 @@ fn want_inserted<DT: ComponentData>(
 	entry.pinned = true;
 	storage.moved.insert(param_id);
 	storage.unsatisfied.insert(param_id);
-	bile_work.notify();
 }
 
 fn want_discarded<DT: ComponentData>(
 	discard: On<Discard<Want<DT>>>, wants: Query<(&Want<DT>, Option<&DT::Component>)>, mut storage: ResMut<ComponentStorage<DT>>,
-	mut bile_work: BileNotifier,
 ) {
 	let (want, component) = wants.get(discard.entity).expect("The old Want is still present during Discard");
 	let storage = &mut *storage;
@@ -267,7 +250,6 @@ fn want_discarded<DT: ComponentData>(
 	}
 	if !entry.pinned {
 		storage.released.insert(param_id);
-		bile_work.notify();
 	}
 }
 
@@ -355,40 +337,31 @@ impl AddComponentData for App {
 				}),
 			)
 			.add_systems(
-				CancelSchedule,
+				Update,
 				(
 					cancel_unwanted::<DT>
+						.in_set(DataSet::<DT>::Cancel)
 						.run_if(|storage: Res<ComponentStorage<DT>>| !storage.released.is_empty()),
 					cancels::<DT>
 						.in_set(DataSet::<DT>::Cancel)
 						.run_if(|requests: Query<&requester::Cancels<DT>>| requests.iter().any(|r| !r.is_empty())),
-				),
-			)
-			.add_systems(
-				RequestSchedule,
-				(
 					request_wanted::<DT>
+						.in_set(DataSet::<DT>::RequestCosts)
 						.run_if(|storage: Res<ComponentStorage<DT>>| !storage.unsatisfied.is_empty()),
 					requests::<DT>
 						.in_set(DataSet::<DT>::RequestCosts)
 						.run_if(|requests: Query<&requester::Requests<DT>>| requests.iter().any(|r| !r.is_empty())),
 					dispatch::<DT>.in_set(DataSet::<DT>::RequestData).run_if(CostRequests::<DT>::pending),
+					passes::<DT>.in_set(DataSet::<DT>::PassData).run_if(|nodes: Query<&fulfiller::Passes<DT>>, appliers: Query<&diff::Passes<DT>>| {
+						nodes.iter().any(|n| !n.is_empty()) || appliers.iter().any(|a| !a.is_empty())
+					}),
+					update_components::<DT>
+						.in_set(StoreComponents)
+						.after(BileDataSet)
+						.run_if(|storage: Res<ComponentStorage<DT>>| !storage.moved.is_empty()),
 				),
-			)
-			.add_systems(
-				PassDataSchedule,
-				passes::<DT>.in_set(DataSet::<DT>::PassData).run_if(|nodes: Query<&fulfiller::Passes<DT>>, appliers: Query<&diff::Passes<DT>>| {
-					nodes.iter().any(|n| !n.is_empty()) || appliers.iter().any(|a| !a.is_empty())
-				}),
 			)
 			.add_observer(want_inserted::<DT>)
 			.add_observer(want_discarded::<DT>)
-			.add_systems(
-				BileDataSchedule,
-				update_components::<DT>
-					.in_set(StoreComponents)
-					.after(bile_data::setup::run)
-					.run_if(|storage: Res<ComponentStorage<DT>>| !storage.moved.is_empty()),
-			)
 	}
 }

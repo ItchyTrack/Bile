@@ -1,13 +1,9 @@
 use std::{
 	hash::Hash,
-	sync::{
-		Arc,
-		atomic::{AtomicBool, Ordering},
-	},
+	sync::atomic::{AtomicBool, Ordering},
 };
 
 use bevy::{
-	app::MainScheduleOrder,
 	ecs::{
 		change_detection::Tick,
 		schedule::ScheduleLabel,
@@ -125,23 +121,17 @@ pub trait DataType: 'static {
 	type Diff: Clone + Send + Sync + 'static;
 }
 
+/// Runs once at the start of [`run_state_update`] before dirty propagation.
 #[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct BileDataSchedule;
-
-/// Each stage has its own schedule. The API for a data type orders its
-/// storage and nodes within that schedule, independently of other types.
-#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct PreBileTickSchedule;
+pub struct PreStateUpdateSchedule;
 #[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PrePropagateDirtySchedule;
 #[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PropagateDirtySchedule;
-#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct CancelSchedule;
-#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RequestSchedule;
-#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct PassDataSchedule;
+
+/// Systems that process Bile requests, cancels, and data delivery in `Update` after [`run_state_update`].
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BileDataSet;
 
 /// Resource flag coalesced by [`Notifier`].
 pub trait WorkFlag: Resource {
@@ -189,22 +179,7 @@ unsafe impl<R: WorkFlag> SystemParam for Notifier<'_, R> {
 	}
 }
 
-pub type BileNotifier<'w> = Notifier<'w, BileWork>;
 pub type DirtyNotifier<'w> = Notifier<'w, DirtyWork>;
-
-#[derive(Resource, Clone, Default)]
-pub struct BileWork(Arc<AtomicBool>);
-
-impl BileWork {
-	/// Signals that Bile has work to process.
-	pub fn notify(&self) { self.0.store(true, Ordering::Relaxed); }
-
-	fn take(&self) -> bool { self.0.swap(false, Ordering::Relaxed) }
-}
-
-impl WorkFlag for BileWork {
-	fn set(&self) { self.notify(); }
-}
 
 #[derive(Resource, Default)]
 pub struct DirtyWork(AtomicBool);
@@ -218,25 +193,17 @@ impl WorkFlag for DirtyWork {
 	fn set(&self) { self.propagate_again(); }
 }
 
-pub fn run(world: &mut World) {
-	for _ in 0..4 {
-		world.run_schedule(PreBileTickSchedule);
-		if !world.resource::<BileWork>().take() {
+pub fn run_state_update(world: &mut World) {
+	world.run_schedule(PreStateUpdateSchedule);
+	loop {
+		world.run_schedule(PrePropagateDirtySchedule);
+		if !world.resource::<DirtyWork>().0.swap(false, Ordering::Relaxed) {
 			break;
 		}
-		loop {
-			world.run_schedule(PrePropagateDirtySchedule);
-			if !world.resource::<DirtyWork>().0.swap(false, Ordering::Relaxed) {
-				break;
-			}
-			let _zone = tracy_client::span!("bile_data::propagate_dirty");
-			world.run_schedule(PropagateDirtySchedule);
-		}
-		world.run_schedule(CancelSchedule);
-		world.run_schedule(RequestSchedule);
-		world.run_schedule(PassDataSchedule);
-		world.get_resource_mut::<StateTick>().unwrap().current_tick += 1;
+		let _zone = tracy_client::span!("bile_data::propagate_dirty");
+		world.run_schedule(PropagateDirtySchedule);
 	}
+	world.get_resource_mut::<StateTick>().unwrap().current_tick += 1;
 }
 
 pub struct BileDataDefaultPlugin;
@@ -244,16 +211,12 @@ pub struct BileDataDefaultPlugin;
 impl Plugin for BileDataDefaultPlugin {
 	fn build(&self, app: &mut App) {
 		app.init_resource::<StateTick>()
-			.init_resource::<BileWork>()
 			.init_resource::<DirtyWork>()
-			.init_schedule(PreBileTickSchedule)
+			.init_schedule(PreStateUpdateSchedule)
 			.init_schedule(PrePropagateDirtySchedule)
 			.init_schedule(PropagateDirtySchedule)
-			.init_schedule(CancelSchedule)
-			.init_schedule(RequestSchedule)
-			.init_schedule(PassDataSchedule)
-			.add_systems(BileDataSchedule, run);
-		app.world_mut().resource_mut::<MainScheduleOrder>().insert_after(Update, BileDataSchedule);
+			.add_systems(Update, run_state_update)
+			.configure_sets(Update, BileDataSet.after(run_state_update));
 	}
 }
 

@@ -6,7 +6,6 @@ use bile_data::{
 	IdMap,
 	ParamId,
 	setup::DirtiedTick,
-	StateTick,
 	simple::{fulfiller_api as simple_api, ownership::Take, requester_api as simple_req},
 	streaming::{
 		fulfiller_api::{self as streaming_api, StreamId},
@@ -38,6 +37,7 @@ use crate::heightmap::Heightmap;
 pub(super) struct ScenerySource {
 	pub ground: RockGround,
 	lost: HashMap<SceneNodeId, DirtyState>, // the nodes that another source has taken, dirty from its first tick on
+	handoff: HashSet<SceneNodeId>, // lost this tick, cleared in pass_nodes after requests have been read
 	lists: IdMap<ParamId, NodesList>,
 	lists_changed: bool, // if the lists have to be updated, each request can split unloaded nodes for all others
 	children_lists: IdMap<ParamId, ChildrenList>,
@@ -77,6 +77,7 @@ impl ScenerySource {
 		Self {
 			ground: RockGround::default(),
 			lost: HashMap::new(),
+			handoff: HashSet::new(),
 			lists: IdMap::default(),
 			lists_changed: false,
 			children_lists: IdMap::default(),
@@ -208,6 +209,7 @@ impl ScenerySource {
 		let mut requested = SmallVec::new();
 		for id in newly_lost.into_keys() {
 			self.lost.insert(id, dirty_state);
+			self.handoff.insert(id);
 			let Some(reader) = self.readers.get_mut(&id) else { continue };
 			let param_id = reader.param_id;
 			requested.push(param_id);
@@ -330,7 +332,8 @@ pub(super) fn pass_nodes(
 	mut allocator: ResMut<SceneNodeAllocator>,
 	mut passer: Single<&mut simple_api::Passes<SceneNodeData>, With<ScenerySource>>,
 ) {
-	let ScenerySource { ground, lost, readers, readers_by_param, waiting, .. } = &mut **source;
+	let ScenerySource { ground, lost, handoff, readers, readers_by_param, waiting, .. } = &mut **source;
+	handoff.clear();
 	waiting.retain(|id| {
 		let Some(reader) = readers.get_mut(id) else { return false };
 		let param_id = reader.param_id;
@@ -360,14 +363,13 @@ pub(super) fn pass_nodes(
 impl ScenerySource {
 	pub(super) fn register(app: &mut App) { register_scene_source::<Self, _, _, _, _>(app, Self::cost, Self::cancel, Self::handle, Self::transfer); }
 
-	fn cost(mut costs: SceneCosts<Self>, ids: Res<SceneryIds>, tick: Res<StateTick>) {
-		let now = DirtyState::Dirty(tick.dirtied_tick());
+	fn cost(mut costs: SceneCosts<Self>, ids: Res<SceneryIds>) {
 		costs.bid(|source, id, allowed_tick| {
 			if ids.node(id).is_none() {
 				return false;
 			}
 			match source.lost.get(&id) {
-				Some(&lost_at) => lost_at == now && allowed_tick <= lost_at,
+				Some(&lost_at) => source.handoff.contains(&id) && allowed_tick <= lost_at,
 				None => true,
 			}
 		});

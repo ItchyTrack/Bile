@@ -5,8 +5,6 @@ use smallvec::SmallVec;
 
 use super::{fulfiller_api as fulfiller, requester_api as requester};
 use crate::{
-	BileNotifier,
-	CancelSchedule,
 	DataType,
 	DirtyNotifier,
 	DirtyState,
@@ -14,9 +12,7 @@ use crate::{
 	IdMap,
 	ParamId,
 	ParamIdAllocator,
-	PassDataSchedule,
 	PropagateDirtySchedule,
-	RequestSchedule,
 	cancel_range::{CancelRange, for_each_unheld_range},
 	streaming::DataSet,
 };
@@ -91,7 +87,6 @@ impl<DT: DataType> Storage<DT> {
 
 	fn cancel(
 		&mut self, entity: Entity, param_id: ParamId, range: CancelRange, nodes: &mut Query<&mut fulfiller::Cancels<DT>>,
-		bile_work: &mut BileNotifier,
 	) {
 		let Some(ids) = self.by_param.get_mut(param_id) else { return };
 		let mut cancelled = SmallVec::<[DirtyState; 4]>::new();
@@ -120,7 +115,6 @@ impl<DT: DataType> Storage<DT> {
 			if cancelled.iter().any(|&tick| range.contains(tick)) {
 				for mut node in &mut *nodes {
 					node.push(fulfiller::CancelArgs { param_id, range });
-					bile_work.notify();
 				}
 			}
 		});
@@ -133,7 +127,6 @@ impl<DT: DataType> Storage<DT> {
 
 fn cancel<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>, mut requests: Query<(Entity, &mut requester::Cancels<DT>)>, mut nodes: Query<&mut fulfiller::Cancels<DT>>,
-	mut bile_work: BileNotifier,
 ) {
 	for (entity, mut column) in &mut requests {
 		for requester::CancelArgs { param_id: local, range } in column.drain(..) {
@@ -146,7 +139,7 @@ fn cancel<DT: DataType>(
 				param_id
 			};
 			if let Some(param_id) = param_id {
-				storage.cancel(entity, param_id, range, &mut nodes, &mut bile_work);
+				storage.cancel(entity, param_id, range, &mut nodes);
 			}
 		}
 	}
@@ -164,7 +157,7 @@ fn request<DT: DataType>(
 
 fn pass<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>, mut nodes: Query<(&mut fulfiller::Pushes<DT>, &mut fulfiller::Finishes<DT>)>,
-	mut replies: Query<&mut requester::Pushed<DT>>, mut finished: Query<&mut requester::Finished<DT>>, mut bile_work: BileNotifier,
+	mut replies: Query<&mut requester::Pushed<DT>>, mut finished: Query<&mut requester::Finished<DT>>,
 ) {
 	for (mut node, mut ends) in &mut nodes {
 		for fulfiller::PushArgs { stream_id, dirty_state, data } in node.drain(..) {
@@ -173,12 +166,10 @@ fn pass<DT: DataType>(
 			for sub in others {
 				if let Ok(mut reply) = replies.get_mut(sub.entity) {
 					reply.push(requester::PushArgs { stream_id: sub.stream_id, param_id: sub.param_id, dirty_state, data: data.clone() });
-					bile_work.notify();
 				}
 			}
 			if let Ok(mut reply) = replies.get_mut(last.entity) {
 				reply.push(requester::PushArgs { stream_id: last.stream_id, param_id: last.param_id, dirty_state, data });
-				bile_work.notify();
 			}
 		}
 		for id in ends.drain(..) {
@@ -187,7 +178,6 @@ fn pass<DT: DataType>(
 			for sub in &stream.subscribers {
 				if let Ok(mut reply) = finished.get_mut(sub.entity) {
 					reply.push(requester::FinishArgs { stream_id: sub.stream_id, param_id: sub.param_id });
-					bile_work.notify();
 				}
 			}
 		}
@@ -197,7 +187,6 @@ fn pass<DT: DataType>(
 fn dirty<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>, mut dirties: Query<&mut fulfiller::Dirties<DT>>, mut failures: Query<(Entity, &mut fulfiller::Failures<DT>)>,
 	mut replies: Query<&mut requester::Dirtied<DT>>, mut failed_replies: Query<&mut requester::Failed<DT>>, mut work: DirtyNotifier,
-	mut bile_work: BileNotifier,
 ) {
 	let storage = &mut *storage;
 	for mut node in &mut dirties {
@@ -264,7 +253,6 @@ fn dirty<DT: DataType>(
 				let oldest = args.oldest.max(max_kept_below);
 				if let Ok(mut out) = failed_replies.get_mut(entity) {
 					out.push(requester::FailArgs { param_id: local, oldest });
-					bile_work.notify();
 				}
 			}
 			if ids.is_empty() {
@@ -277,7 +265,7 @@ fn dirty<DT: DataType>(
 
 fn dispatch<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>, mut costs: ResMut<fulfiller::CostRequests<DT>>, mut nodes: Query<(Entity, &mut fulfiller::Costs<DT>)>,
-	mut requests: Query<&mut fulfiller::Requests<DT>>, mut bile_work: BileNotifier,
+	mut requests: Query<&mut fulfiller::Requests<DT>>,
 ) {
 	for (_, node) in &nodes {
 		assert_eq!(node.len(), costs.len(), "expected one cost per stream");
@@ -289,7 +277,6 @@ fn dispatch<DT: DataType>(
 			stream.source = Some(entity);
 		}
 		requests.get_mut(entity).unwrap().push(request);
-		bile_work.notify();
 	}
 	for (_, mut node) in &mut nodes {
 		node.clear();
@@ -310,30 +297,24 @@ impl BileAddStreamingStorage for App {
 		}
 		self.init_resource::<Storage<DT>>()
 			.add_systems(
-				CancelSchedule,
-				cancel::<DT>
-					.in_set(DataSet::<DT>::Cancel)
-					.run_if(|requests: Query<&requester::Cancels<DT>>| requests.iter().any(|r| !r.is_empty())),
-			)
-			.add_systems(
-				RequestSchedule,
+				Update,
 				(
+					cancel::<DT>
+						.in_set(DataSet::<DT>::Cancel)
+						.run_if(|requests: Query<&requester::Cancels<DT>>| requests.iter().any(|r| !r.is_empty())),
 					request::<DT>
 						.in_set(DataSet::<DT>::RequestCosts)
 						.run_if(|requests: Query<&requester::Requests<DT>>| requests.iter().any(|r| !r.is_empty())),
 					dispatch::<DT>.in_set(DataSet::<DT>::RequestData).run_if(fulfiller::CostRequests::<DT>::pending),
+					pass::<DT>.in_set(DataSet::<DT>::PassData).run_if(|nodes: Query<(&fulfiller::Pushes<DT>, &fulfiller::Finishes<DT>)>| {
+						nodes.iter().any(|(node, end)| !node.is_empty() || !end.is_empty())
+					}),
 				),
 			)
 			.add_systems(
 				PropagateDirtySchedule,
 				dirty::<DT>.in_set(DataSet::<DT>::PropagateDirty).run_if(|dirties: Query<&fulfiller::Dirties<DT>>, failures: Query<&fulfiller::Failures<DT>>| {
 					dirties.iter().any(|d| !d.is_empty()) || failures.iter().any(|f| !f.is_empty())
-				}),
-			)
-			.add_systems(
-				PassDataSchedule,
-				pass::<DT>.in_set(DataSet::<DT>::PassData).run_if(|nodes: Query<(&fulfiller::Pushes<DT>, &fulfiller::Finishes<DT>)>| {
-					nodes.iter().any(|(node, end)| !node.is_empty() || !end.is_empty())
 				}),
 			)
 	}

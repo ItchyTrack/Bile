@@ -1,12 +1,9 @@
 use bevy::{ecs::system::SystemParam, prelude::*};
 use bile_components::storage::{CancelIo, DirtyEvent, DirtyIo, DispatchIo, Entry, PassIo, RequestIo, Storage};
 use bile_data::{
-	BileDataSchedule,
-	CancelSchedule,
+	BileDataSet,
 	DirtyState,
-	PassDataSchedule,
 	PropagateDirtySchedule,
-	RequestSchedule,
 	simple::{
 		DataSet,
 		diff,
@@ -24,7 +21,7 @@ use crate::{NodeBounds, SceneNodeData, SceneNodeEntry, SceneNodeId, UnloadedNode
 /// entity shows it, the entity still has the old data then.
 ///
 /// The storage is itself the requester of the nodes that the [`SceneLoader`](crate::SceneLoader)s want, and loads these nodes
-/// into the world in [`BileDataSchedule`] after [`bile_data::setup::run`]. Nodes that only other requesters want are not loaded.
+/// into the world in `Update` after [`BileDataSet`]. Nodes that only other requesters want are not loaded.
 #[derive(Resource)]
 pub struct SceneStorage {
 	entity: Entity, // the resource entity, is the requester of the nodes for the loaders
@@ -52,7 +49,6 @@ fn read(node: &Option<Entity>, nodes: &NodeQuery) -> Option<SceneNodeEntry> { no
 
 fn dirty(mut storage: ResMut<SceneStorage>, mut io: DirtyIo<SceneNodeData>, nodes: NodeQuery) {
 	let SceneStorage { entity, core, needs_loading, needs_requests, .. } = &mut *storage;
-	let mut queued = false;
 	core.receive_dirty(
 		&mut io,
 		|node| read(node, &nodes),
@@ -65,31 +61,20 @@ fn dirty(mut storage: ResMut<SceneStorage>, mut io: DirtyIo<SceneNodeData>, node
 			DirtyEvent::Changed(_) => {
 				*needs_loading = true;
 				*needs_requests = true;
-				queued = true;
 			}
 			DirtyEvent::Failed(requester, _) => {
-				let is_self = *entity == requester;
-				*needs_requests |= is_self;
-				queued |= is_self;
+				*needs_requests |= *entity == requester;
 			}
 		},
 	);
-	if queued {
-		io.bile_work.notify();
-	}
 }
 
 fn passes(mut storage: ResMut<SceneStorage>, mut io: PassIo<SceneNodeData>) {
 	let storage = &mut *storage;
-	let mut queued = false;
 	storage.core.receive_passes(&mut io, |_| {
 		storage.needs_loading = true;
 		storage.needs_requests = true;
-		queued = true;
 	});
-	if queued {
-		io.bile_work.notify();
-	}
 }
 
 fn cancels(
@@ -185,39 +170,30 @@ impl AddSceneStorage for App {
 				),
 			)
 			.add_systems(
-				CancelSchedule,
+				Update,
 				(
 					loading::cancel_unwanted
+						.in_set(DataSet::<SceneNodeData>::Cancel)
 						.after(update_wants)
 						.run_if(|storage: Res<SceneStorage>| storage.needs_requests),
 					cancels
 						.in_set(DataSet::<SceneNodeData>::Cancel)
 						.run_if(|requests: Query<&requester::Cancels<SceneNodeData>>| requests.iter().any(|r| !r.is_empty())),
-				),
-			)
-			.add_systems(
-				RequestSchedule,
-				(
 					loading::request_wanted
+						.in_set(DataSet::<SceneNodeData>::RequestCosts)
 						.run_if(|storage: Res<SceneStorage>| storage.needs_requests),
 					requests
 						.in_set(DataSet::<SceneNodeData>::RequestCosts)
 						.run_if(|requests: Query<&requester::Requests<SceneNodeData>>| requests.iter().any(|r| !r.is_empty())),
 					dispatch.in_set(DataSet::<SceneNodeData>::RequestData).run_if(fulfiller::CostRequests::<SceneNodeData>::pending),
+					passes.in_set(DataSet::<SceneNodeData>::PassData).run_if(|nodes: Query<&fulfiller::Passes<SceneNodeData>>, appliers: Query<&diff::Passes<SceneNodeData>>| {
+						nodes.iter().any(|n| !n.is_empty()) || appliers.iter().any(|a| !a.is_empty())
+					}),
+					loading::load_nodes
+						.in_set(LoadSceneNodes)
+						.after(BileDataSet)
+						.run_if(|storage: Res<SceneStorage>| storage.needs_loading),
 				),
-			)
-			.add_systems(
-				PassDataSchedule,
-				passes.in_set(DataSet::<SceneNodeData>::PassData).run_if(|nodes: Query<&fulfiller::Passes<SceneNodeData>>, appliers: Query<&diff::Passes<SceneNodeData>>| {
-					nodes.iter().any(|n| !n.is_empty()) || appliers.iter().any(|a| !a.is_empty())
-				}),
-			)
-			.add_systems(
-				BileDataSchedule,
-				loading::load_nodes
-					.in_set(LoadSceneNodes)
-					.after(bile_data::setup::run)
-					.run_if(|storage: Res<SceneStorage>| storage.needs_loading),
 			)
 	}
 }

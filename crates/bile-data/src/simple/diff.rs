@@ -1,5 +1,5 @@
 //! Diff appliers bid alongside full-data fulfillers. Only the winner gets a copy of the base data.
-use crate::{BileNotifier, DataType, DirtyState, ParamId, PreBileTickSchedule, bile_column, bile_resource_column, id::IdMap, setup::DirtiedTick};
+use crate::{DataType, DirtyState, ParamId, bile_column, bile_resource_column, id::IdMap, setup::DirtiedTick};
 use bevy::prelude::*;
 use smallvec::SmallVec;
 
@@ -30,10 +30,6 @@ pub struct StorageDiffPassDataArgs<DT: DataType> {
 }
 bile_column!(Passes<DT>, StorageDiffPassDataArgs<DT>);
 
-pub fn notify_passes<DT: DataType>(items: Query<&Passes<DT>>, mut work: BileNotifier) {
-	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
-}
-
 pub struct DiffApiPlugin<DT: DataType>(std::marker::PhantomData<fn() -> DT>);
 
 impl<DT: DataType> Default for DiffApiPlugin<DT> {
@@ -42,8 +38,7 @@ impl<DT: DataType> Default for DiffApiPlugin<DT> {
 
 impl<DT: DataType> Plugin for DiffApiPlugin<DT> {
 	fn build(&self, app: &mut App) {
-		app.init_resource::<CostRequests<DT>>()
-			.add_systems(PreBileTickSchedule, notify_passes::<DT>);
+		app.init_resource::<CostRequests<DT>>();
 	}
 }
 

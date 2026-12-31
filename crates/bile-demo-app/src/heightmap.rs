@@ -5,11 +5,11 @@ use bevy::{
 	tasks::{AsyncComputeTaskPool, Task, block_on},
 };
 use bile_data::{
+	BileDataSet,
 	DataType,
 	DirtyState,
 	IdMap,
 	ParamId,
-	RequestSchedule,
 	StateTick,
 	btree_drain,
 	simple::{
@@ -275,20 +275,28 @@ impl Plugin for HeightmapPlugin {
 		app.insert_resource(HeightField { sampler, edited: Vec::new(), raised: HashMap::new() });
 		app.add_simple_storage::<Heightmap>()
 			.add_systems(
-				bile_data::CancelSchedule,
-				cancel
-					.run_if(|node: Single<&api::Cancels<Heightmap>>| !node.is_empty()),
-			)
-			.add_systems(
-				RequestSchedule,
+				Update,
 				(
+					cancel
+						.in_set(BileDataSet)
+						.after(DataSet::<Heightmap>::Cancel)
+						.run_if(|node: Single<&api::Cancels<Heightmap>>| !node.is_empty()),
 					cost.in_set(DataSet::<Heightmap>::ReturnCosts).run_if(CostRequests::<Heightmap>::pending),
 					handle
+						.in_set(BileDataSet)
+						.after(DataSet::<Heightmap>::RequestData)
+						.before(DataSet::<Heightmap>::PassData)
 						.run_if(|node: Single<&api::Requests<Heightmap>>| !node.is_empty()),
 					apply_diffs
+						.in_set(BileDataSet)
+						.after(DataSet::<Heightmap>::RequestData)
+						.before(DataSet::<Heightmap>::PassData)
 						.run_if(|node: Single<&diff_api::Requests<Heightmap>>| !node.is_empty()),
+					(apply_height_edits, finish_heightmaps)
+						.chain()
+						.in_set(HeightmapSystems)
+						.before(bile_data::run_state_update),
 				),
-			)
-			.add_systems(Update, (apply_height_edits, finish_heightmaps).chain().in_set(HeightmapSystems));
+			);
 	}
 }
