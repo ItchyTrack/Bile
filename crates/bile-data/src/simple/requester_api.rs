@@ -70,7 +70,7 @@ impl<DT: DataType> Plugin for RequesterApiPlugin<DT> {
 				Update,
 				(
 					DataSet::<DT>::Cancel,
-					DataSet::<DT>::Request
+					DataSet::<DT>::Request,
 				)
 					.chain()
 					.in_set(BileDataSet)
