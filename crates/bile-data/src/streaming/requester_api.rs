@@ -4,7 +4,7 @@ use super::fulfiller_api::StreamId;
 use crate::{ArenaId, BileNotifier, DataType, DirtyState, ParamId, PreBileTickSchedule, bile_column, cancel_range::CancelRange, setup::DirtiedTick};
 use bevy::prelude::*;
 
-/// Requester-local parameter ID, remapped per requester entity inside storage.
+/// Requester <-> Storage parameter ID
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RequesterParamId(pub ParamId);
 

@@ -3,7 +3,7 @@
 use crate::{ArenaId, BileNotifier, DataType, DirtyState, ParamId, PreBileTickSchedule, bile_column, cancel_range::CancelRange, setup::DirtiedTick};
 use bevy::prelude::*;
 
-/// Requester-local parameter ID, remapped per requester entity inside storage.
+/// Requester <-> Storage parameter ID
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RequesterParamId(pub ParamId);
 
@@ -40,7 +40,7 @@ pub fn notify_cancels<DT: DataType>(items: Query<&Cancels<DT>>, mut work: BileNo
 	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
 }
 
-/// Invalidation sent from storage to a requester. Always applies to the current state tick.
+/// Data invalidation sent from storage to a requester.
 pub struct DirtyDataArgs<DT: DataType> {
 	pub param_id: RequesterParamId,
 	pub diff: Option<DT::Diff>,
@@ -59,8 +59,7 @@ bile_column!(Passed<DT>, PassDataArgs<DT>);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FailArgs {
 	pub param_id: RequesterParamId,
-	/// The oldest tick that clean data can not be provided for, so data that is [`DirtyState::Dirty`]`{ tick: oldest }` still
-	/// can. None if no data can be provided.
+	/// The oldest tick that clean data can not be provided for. None if all data of this param failed.
 	pub oldest: Option<DirtiedTick>,
 }
 bile_column!(Failed<DT>, FailArgs);
