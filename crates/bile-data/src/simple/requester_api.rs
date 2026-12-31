@@ -1,7 +1,9 @@
 //! Each requester owns its request, cancel, and reply columns using requester-local [`RequesterParamId`]s.
 //! Storage remaps them per requester entity to its own [`ParamId`].
-use crate::{ArenaId, DataType, DirtyState, ParamId, bile_column, cancel_range::CancelRange, setup::DirtiedTick};
+use crate::{ArenaId, BileDataSet, DataType, DirtyState, ParamId, bile_column, cancel_range::CancelRange, setup::{DirtiedTick, data_set}};
 use bevy::prelude::*;
+
+data_set!(DataSet { PropagateDirty, Cancel, Request, PassData });
 
 /// Requester <-> Storage parameter ID
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -63,5 +65,8 @@ impl<DT: DataType> Default for RequesterApiPlugin<DT> {
 }
 
 impl<DT: DataType> Plugin for RequesterApiPlugin<DT> {
-	fn build(&self, _app: &mut App) {}
+	fn build(&self, app: &mut App) {
+		app.configure_sets(Update, (DataSet::<DT>::Cancel, DataSet::<DT>::Request).chain().in_set(BileDataSet))
+			.configure_sets(Update, DataSet::<DT>::PassData.in_set(BileDataSet));
+	}
 }

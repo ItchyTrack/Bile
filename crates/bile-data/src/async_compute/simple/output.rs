@@ -1081,17 +1081,15 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 				Update,
 				(
 					cancel::<DT, Q, Map, Func, Marker>
-						.in_set(BileDataSet)
-						.after(crate::simple::DataSet::<DT>::Cancel)
+						.in_set(simple_api::DataSet::<DT>::Cancel)
 						.run_if(|nodes: Query<&simple_api::Cancels<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>| {
 							nodes.iter().any(|n| !n.is_empty())
 						}),
 					cost::<DT, Q, Map, Func, Marker>
-						.in_set(crate::simple::DataSet::<DT>::ReturnCosts)
+						.in_set(simple_api::DataSet::<DT>::RequestCosts)
 						.run_if(simple_api::CostRequests::<DT>::pending),
 					handle::<DT, Q, Map, Func, Marker>
-						.in_set(BileDataSet)
-						.after(crate::simple::DataSet::<DT>::RequestData)
+						.in_set(simple_api::DataSet::<DT>::RequestData)
 						.run_if(|nodes: Query<&simple_api::Requests<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>| {
 							nodes.iter().any(|n| !n.is_empty())
 						}),
@@ -1104,7 +1102,7 @@ impl<DT: DataType> ComputeTarget for SimpleTarget<DT> {
 						}),
 					pass_outputs::<DT, Q, Map, Func, Marker>
 						.in_set(BileDataSet)
-						.before(crate::simple::DataSet::<DT>::PassData)
+						.before(simple_api::DataSet::<DT>::PassData)
 						.run_if(|nodes: Query<&SimpleAsyncNode<DT, Q, Map, Func, Marker>>| nodes.iter().any(|node| node.has_output())),
 				),
 			);

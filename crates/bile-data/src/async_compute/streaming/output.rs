@@ -1261,17 +1261,15 @@ impl<DT: DataType> ComputeTarget for StreamTarget<DT> {
 				Update,
 				(
 					cancel::<DT, Q, Map, Func, Marker>
-						.in_set(BileDataSet)
-						.after(crate::streaming::DataSet::<DT>::Cancel)
+						.in_set(streaming_api::DataSet::<DT>::Cancel)
 						.run_if(|nodes: Query<&streaming_api::Cancels<DT>, With<StreamAsyncNode<DT, Q, Map, Func, Marker>>>| {
 							nodes.iter().any(|n| !n.is_empty())
 						}),
 					cost::<DT, Q, Map, Func, Marker>
-						.in_set(crate::streaming::DataSet::<DT>::ReturnCosts)
+						.in_set(streaming_api::DataSet::<DT>::RequestCosts)
 						.run_if(streaming_api::CostRequests::<DT>::pending),
 					handle::<DT, Q, Map, Func, Marker>
-						.in_set(BileDataSet)
-						.after(crate::streaming::DataSet::<DT>::RequestData)
+						.in_set(streaming_api::DataSet::<DT>::RequestData)
 						.run_if(|nodes: Query<&streaming_api::Requests<DT>, With<StreamAsyncNode<DT, Q, Map, Func, Marker>>>| {
 							nodes.iter().any(|n| !n.is_empty())
 						}),
@@ -1284,7 +1282,7 @@ impl<DT: DataType> ComputeTarget for StreamTarget<DT> {
 						}),
 					pass_outputs::<DT, Q, Map, Func, Marker>
 						.in_set(BileDataSet)
-						.before(crate::streaming::DataSet::<DT>::PassData)
+						.before(streaming_api::DataSet::<DT>::PassData)
 						.run_if(|nodes: Query<&StreamAsyncNode<DT, Q, Map, Func, Marker>>| nodes.iter().any(|node| node.core.has_output())),
 				),
 			);

@@ -49,6 +49,7 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 						slot.dirty = !replies.is_empty();
 					}
 				})
+				.in_set(simple_api::DataSet::<DT>::PropagateDirty)
 				.before(Propagate),
 			);
 			app.add_systems(
@@ -61,8 +62,7 @@ impl<DT: DataType> QuerySource for Simple<DT> {
 						slot.completed = !replies.is_empty() || !end.is_empty();
 					}
 				})
-				.in_set(crate::BileDataSet)
-				.after(crate::simple::DataSet::<DT>::PassData),
+				.in_set(simple_api::DataSet::<DT>::PassData),
 			);
 		});
 		app.world_mut()

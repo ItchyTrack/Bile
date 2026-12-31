@@ -5,7 +5,6 @@ use bile_data::{
 	DirtyState,
 	PropagateDirtySchedule,
 	simple::{
-		DataSet,
 		diff,
 		fulfiller_api as fulfiller,
 		requester_api as requester,
@@ -163,32 +162,46 @@ impl AddSceneStorage for App {
 		self.world_mut().resource_mut::<SceneStorage>().entity = entity;
 		self.add_systems(
 				PropagateDirtySchedule,
-				dirty.in_set(DataSet::<SceneNodeData>::PropagateDirty).run_if(
-					|dirties: Query<&fulfiller::Dirties<SceneNodeData>>, failures: Query<&fulfiller::Failures<SceneNodeData>>| {
+				dirty
+					.in_set(fulfiller::DataSet::<SceneNodeData>::PropagateDirty)
+					.run_if(|dirties: Query<&fulfiller::Dirties<SceneNodeData>>, failures: Query<&fulfiller::Failures<SceneNodeData>>| {
 						dirties.iter().any(|d| !d.is_empty()) || failures.iter().any(|f| !f.is_empty())
-					},
+					}),
+			)
+			.configure_sets(
+				Update,
+				(
+					requester::DataSet::<SceneNodeData>::Cancel.before(fulfiller::DataSet::<SceneNodeData>::Cancel),
+					requester::DataSet::<SceneNodeData>::Request.before(fulfiller::DataSet::<SceneNodeData>::RequestCosts),
+					fulfiller::DataSet::<SceneNodeData>::PassData.before(requester::DataSet::<SceneNodeData>::PassData),
 				),
+			)
+			.configure_sets(
+				PropagateDirtySchedule,
+				fulfiller::DataSet::<SceneNodeData>::PropagateDirty.before(requester::DataSet::<SceneNodeData>::PropagateDirty),
 			)
 			.add_systems(
 				Update,
 				(
 					loading::cancel_unwanted
-						.in_set(DataSet::<SceneNodeData>::Cancel)
+						.in_set(requester::DataSet::<SceneNodeData>::Cancel)
 						.after(update_wants)
 						.run_if(|storage: Res<SceneStorage>| storage.needs_requests),
 					cancels
-						.in_set(DataSet::<SceneNodeData>::Cancel)
+						.in_set(requester::DataSet::<SceneNodeData>::Cancel)
 						.run_if(|requests: Query<&requester::Cancels<SceneNodeData>>| requests.iter().any(|r| !r.is_empty())),
 					loading::request_wanted
-						.in_set(DataSet::<SceneNodeData>::RequestCosts)
+						.in_set(requester::DataSet::<SceneNodeData>::Request)
 						.run_if(|storage: Res<SceneStorage>| storage.needs_requests),
 					requests
-						.in_set(DataSet::<SceneNodeData>::RequestCosts)
+						.in_set(requester::DataSet::<SceneNodeData>::Request)
 						.run_if(|requests: Query<&requester::Requests<SceneNodeData>>| requests.iter().any(|r| !r.is_empty())),
-					dispatch.in_set(DataSet::<SceneNodeData>::RequestData).run_if(fulfiller::CostRequests::<SceneNodeData>::pending),
-					passes.in_set(DataSet::<SceneNodeData>::PassData).run_if(|nodes: Query<&fulfiller::Passes<SceneNodeData>>, appliers: Query<&diff::Passes<SceneNodeData>>| {
-						nodes.iter().any(|n| !n.is_empty()) || appliers.iter().any(|a| !a.is_empty())
-					}),
+					dispatch.in_set(fulfiller::DataSet::<SceneNodeData>::ReturnCosts).run_if(fulfiller::CostRequests::<SceneNodeData>::pending),
+					passes
+						.in_set(fulfiller::DataSet::<SceneNodeData>::PassData)
+						.run_if(|nodes: Query<&fulfiller::Passes<SceneNodeData>>, appliers: Query<&diff::Passes<SceneNodeData>>| {
+							nodes.iter().any(|n| !n.is_empty()) || appliers.iter().any(|a| !a.is_empty())
+						}),
 					loading::load_nodes
 						.in_set(LoadSceneNodes)
 						.after(BileDataSet)

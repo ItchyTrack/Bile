@@ -15,7 +15,6 @@ use crate::{
 	PropagateDirtySchedule,
 	StateTick,
 	cancel_range::{CancelRange, cancel_sorted},
-	simple::DataSet,
 };
 
 struct Interest {
@@ -404,25 +403,41 @@ impl BileAddSimpleStorage for App {
 			self.add_plugins(diff::DiffApiPlugin::<DT>::default());
 		}
 		self.init_resource::<Storage<DT>>()
+			.configure_sets(
+				Update,
+				(
+					requester::DataSet::<DT>::Cancel.before(fulfiller::DataSet::<DT>::Cancel),
+					requester::DataSet::<DT>::Request.before(fulfiller::DataSet::<DT>::RequestCosts),
+					fulfiller::DataSet::<DT>::PassData.before(requester::DataSet::<DT>::PassData),
+				),
+			)
+			.configure_sets(
+				PropagateDirtySchedule,
+				fulfiller::DataSet::<DT>::PropagateDirty.before(requester::DataSet::<DT>::PropagateDirty),
+			)
 			.add_systems(
 				PropagateDirtySchedule,
-				dirty::<DT>.in_set(DataSet::<DT>::PropagateDirty).run_if(|dirties: Query<&fulfiller::Dirties<DT>>, failures: Query<&fulfiller::Failures<DT>>| {
-					dirties.iter().any(|d| !d.is_empty()) || failures.iter().any(|f| !f.is_empty())
-				}),
+				dirty::<DT>
+					.in_set(fulfiller::DataSet::<DT>::PropagateDirty)
+					.run_if(|dirties: Query<&fulfiller::Dirties<DT>>, failures: Query<&fulfiller::Failures<DT>>| {
+						dirties.iter().any(|d| !d.is_empty()) || failures.iter().any(|f| !f.is_empty())
+					}),
 			)
 			.add_systems(
 				Update,
 				(
 					cancels::<DT>
-						.in_set(DataSet::<DT>::Cancel)
+						.in_set(requester::DataSet::<DT>::Cancel)
 						.run_if(|requests: Query<&requester::Cancels<DT>>| requests.iter().any(|r| !r.is_empty())),
 					requests::<DT>
-						.in_set(DataSet::<DT>::RequestCosts)
+						.in_set(requester::DataSet::<DT>::Request)
 						.run_if(|requests: Query<&requester::Requests<DT>>| requests.iter().any(|r| !r.is_empty())),
-					dispatch::<DT>.in_set(DataSet::<DT>::RequestData).run_if(fulfiller::CostRequests::<DT>::pending),
-					passes::<DT>.in_set(DataSet::<DT>::PassData).run_if(|nodes: Query<&fulfiller::Passes<DT>>, appliers: Query<&diff::Passes<DT>>| {
-						nodes.iter().any(|n| !n.is_empty()) || appliers.iter().any(|a| !a.is_empty())
-					}),
+					dispatch::<DT>.in_set(fulfiller::DataSet::<DT>::ReturnCosts).run_if(fulfiller::CostRequests::<DT>::pending),
+					passes::<DT>
+						.in_set(fulfiller::DataSet::<DT>::PassData)
+						.run_if(|nodes: Query<&fulfiller::Passes<DT>>, appliers: Query<&diff::Passes<DT>>| {
+							nodes.iter().any(|n| !n.is_empty()) || appliers.iter().any(|a| !a.is_empty())
+						}),
 				),
 			)
 	}

@@ -10,7 +10,6 @@ use bile_data::{
 	PropagateDirtySchedule,
 	cancel_range::CancelRange,
 	simple::{
-		DataSet,
 		diff,
 		fulfiller_api::{self as fulfiller, CancelArgs, CostRequests},
 		requester_api as requester,
@@ -330,31 +329,47 @@ impl AddComponentData for App {
 		let entity = self.world().resource_entity::<ComponentStorage<DT>>().expect("It was just inserted");
 		self.world_mut().resource_mut::<ComponentStorage<DT>>().entity = entity;
 		self.add_message::<ComponentResolved>()
+			.configure_sets(
+				Update,
+				(
+					requester::DataSet::<DT>::Cancel.before(fulfiller::DataSet::<DT>::Cancel),
+					requester::DataSet::<DT>::Request.before(fulfiller::DataSet::<DT>::RequestCosts),
+					fulfiller::DataSet::<DT>::PassData.before(requester::DataSet::<DT>::PassData),
+				),
+			)
+			.configure_sets(
+				PropagateDirtySchedule,
+				fulfiller::DataSet::<DT>::PropagateDirty.before(requester::DataSet::<DT>::PropagateDirty),
+			)
 			.add_systems(
 				PropagateDirtySchedule,
-				dirty::<DT>.in_set(DataSet::<DT>::PropagateDirty).run_if(|dirties: Query<&fulfiller::Dirties<DT>>, failures: Query<&fulfiller::Failures<DT>>| {
-					dirties.iter().any(|d| !d.is_empty()) || failures.iter().any(|f| !f.is_empty())
-				}),
+				dirty::<DT>
+					.in_set(fulfiller::DataSet::<DT>::PropagateDirty)
+					.run_if(|dirties: Query<&fulfiller::Dirties<DT>>, failures: Query<&fulfiller::Failures<DT>>| {
+						dirties.iter().any(|d| !d.is_empty()) || failures.iter().any(|f| !f.is_empty())
+					}),
 			)
 			.add_systems(
 				Update,
 				(
 					cancel_unwanted::<DT>
-						.in_set(DataSet::<DT>::Cancel)
+						.in_set(requester::DataSet::<DT>::Cancel)
 						.run_if(|storage: Res<ComponentStorage<DT>>| !storage.released.is_empty()),
 					cancels::<DT>
-						.in_set(DataSet::<DT>::Cancel)
+						.in_set(requester::DataSet::<DT>::Cancel)
 						.run_if(|requests: Query<&requester::Cancels<DT>>| requests.iter().any(|r| !r.is_empty())),
 					request_wanted::<DT>
-						.in_set(DataSet::<DT>::RequestCosts)
+						.in_set(requester::DataSet::<DT>::Request)
 						.run_if(|storage: Res<ComponentStorage<DT>>| !storage.unsatisfied.is_empty()),
 					requests::<DT>
-						.in_set(DataSet::<DT>::RequestCosts)
+						.in_set(requester::DataSet::<DT>::Request)
 						.run_if(|requests: Query<&requester::Requests<DT>>| requests.iter().any(|r| !r.is_empty())),
-					dispatch::<DT>.in_set(DataSet::<DT>::RequestData).run_if(CostRequests::<DT>::pending),
-					passes::<DT>.in_set(DataSet::<DT>::PassData).run_if(|nodes: Query<&fulfiller::Passes<DT>>, appliers: Query<&diff::Passes<DT>>| {
-						nodes.iter().any(|n| !n.is_empty()) || appliers.iter().any(|a| !a.is_empty())
-					}),
+					dispatch::<DT>.in_set(fulfiller::DataSet::<DT>::ReturnCosts).run_if(CostRequests::<DT>::pending),
+					passes::<DT>
+						.in_set(fulfiller::DataSet::<DT>::PassData)
+						.run_if(|nodes: Query<&fulfiller::Passes<DT>>, appliers: Query<&diff::Passes<DT>>| {
+							nodes.iter().any(|n| !n.is_empty()) || appliers.iter().any(|a| !a.is_empty())
+						}),
 					update_components::<DT>
 						.in_set(StoreComponents)
 						.after(BileDataSet)

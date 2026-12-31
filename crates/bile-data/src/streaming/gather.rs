@@ -1,5 +1,5 @@
 //! Gather fans each request out to every producer and finishes once all of them have finished.
-use super::{DataSet, fulfiller_api::*};
+use super::fulfiller_api::*;
 use crate::{BileDataSet, DataType, DirtyNotifier, DirtyState, ParamId, PrePropagateDirtySchedule, PropagateDirtySchedule, bile_column, bile_resource_column};
 use bevy::prelude::*;
 use rustc_hash::FxHashMap;
@@ -200,16 +200,14 @@ impl BileRegisterGather for App {
 		.add_systems(
 			Update,
 			(
-				cost::<DT>.in_set(DataSet::<DT>::ReturnCosts).run_if(CostRequests::<DT>::pending),
+				cost::<DT>.in_set(DataSet::<DT>::RequestCosts).run_if(CostRequests::<DT>::pending),
 				cancel::<DT>
-					.in_set(BileDataSet)
-					.after(DataSet::<DT>::Cancel)
+					.in_set(DataSet::<DT>::Cancel)
 					.run_if(|node: Single<&Cancels<DT>, With<Gather<DT>>>, shared: Res<GatherCancels<DT>>| {
 						!node.is_empty() || !shared.is_empty()
 					}),
 				distribute::<DT>
-					.in_set(BileDataSet)
-					.after(DataSet::<DT>::RequestData)
+					.in_set(DataSet::<DT>::RequestData)
 					.run_if(|node: Single<&Requests<DT>, With<Gather<DT>>>, shared: Res<GatherRequests<DT>>| {
 						!node.is_empty() || !shared.is_empty()
 					}),

@@ -1,6 +1,8 @@
 //! Each fulfiller writes one cost per shared cost request, then drains the work selected for it by storage.
-use crate::{BileDataSet, DataType, DirtyNotifier, DirtyState, ParamId, PrePropagateDirtySchedule, bile_column, bile_resource_column, cancel_range::CancelRange, setup::DirtiedTick, simple::DataSet};
+use crate::{BileDataSet, DataType, DirtyNotifier, DirtyState, ParamId, PrePropagateDirtySchedule, bile_column, bile_resource_column, cancel_range::CancelRange, setup::{DirtiedTick, data_set}};
 use bevy::prelude::*;
+
+data_set!(DataSet { PropagateDirty, Cancel, RequestCosts, ReturnCosts, RequestData, PassData });
 
 pub struct CostArgs<DT: DataType> {
 	pub param_id: ParamId,

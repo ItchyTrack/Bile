@@ -1,6 +1,8 @@
 //! Streaming columns for fulfillers.
-use crate::{ArenaId, BileDataSet, DataType, DirtyNotifier, DirtyState, ParamId, PrePropagateDirtySchedule, bile_column, bile_resource_column, cancel_range::CancelRange, setup::DirtiedTick, streaming::DataSet};
+use crate::{ArenaId, BileDataSet, DataType, DirtyNotifier, DirtyState, ParamId, PrePropagateDirtySchedule, bile_column, bile_resource_column, cancel_range::CancelRange, setup::{DirtiedTick, data_set}};
 use bevy::prelude::*;
+
+data_set!(DataSet { PropagateDirty, Cancel, RequestCosts, ReturnCosts, RequestData, PassData });
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StreamId(pub u64);

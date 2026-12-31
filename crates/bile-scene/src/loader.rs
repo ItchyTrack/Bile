@@ -249,8 +249,7 @@ impl Plugin for SceneLoaderPlugin {
 							}
 						}
 					})
-					.in_set(BileDataSet)
-					.after(streaming::DataSet::<SceneNodesData>::PassData)
+					.in_set(streaming_api::DataSet::<SceneNodesData>::PassData)
 					.run_if(|nodes: Query<(&streaming_api::Pushed<SceneNodesData>, &streaming_api::Finished<SceneNodesData>), With<LoaderRequests>>| {
 						nodes.iter().any(|(a, b)| !a.is_empty() || !b.is_empty())
 					}),
@@ -259,11 +258,11 @@ impl Plugin for SceneLoaderPlugin {
 						.before(cancel_lists),
 					cancel_lists
 						.in_set(BileDataSet)
-						.before(streaming::DataSet::<SceneNodesData>::Cancel),
+						.before(streaming_api::DataSet::<SceneNodesData>::Cancel),
 					request_lists
 						.in_set(BileDataSet)
 						.after(cancel_lists)
-						.before(streaming::DataSet::<SceneNodesData>::RequestCosts),
+						.before(streaming_api::DataSet::<SceneNodesData>::Request),
 				),
 			)
 			.add_systems(

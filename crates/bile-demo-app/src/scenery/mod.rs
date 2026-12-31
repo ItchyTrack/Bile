@@ -52,8 +52,7 @@ impl Plugin for SceneryPlugin {
 						}
 					}
 				})
-				.in_set(BileDataSet)
-				.after(simple::DataSet::<crate::heightmap::Heightmap>::PassData)
+				.in_set(simple_api::DataSet::<crate::heightmap::Heightmap>::PassData)
 				.run_if(|nodes: Query<(&simple_api::Passed<crate::heightmap::Heightmap>, &simple_api::Failed<crate::heightmap::Heightmap>), With<ScenerySource>>| {
 					nodes.iter().any(|(a, b)| !a.is_empty() || !b.is_empty())
 				}),
@@ -80,7 +79,7 @@ impl Plugin for SceneryPlugin {
 					restart_stale_ground
 						.in_set(BileDataSet)
 						.after(bile_scene::SceneSourceHandle)
-						.before(simple::DataSet::<crate::heightmap::Heightmap>::RequestCosts),
+						.before(simple_api::DataSet::<crate::heightmap::Heightmap>::Request),
 					pass_lists
 						.in_set(BileDataSet)
 						.after(bile_scene::SceneSourceHandle)
@@ -88,11 +87,11 @@ impl Plugin for SceneryPlugin {
 					pass_children_lists
 						.in_set(BileDataSet)
 						.after(bile_scene::SceneSourceHandle)
-						.before(bile_data::streaming::DataSet::<bile_scene::SceneChildrenData>::PassData),
+						.before(bile_data::streaming::fulfiller_api::DataSet::<bile_scene::SceneChildrenData>::PassData),
 					pass_nodes
 						.in_set(BileDataSet)
 						.after(bile_scene::SceneSourceHandle)
-						.before(simple::DataSet::<bile_scene::SceneNodeData>::PassData),
+						.before(simple::fulfiller_api::DataSet::<bile_scene::SceneNodeData>::PassData),
 				),
 			);
 		app.world_mut().spawn((Name::new("ScenerySource"), ScenerySource::new()));

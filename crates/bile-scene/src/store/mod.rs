@@ -177,8 +177,7 @@ impl Plugin for SceneStorePlugin {
 							}
 						}
 					})
-					.in_set(BileDataSet)
-					.after(simple::DataSet::<crate::SceneNodeData>::PassData)
+					.in_set(simple_api::DataSet::<crate::SceneNodeData>::PassData)
 					.run_if(|nodes: Query<(&simple_api::Passed<crate::SceneNodeData>, &simple_api::Failed<crate::SceneNodeData>), With<ForeignNodes>>| {
 						nodes.iter().any(|(a, b)| !a.is_empty() || !b.is_empty())
 					}),
@@ -193,8 +192,7 @@ impl Plugin for SceneStorePlugin {
 							}
 						}
 					})
-					.in_set(BileDataSet)
-					.after(streaming::DataSet::<crate::SceneChildrenData>::PassData)
+					.in_set(streaming_api::DataSet::<crate::SceneChildrenData>::PassData)
 					.run_if(|nodes: Query<(&streaming_api::Pushed<crate::SceneChildrenData>, &streaming_api::Finished<crate::SceneChildrenData>), With<ForeignChildren>>| {
 						nodes.iter().any(|(a, b)| !a.is_empty() || !b.is_empty())
 					}),
@@ -242,18 +240,18 @@ impl Plugin for SceneStorePlugin {
 				apply_edits.before(bile_data::run_state_update),
 				cancel_foreign_nodes
 					.in_set(BileDataSet)
-					.before(simple::DataSet::<crate::SceneNodeData>::Cancel),
+					.before(simple_api::DataSet::<crate::SceneNodeData>::Cancel),
 				cancel_foreign_children
 					.in_set(BileDataSet)
-					.before(streaming::DataSet::<crate::SceneChildrenData>::Cancel),
+					.before(streaming_api::DataSet::<crate::SceneChildrenData>::Cancel),
 				request_foreign_nodes
 					.in_set(BileDataSet)
 					.after(cancel_foreign_nodes)
-					.before(simple::DataSet::<crate::SceneNodeData>::RequestCosts),
+					.before(simple_api::DataSet::<crate::SceneNodeData>::Request),
 				request_foreign_children
 					.in_set(BileDataSet)
 					.after(cancel_foreign_children)
-					.before(streaming::DataSet::<crate::SceneChildrenData>::RequestCosts),
+					.before(streaming_api::DataSet::<crate::SceneChildrenData>::Request),
 				pass_lists
 					.in_set(BileDataSet)
 					.after(crate::SceneSourceHandle)
@@ -261,11 +259,11 @@ impl Plugin for SceneStorePlugin {
 				pass_children_lists
 					.in_set(BileDataSet)
 					.after(crate::SceneSourceHandle)
-					.before(streaming::DataSet::<crate::SceneChildrenData>::PassData),
+					.before(streaming::fulfiller_api::DataSet::<crate::SceneChildrenData>::PassData),
 				pass_nodes
 					.in_set(BileDataSet)
 					.after(crate::SceneSourceHandle)
-					.before(simple::DataSet::<crate::SceneNodeData>::PassData),
+					.before(simple::fulfiller_api::DataSet::<crate::SceneNodeData>::PassData),
 			),
 		);
 		app.world_mut().spawn((Name::new("SceneStore"), SceneStore::default()));

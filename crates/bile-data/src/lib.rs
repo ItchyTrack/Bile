@@ -4,12 +4,12 @@
 //! Parameter and stream IDs in those columns are local to the requester. Storage
 //! maps them to shared work and sends the original IDs back with each reply.
 //!
-//! Each API orders its storage and node systems per data type inside [`BileDataSet`].
-//! For example, [`simple::DataSet`] orders cancel, cost collection, bidding, dispatch,
-//! and delivery. [`setup::run_state_update`] runs [`PreStateUpdateSchedule`], loops
-//! [`PropagateDirtySchedule`] while [`DirtyWork`] is set, and advances [`StateTick`].
-//! See [`simple::requester_api`], [`simple::fulfiller_api`], [`streaming::requester_api`],
-//! and [`streaming::fulfiller_api`].
+//! Each API orders its own reading stages per data type inside [`BileDataSet`].
+//! For example, [`simple::requester_api::DataSet`] and [`simple::fulfiller_api::DataSet`]
+//! are bridged by storage inside [`BileDataSet`]. [`setup::run_state_update`] runs
+//! [`PreStateUpdateSchedule`], loops [`PropagateDirtySchedule`] while [`DirtyWork`] is set,
+//! and advances [`StateTick`]. See [`simple::requester_api`], [`simple::fulfiller_api`],
+//! [`streaming::requester_api`], and [`streaming::fulfiller_api`].
 
 pub mod async_compute;
 pub mod setup;

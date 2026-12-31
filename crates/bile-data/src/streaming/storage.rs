@@ -14,7 +14,6 @@ use crate::{
 	ParamIdAllocator,
 	PropagateDirtySchedule,
 	cancel_range::{CancelRange, for_each_unheld_range},
-	streaming::DataSet,
 };
 
 struct Subscriber {
@@ -296,26 +295,40 @@ impl BileAddStreamingStorage for App {
 			self.add_plugins(requester::RequesterApiPlugin::<DT>::default());
 		}
 		self.init_resource::<Storage<DT>>()
+			.configure_sets(
+				Update,
+				(
+					requester::DataSet::<DT>::Cancel.before(fulfiller::DataSet::<DT>::Cancel),
+					requester::DataSet::<DT>::Request.before(fulfiller::DataSet::<DT>::RequestCosts),
+					fulfiller::DataSet::<DT>::PassData.before(requester::DataSet::<DT>::PassData),
+				),
+			)
+			.configure_sets(
+				PropagateDirtySchedule,
+				fulfiller::DataSet::<DT>::PropagateDirty.before(requester::DataSet::<DT>::PropagateDirty),
+			)
 			.add_systems(
 				Update,
 				(
 					cancel::<DT>
-						.in_set(DataSet::<DT>::Cancel)
+						.in_set(requester::DataSet::<DT>::Cancel)
 						.run_if(|requests: Query<&requester::Cancels<DT>>| requests.iter().any(|r| !r.is_empty())),
 					request::<DT>
-						.in_set(DataSet::<DT>::RequestCosts)
+						.in_set(requester::DataSet::<DT>::Request)
 						.run_if(|requests: Query<&requester::Requests<DT>>| requests.iter().any(|r| !r.is_empty())),
-					dispatch::<DT>.in_set(DataSet::<DT>::RequestData).run_if(fulfiller::CostRequests::<DT>::pending),
-					pass::<DT>.in_set(DataSet::<DT>::PassData).run_if(|nodes: Query<(&fulfiller::Pushes<DT>, &fulfiller::Finishes<DT>)>| {
+					dispatch::<DT>.in_set(fulfiller::DataSet::<DT>::ReturnCosts).run_if(fulfiller::CostRequests::<DT>::pending),
+					pass::<DT>.in_set(fulfiller::DataSet::<DT>::PassData).run_if(|nodes: Query<(&fulfiller::Pushes<DT>, &fulfiller::Finishes<DT>)>| {
 						nodes.iter().any(|(node, end)| !node.is_empty() || !end.is_empty())
 					}),
 				),
 			)
 			.add_systems(
 				PropagateDirtySchedule,
-				dirty::<DT>.in_set(DataSet::<DT>::PropagateDirty).run_if(|dirties: Query<&fulfiller::Dirties<DT>>, failures: Query<&fulfiller::Failures<DT>>| {
-					dirties.iter().any(|d| !d.is_empty()) || failures.iter().any(|f| !f.is_empty())
-				}),
+				dirty::<DT>
+					.in_set(fulfiller::DataSet::<DT>::PropagateDirty)
+					.run_if(|dirties: Query<&fulfiller::Dirties<DT>>, failures: Query<&fulfiller::Failures<DT>>| {
+						dirties.iter().any(|d| !d.is_empty()) || failures.iter().any(|f| !f.is_empty())
+					}),
 			)
 	}
 }

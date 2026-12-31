@@ -4,10 +4,8 @@ use bevy::{
 	prelude::*,
 };
 use bile_data::{
-	BileDataSet,
 	DirtyState,
 	PreStateUpdateSchedule,
-	simple,
 	simple::{
 		fulfiller_api as api,
 		ownership::{OwnershipSet, Take},
@@ -84,24 +82,22 @@ pub fn register_scene_source<C: Component, Cost, Cancel, Handle, Transfer>(
 			(
 				cancel
 					.in_set(SceneSourceCancel)
-					.in_set(BileDataSet)
+					.in_set(api::DataSet::<SceneNodeData>::Cancel)
+					.in_set(stream::DataSet::<SceneChildrenData>::Cancel)
 					.after(streaming::gather::cancel::<SceneNodesData>)
-					.after(simple::DataSet::<SceneNodeData>::Cancel)
-					.after(streaming::DataSet::<SceneChildrenData>::Cancel)
 					.run_if(has_cancels::<C>),
 				cost
-					.in_set(simple::DataSet::<SceneNodeData>::ReturnCosts)
-					.in_set(streaming::DataSet::<SceneChildrenData>::ReturnCosts)
+					.in_set(api::DataSet::<SceneNodeData>::RequestCosts)
+					.in_set(stream::DataSet::<SceneChildrenData>::RequestCosts)
 					.run_if(|nodes: Res<api::CostRequests<SceneNodeData>>, children: Res<stream::CostRequests<SceneChildrenData>>| {
 						!nodes.is_empty() || !children.is_empty()
 					}),
 				handle
 					.in_set(SceneSourceHandle)
-					.in_set(BileDataSet)
+					.in_set(api::DataSet::<SceneNodeData>::RequestData)
+					.in_set(stream::DataSet::<SceneChildrenData>::RequestData)
 					.after(SceneSourceCancel)
 					.after(streaming::gather::distribute::<SceneNodesData>)
-					.after(simple::DataSet::<SceneNodeData>::RequestData)
-					.after(streaming::DataSet::<SceneChildrenData>::RequestData)
 					.run_if(has_input::<C>),
 			),
 		);

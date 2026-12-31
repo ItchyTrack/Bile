@@ -5,7 +5,6 @@ use bevy::{
 	tasks::{AsyncComputeTaskPool, Task, block_on},
 };
 use bile_data::{
-	BileDataSet,
 	DataType,
 	DirtyState,
 	IdMap,
@@ -13,7 +12,6 @@ use bile_data::{
 	StateTick,
 	btree_drain,
 	simple::{
-		DataSet,
 		diff::{self as diff_api, DiffApplyArgs},
 		fulfiller_api::{self as api, CancelArgs, CostRequests, DirtyDataArgs, PassDataArgs, RequestArgs},
 		storage::BileAddSimpleStorage,
@@ -148,7 +146,10 @@ impl HeightmapSource {
 		for RequestArgs { param_id, params, allowed_tick } in requests.drain(..) {
 			self.by_param.insert(param_id, params);
 			let entry = self.live.entry(params).or_insert_with(|| (param_id, BTreeSet::new(), None));
-			entry.0 = param_id;
+			if entry.0 != param_id {
+				self.by_param.remove(entry.0);
+				entry.0 = param_id;
+			}
 			entry.1.insert(allowed_tick);
 			// A running task is not restarted, if it is too old for the request another one starts when it is done
 			if !self.tasks.iter().any(|(task_tile_key, ..)| *task_tile_key == params) {
@@ -160,7 +161,14 @@ impl HeightmapSource {
 	fn cancel(&mut self, cancels: &[CancelArgs]) {
 		for &CancelArgs { param_id, range } in cancels {
 			let Some(&tile_key) = self.by_param.get(param_id) else { continue; };
-			let Some((_, waiting, used)) = self.live.get_mut(&tile_key) else { continue; };
+			let Some((live_param_id, waiting, used)) = self.live.get_mut(&tile_key) else {
+				self.by_param.remove(param_id);
+				continue;
+			};
+			if *live_param_id != param_id {
+				self.by_param.remove(param_id);
+				continue;
+			}
 			waiting.retain(|&dirty_state| !range.contains(dirty_state));
 			if used.is_some_and(|used| range.contains(used)) { *used = None; }
 			if waiting.is_empty() && used.is_none() {
@@ -278,19 +286,14 @@ impl Plugin for HeightmapPlugin {
 				Update,
 				(
 					cancel
-						.in_set(BileDataSet)
-						.after(DataSet::<Heightmap>::Cancel)
+						.in_set(api::DataSet::<Heightmap>::Cancel)
 						.run_if(|node: Single<&api::Cancels<Heightmap>>| !node.is_empty()),
-					cost.in_set(DataSet::<Heightmap>::ReturnCosts).run_if(CostRequests::<Heightmap>::pending),
+					cost.in_set(api::DataSet::<Heightmap>::RequestCosts).run_if(CostRequests::<Heightmap>::pending),
 					handle
-						.in_set(BileDataSet)
-						.after(DataSet::<Heightmap>::RequestData)
-						.before(DataSet::<Heightmap>::PassData)
+						.in_set(api::DataSet::<Heightmap>::RequestData)
 						.run_if(|node: Single<&api::Requests<Heightmap>>| !node.is_empty()),
 					apply_diffs
-						.in_set(BileDataSet)
-						.after(DataSet::<Heightmap>::RequestData)
-						.before(DataSet::<Heightmap>::PassData)
+						.in_set(api::DataSet::<Heightmap>::RequestData)
 						.run_if(|node: Single<&diff_api::Requests<Heightmap>>| !node.is_empty()),
 					(apply_height_edits, finish_heightmaps)
 						.chain()

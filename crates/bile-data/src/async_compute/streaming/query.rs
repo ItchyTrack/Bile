@@ -106,6 +106,7 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 						slot.dirty = !replies.is_empty();
 					}
 				})
+				.in_set(streaming_api::DataSet::<DT>::PropagateDirty)
 				.before(Propagate),
 			);
 			app.add_systems(
@@ -118,8 +119,7 @@ impl<DT: DataType> QuerySource for Stream<DT> {
 						slot.completed = !replies.is_empty() || !end.is_empty();
 					}
 				})
-				.in_set(crate::BileDataSet)
-				.after(crate::streaming::DataSet::<DT>::PassData),
+				.in_set(streaming_api::DataSet::<DT>::PassData),
 			);
 		});
 		app.world_mut()
