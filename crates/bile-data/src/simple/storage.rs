@@ -85,7 +85,9 @@ impl<DT: DataType> Storage<DT> {
 }
 
 fn cancels<DT: DataType>(
-	mut storage: ResMut<Storage<DT>>, mut fulfillers: Query<&mut fulfiller::Cancels<DT>>, mut requests: Query<(Entity, &mut requester::Cancels<DT>)>,
+	mut storage: ResMut<Storage<DT>>,
+	mut fulfillers: Query<&mut fulfiller::Cancels<DT>>,
+	mut requests: Query<(Entity, &mut requester::Cancels<DT>)>,
 ) {
 	let storage = &mut *storage;
 	for (entity, mut column) in &mut requests {
@@ -139,8 +141,11 @@ fn cancels<DT: DataType>(
 }
 
 fn requests<DT: DataType>(
-	mut storage: ResMut<Storage<DT>>, mut costs: ResMut<fulfiller::CostRequests<DT>>, mut diff_costs: ResMut<diff::CostRequests<DT>>,
-	mut replies: Query<&mut requester::Passed<DT>>, mut requests: Query<(Entity, &mut requester::Requests<DT>)>,
+	mut storage: ResMut<Storage<DT>>,
+	mut costs: ResMut<fulfiller::CostRequests<DT>>,
+	mut diff_costs: ResMut<diff::CostRequests<DT>>,
+	mut replies: Query<&mut requester::Passed<DT>>,
+	mut requests: Query<(Entity, &mut requester::Requests<DT>)>,
 ) {
 	let storage = &mut *storage;
 	for (entity, mut column) in &mut requests {
@@ -178,8 +183,10 @@ fn requests<DT: DataType>(
 }
 
 fn passes<DT: DataType>(
-	mut storage: ResMut<Storage<DT>>, mut fulfillers: Query<(Entity, &mut fulfiller::Passes<DT>)>, mut appliers: Query<(Entity, &mut diff::Passes<DT>)>,
-	mut replies: Query<&mut requester::Passed<DT>>,
+	mut storage: ResMut<Storage<DT>>,
+	mut fulfillers: Query<(Entity, &mut fulfiller::Passes<DT>)>,
+	mut appliers: Query<(Entity, &mut diff::Passes<DT>)>,
+	mut requesters: Query<&mut requester::Passed<DT>>,
 ) {
 	let storage = &mut *storage;
 	let mut delivered = Vec::new();
@@ -188,9 +195,7 @@ fn passes<DT: DataType>(
 			let Some(entry) = storage.entries.get_mut(param_id) else { continue };
 			let Some(ticks) = entry.fulfillers.get_mut(&source) else { continue };
 			ticks.drain(..ticks.partition_point(|&w| w <= dirty_state));
-			if let Some(stored) = &entry.stored
-				&& stored.dirty_state >= dirty_state
-			{
+			if let Some(stored) = &entry.stored && stored.dirty_state >= dirty_state {
 				if ticks.is_empty() && stored.source != source {
 					entry.fulfillers.remove(&source);
 				}
@@ -223,10 +228,8 @@ fn passes<DT: DataType>(
 		let stored = entry.stored.as_ref().unwrap();
 		// SmallMap exposes mutable values through retain. Keep every subscription.
 		entry.requesters.retain(|&entity, interest| {
-			if interest.answer(stored.dirty_state)
-				&& let Ok(mut replies) = replies.get_mut(entity)
-			{
-				replies.push(requester::PassDataArgs { param_id: interest.local, dirty_state: stored.dirty_state, data: stored.data.clone() });
+			if interest.answer(stored.dirty_state) && let Ok(mut requester) = requesters.get_mut(entity) {
+				requester.push(requester::PassDataArgs { param_id: interest.local, dirty_state: stored.dirty_state, data: stored.data.clone() });
 			}
 			true
 		});
@@ -236,8 +239,11 @@ fn passes<DT: DataType>(
 /// Invalidations and failures apply from the current tick onward. Storage does not retry failed requests;
 /// it dirties any snapshot from the failed source and notifies affected waiting requesters.
 fn dirty<DT: DataType>(
-	mut storage: ResMut<Storage<DT>>, mut dirties: Query<&mut fulfiller::Dirties<DT>>, mut failures: Query<(Entity, &mut fulfiller::Failures<DT>)>,
-	mut replies: Query<&mut requester::Dirtied<DT>>, mut failed_replies: Query<&mut requester::Failed<DT>>, tick: Res<StateTick>,
+	mut storage: ResMut<Storage<DT>>,
+	mut dirties: Query<&mut fulfiller::Dirties<DT>>,
+	mut failures: Query<(Entity, &mut fulfiller::Failures<DT>)>,
+	mut replies: Query<&mut requester::Dirtied<DT>>,
+	mut failed_replies: Query<&mut requester::Failed<DT>>, tick: Res<StateTick>,
 ) {
 	let storage = &mut *storage;
 	let dirtied_tick = tick.dirtied_tick();
