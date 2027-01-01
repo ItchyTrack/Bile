@@ -16,161 +16,166 @@ use crate::{
 	cancel_range::{CancelRange, cancel_sorted},
 };
 
-struct Interest {
-	local: requester::RequesterParamId,
-	waiting: SmallVec<[DirtyState; 2]>,
-	used: SmallVec<[DirtyState; 1]>,
+struct RequesterHolds {
+	requester_param_id: requester::RequesterParamId,
+	waiting_ticks: SmallVec<[DirtyState; 2]>,
+	used_ticks: SmallVec<[DirtyState; 1]>,
 }
 
-impl Interest {
-	fn answer(&mut self, state: DirtyState) -> bool {
-		let count = self.waiting.partition_point(|&w| w <= state);
-		if count == 0 {
+impl RequesterHolds {
+	fn mark_satisfied(&mut self, state: DirtyState) -> bool {
+		if self.waiting_ticks.first().is_none_or(|&w| w > state) {
 			return false;
 		}
+		let count = self.waiting_ticks.partition_point(|&w| w <= state);
 		// A single answer may cover several independently cancellable holds.
-		for tick in self.waiting.drain(..count) {
-			if let Err(pos) = self.used.binary_search(&tick) {
-				self.used.insert(pos, tick);
+		for tick in self.waiting_ticks.drain(..count) {
+			if let Err(pos) = self.used_ticks.binary_search(&tick) {
+				self.used_ticks.insert(pos, tick);
 			}
 		}
 		true
 	}
 }
 
-struct Stored<DT: DataType> {
+struct CachedData<DT: DataType> {
 	data: DT::Data,
 	dirty_state: DirtyState,
-	source: Entity,
+	fulfiller: Entity,
+	diffs: diff::ParamDiffState<DT>,
 }
 
-struct Entry<DT: DataType> {
-	stored: Option<Stored<DT>>,
-	requesters: FxSmallMap<2, Entity, Interest>,
+struct ParamState<DT: DataType> {
+	cached: Option<CachedData<DT>>,
+	requesters: FxSmallMap<2, Entity, RequesterHolds>,
 	fulfillers: FxSmallMap<2, Entity, SmallVec<[DirtyState; 2]>>,
 }
 
-impl<DT: DataType> Default for Entry<DT> {
-	fn default() -> Self { Self { stored: None, requesters: default(), fulfillers: default() } }
+impl<DT: DataType> Default for ParamState<DT> {
+	fn default() -> Self { Self { cached: None, requesters: default(), fulfillers: default() } }
 }
 
 #[derive(Resource)]
 pub struct Storage<DT: DataType> {
-	params: ParamIdAllocator<DT::Params>,
-	entries: IdMap<ParamId, Entry<DT>>,
+	param_ids: ParamIdAllocator<DT::Params>,
+	param_states: IdMap<ParamId, ParamState<DT>>,
 	requester_params: FxHashMap<Entity, IdMap<requester::RequesterParamId, ParamId>>,
-	diffs: diff::DiffManager<DT>,
-	queued: FxHashSet<(ParamId, DirtyState)>,
-	diff_indices: Vec<usize>,
+	queued_cost_requests: FxHashSet<(ParamId, DirtyState)>,
+	diff_cost_indices: Vec<usize>,
 }
 
 impl<DT: DataType> Default for Storage<DT> {
 	fn default() -> Self {
 		Self {
-			params: default(),
-			entries: default(),
+			param_ids: default(),
+			param_states: default(),
 			requester_params: default(),
-			diffs: default(),
-			queued: default(),
-			diff_indices: default(),
+			queued_cost_requests: default(),
+			diff_cost_indices: default(),
 		}
 	}
 }
 
 impl<DT: DataType> Storage<DT> {
 	pub fn get(&self, params: &DT::Params) -> Option<(DirtyState, DT::Data)> {
-		let stored = self.entries.get(self.params.id(params)?)?.stored.as_ref()?;
-		Some((stored.dirty_state, stored.data.clone()))
+		let cached = self.param_states.get(self.param_ids.id(params)?)?.cached.as_ref()?;
+		Some((cached.dirty_state, cached.data.clone()))
 	}
 }
 
 fn cancels<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>,
-	mut fulfillers: Query<&mut fulfiller::Cancels<DT>>,
-	mut requests: Query<(Entity, &mut requester::Cancels<DT>)>,
+	mut fulfiller_cancels: Query<&mut fulfiller::Cancels<DT>>,
+	mut requester_cancels: Query<(Entity, &mut requester::Cancels<DT>)>,
 ) {
 	let storage = &mut *storage;
-	for (entity, mut column) in &mut requests {
-		for requester::CancelArgs { param_id: local, range } in column.drain(..) {
-			let Some(mapped) = storage.requester_params.get_mut(&entity) else { continue };
-			let param_id = if range.is_all() { mapped.remove(local) } else { mapped.get(local).copied() };
-			if mapped.is_empty() {
-				storage.requester_params.remove(&entity);
+	for (requester, mut cancels) in &mut requester_cancels {
+		for requester::CancelArgs { param_id: requester_param_id, range } in cancels.drain(..) {
+			let Some(requester_map) = storage.requester_params.get_mut(&requester) else { continue };
+			let param_id = if range.is_all() { requester_map.remove(requester_param_id) } else { requester_map.get(requester_param_id).copied() };
+			if requester_map.is_empty() {
+				storage.requester_params.remove(&requester);
 			}
 			let Some(param_id) = param_id else { continue };
-			let Some(entry) = storage.entries.get_mut(param_id) else { continue };
-			// A failure may already have removed the last waiting interest.
-			if let Some(interest) = entry.requesters.get_mut(&entity) {
-				interest.waiting.retain(|tick| !range.contains(*tick));
-				interest.used.retain(|tick| !range.contains(*tick));
-				if interest.waiting.is_empty() && interest.used.is_empty() {
-					entry.requesters.remove(&entity);
+			let Some(param_state) = storage.param_states.get_mut(param_id) else { continue };
+			// A failure may already have removed the last waiting hold.
+			if let Some(holds) = param_state.requesters.get_mut(&requester) {
+				holds.waiting_ticks.retain(|tick| !range.contains(*tick));
+				holds.used_ticks.retain(|tick| !range.contains(*tick));
+				if holds.waiting_ticks.is_empty() && holds.used_ticks.is_empty() {
+					param_state.requesters.remove(&requester);
 				}
-			} else if !entry.requesters.is_empty() {
+			} else if !param_state.requesters.is_empty() {
 				continue;
 			}
-			if entry.requesters.is_empty() {
-				for (&source, _) in entry.fulfillers.iter() {
-					if let Ok(mut inbox) = fulfillers.get_mut(source) {
-						inbox.push(fulfiller::CancelArgs { param_id, range: CancelRange::ALL });
+			if param_state.requesters.is_empty() {
+				for (&fulfiller, _) in param_state.fulfillers.iter() {
+					if let Ok(mut cancels) = fulfiller_cancels.get_mut(fulfiller) {
+						cancels.push(fulfiller::CancelArgs { param_id, range: CancelRange::ALL });
 					}
 				}
-				storage.diffs.clear_param(param_id);
-				storage.entries.remove(param_id);
-				storage.params.remove(param_id);
+				storage.param_states.remove(param_id);
+				storage.param_ids.remove(param_id);
 				continue;
 			}
-			entry.fulfillers.retain(|&source, ticks| {
-				let keep = entry.stored.as_ref().filter(|s| s.source == source).map(|s| s.dirty_state);
+			param_state.fulfillers.retain(|&fulfiller, waiting_ticks| {
+				let keep = param_state.cached.as_ref().filter(|c| c.fulfiller == fulfiller).map(|c| c.dirty_state);
+				let mut out_cancels = fulfiller_cancels.get_mut(fulfiller).ok();
 				cancel_sorted(
-					ticks,
+					waiting_ticks,
 					range,
 					keep,
-					|tick| !entry.requesters.iter().any(|(_, r)| r.waiting.binary_search(&tick).is_ok()),
-					|sub| {
-						if let Ok(mut inbox) = fulfillers.get_mut(source) {
-							inbox.push(fulfiller::CancelArgs { param_id, range: sub });
+					|tick| !param_state.requesters.iter().any(|(_, holds)| holds.waiting_ticks.binary_search(&tick).is_ok()),
+					|sub_range| {
+						if let Some(cancels) = &mut out_cancels {
+							cancels.push(fulfiller::CancelArgs { param_id, range: sub_range });
 						}
 					},
 				);
-				!ticks.is_empty() || keep.is_some()
+				!waiting_ticks.is_empty() || keep.is_some()
 			});
-			storage.diffs.cancel(param_id, |wanted| range.contains(*wanted) && !entry.requesters.iter().any(|(_, r)| r.waiting.iter().any(|w| w <= wanted)));
+			if let Some(cached) = &mut param_state.cached {
+				cached.diffs.cancel(|wanted| {
+					range.contains(*wanted) && !param_state.requesters.iter().any(|(_, holds)| holds.waiting_ticks.first().is_some_and(|w| w <= wanted))
+				});
+			}
 		}
 	}
 }
 
 fn requests<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>,
-	mut costs: ResMut<fulfiller::CostRequests<DT>>,
-	mut diff_costs: ResMut<diff::CostRequests<DT>>,
-	mut replies: Query<&mut requester::Passed<DT>>,
-	mut requests: Query<(Entity, &mut requester::Requests<DT>)>,
+	mut cost_requests: ResMut<fulfiller::CostRequests<DT>>,
+	mut diff_cost_requests: ResMut<diff::CostRequests<DT>>,
+	mut requester_passed: Query<&mut requester::Passed<DT>>,
+	mut requester_requests: Query<(Entity, &mut requester::Requests<DT>)>,
 ) {
 	let storage = &mut *storage;
-	for (entity, mut column) in &mut requests {
-		for requester::RequestArgs { param_id: local, params, allowed_tick: tick } in column.drain(..) {
-			let (id, _) = storage.params.allocate(&params);
-			storage.requester_params.entry(entity).or_default().insert(local, id);
-			let entry = storage.entries.get_or_default(id);
-			if entry.requesters.get(&entity).is_none() {
-				entry.requesters.insert(entity, Interest { local, waiting: default(), used: default() });
+	for (requester, mut requests) in &mut requester_requests {
+		for requester::RequestArgs { param_id: requester_param_id, params, allowed_tick } in requests.drain(..) {
+			let (param_id, _) = storage.param_ids.allocate(&params);
+			storage.requester_params.entry(requester).or_default().insert(requester_param_id, param_id);
+			let param_state = storage.param_states.get_or_default(param_id);
+			if param_state.requesters.get(&requester).is_none() {
+				param_state.requesters.insert(requester, RequesterHolds { requester_param_id, waiting_ticks: default(), used_ticks: default() });
 			}
-			let interest = entry.requesters.get_mut(&entity).unwrap();
-			if let Err(pos) = interest.waiting.binary_search(&tick) {
-				interest.waiting.insert(pos, tick);
+			let holds = param_state.requesters.get_mut(&requester).unwrap();
+			if let Err(pos) = holds.waiting_ticks.binary_search(&allowed_tick) {
+				holds.waiting_ticks.insert(pos, allowed_tick);
 			}
-			if let Some(stored) = &entry.stored && interest.answer(stored.dirty_state) {
-				if let Ok(mut replies) = replies.get_mut(entity) {
-					replies.push(requester::PassDataArgs { param_id: local, dirty_state: stored.dirty_state, data: stored.data.clone() });
+			if let Some(cached) = &param_state.cached && holds.mark_satisfied(cached.dirty_state) {
+				if let Ok(mut passed) = requester_passed.get_mut(requester) {
+					passed.push(requester::PassDataArgs { param_id: requester_param_id, dirty_state: cached.dirty_state, data: cached.data.clone() });
 				}
-			} else if !entry.fulfillers.iter().any(|(_, ticks)| ticks.binary_search(&tick).is_ok()) && storage.queued.insert((id, tick)) {
-				let arg = fulfiller::CostArgs { param_id: id, params, allowed_tick: tick };
-				if entry.stored.is_some() && let Some(candidate) = storage.diffs.candidate(&arg) {
-					storage.diff_indices.push(costs.len());
-					diff_costs.push(candidate);
+			} else if !param_state.fulfillers.iter().any(|(_, ticks)| ticks.binary_search(&allowed_tick).is_ok())
+				&& storage.queued_cost_requests.insert((param_id, allowed_tick))
+			{
+				let cost_request = fulfiller::CostArgs { param_id, params, allowed_tick };
+				if let Some(cached) = &param_state.cached && let Some(candidate) = cached.diffs.candidate(&cost_request) {
+					storage.diff_cost_indices.push(cost_requests.len());
+					diff_cost_requests.push(candidate);
 				}
-				costs.push(arg);
+				cost_requests.push(cost_request);
 			}
 		}
 	}
@@ -178,52 +183,56 @@ fn requests<DT: DataType>(
 
 fn passes<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>,
-	mut fulfillers: Query<(Entity, &mut fulfiller::Passes<DT>)>,
-	mut appliers: Query<(Entity, &mut diff::Passes<DT>)>,
-	mut requesters: Query<&mut requester::Passed<DT>>,
+	mut fulfiller_passes: Query<(Entity, &mut fulfiller::Passes<DT>)>,
+	mut diff_passes: Query<(Entity, &mut diff::Passes<DT>)>,
+	mut requester_passed: Query<&mut requester::Passed<DT>>,
 ) {
 	let storage = &mut *storage;
-	let mut delivered = Vec::new();
-	for (source, mut output) in &mut fulfillers {
-		for fulfiller::PassDataArgs { param_id, dirty_state, data } in output.drain(..) {
-			let Some(entry) = storage.entries.get_mut(param_id) else { continue };
-			let Some(ticks) = entry.fulfillers.get_mut(&source) else { continue };
-			ticks.drain(..ticks.partition_point(|&w| w <= dirty_state));
-			if let Some(stored) = &entry.stored && stored.dirty_state >= dirty_state {
-				if ticks.is_empty() && stored.source != source {
-					entry.fulfillers.remove(&source);
+	let mut delivered_param_ids = Vec::new();
+	for (fulfiller, mut passes) in &mut fulfiller_passes {
+		for fulfiller::PassDataArgs { param_id, dirty_state, data } in passes.drain(..) {
+			let Some(param_state) = storage.param_states.get_mut(param_id) else { continue };
+			let Some(waiting_ticks) = param_state.fulfillers.get_mut(&fulfiller) else { continue };
+			waiting_ticks.drain(..waiting_ticks.partition_point(|&w| w <= dirty_state));
+			if let Some(cached) = &param_state.cached && cached.dirty_state >= dirty_state {
+				if waiting_ticks.is_empty() && cached.fulfiller != fulfiller {
+					param_state.fulfillers.remove(&fulfiller);
 				}
 				continue;
 			}
-			if let Some(old) = entry.stored.replace(Stored { data, dirty_state, source })
-				&& old.source != source
-				&& entry.fulfillers.get(&old.source).is_some_and(SmallVec::is_empty)
-			{
-				entry.fulfillers.remove(&old.source);
+			if let Some(cached) = &mut param_state.cached {
+				if cached.fulfiller != fulfiller && param_state.fulfillers.get(&cached.fulfiller).is_some_and(SmallVec::is_empty) {
+					param_state.fulfillers.remove(&cached.fulfiller);
+				}
+				cached.data = data;
+				cached.dirty_state = dirty_state;
+				cached.fulfiller = fulfiller;
+				cached.diffs.rebase(dirty_state);
+			} else {
+				param_state.cached = Some(CachedData { data, dirty_state, fulfiller, diffs: default() });
 			}
-			storage.diffs.rebase(param_id, dirty_state);
-			delivered.push(param_id);
+			delivered_param_ids.push(param_id);
 		}
 	}
-	for (source, mut applier) in &mut appliers {
-		for pass in applier.drain(..) {
-			let Some(stored) = storage.entries.get_mut(pass.param_id).and_then(|e| e.stored.as_mut()) else { continue };
-			if let Some(state) = storage.diffs.accept_pass(source, pass.param_id, pass.last_applied_tick, stored.dirty_state) {
-				stored.data = pass.data;
-				stored.dirty_state = state;
-				delivered.push(pass.param_id);
+	for (fulfiller, mut passes) in &mut diff_passes {
+		for pass in passes.drain(..) {
+			let Some(cached) = storage.param_states.get_mut(pass.param_id).and_then(|s| s.cached.as_mut()) else { continue };
+			if let Some(dirty_state) = cached.diffs.accept_pass(fulfiller, pass.last_applied_tick, cached.dirty_state) {
+				cached.data = pass.data;
+				cached.dirty_state = dirty_state;
+				delivered_param_ids.push(pass.param_id);
 			}
 		}
 	}
-	delivered.sort_unstable();
-	delivered.dedup();
-	for id in delivered {
-		let entry = &mut storage.entries[id];
-		let stored = entry.stored.as_ref().unwrap();
-		// SmallMap exposes mutable values through retain. Keep every subscription.
-		entry.requesters.retain(|&entity, interest| {
-			if interest.answer(stored.dirty_state) && let Ok(mut requester) = requesters.get_mut(entity) {
-				requester.push(requester::PassDataArgs { param_id: interest.local, dirty_state: stored.dirty_state, data: stored.data.clone() });
+	delivered_param_ids.sort_unstable();
+	delivered_param_ids.dedup();
+	for param_id in delivered_param_ids {
+		let param_state = &mut storage.param_states[param_id];
+		let cached = param_state.cached.as_ref().unwrap();
+		// SmallMap exposes mutable values through retain. Keep every requester.
+		param_state.requesters.retain(|&requester, holds| {
+			if holds.mark_satisfied(cached.dirty_state) && let Ok(mut passed) = requester_passed.get_mut(requester) {
+				passed.push(requester::PassDataArgs { param_id: holds.requester_param_id, dirty_state: cached.dirty_state, data: cached.data.clone() });
 			}
 			true
 		});
@@ -231,140 +240,143 @@ fn passes<DT: DataType>(
 }
 
 /// Invalidations and failures apply from the current tick onward. Storage does not retry failed requests;
-/// it dirties any snapshot from the failed source and notifies affected waiting requesters.
+/// it dirties any snapshot from the failed fulfiller and notifies affected waiting requesters.
 fn dirty<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>,
-	mut dirties: Query<&mut fulfiller::Dirties<DT>>,
-	mut failures: Query<(Entity, &mut fulfiller::Failures<DT>)>,
-	mut replies: Query<&mut requester::Dirtied<DT>>,
-	mut failed_replies: Query<&mut requester::Failed<DT>>, tick: Res<StateTick>,
+	mut fulfiller_dirties: Query<&mut fulfiller::Dirties<DT>>,
+	mut fulfiller_failures: Query<(Entity, &mut fulfiller::Failures<DT>)>,
+	mut requester_dirtied: Query<&mut requester::Dirtied<DT>>,
+	mut requester_failed: Query<&mut requester::Failed<DT>>,
+	state_tick: Res<StateTick>,
 ) {
 	let storage = &mut *storage;
-	let dirtied_tick = tick.dirtied_tick();
-	for mut output in &mut dirties {
-		for fulfiller::DirtyDataArgs { param_id: id, mut diff } in output.drain(..) {
-			let Some(entry) = storage.entries.get_mut(id) else { continue };
-			if let Some(stored) = &mut entry.stored {
-				stored.dirty_state = stored.dirty_state.min(DirtyState::Dirty(dirtied_tick));
-				storage.diffs.record_dirty(id, dirtied_tick, diff.as_ref());
+	let dirtied_tick = state_tick.dirtied_tick();
+	for mut dirties in &mut fulfiller_dirties {
+		for fulfiller::DirtyDataArgs { param_id, mut diff } in dirties.drain(..) {
+			let Some(param_state) = storage.param_states.get_mut(param_id) else { continue };
+			if let Some(cached) = &mut param_state.cached {
+				cached.dirty_state = cached.dirty_state.min(DirtyState::Dirty(dirtied_tick));
+				cached.diffs.record_dirty(dirtied_tick, diff.as_ref());
 			}
-			let mut readers = entry.requesters.iter().peekable();
-			while let Some((&entity, interest)) = readers.next() {
-				if let Ok(mut replies) = replies.get_mut(entity) {
-					let diff = if readers.peek().is_none() { diff.take() } else { diff.clone() };
-					replies.push(requester::DirtyDataArgs { param_id: interest.local, diff });
+			let mut requesters = param_state.requesters.iter().peekable();
+			while let Some((&requester, holds)) = requesters.next() {
+				if let Ok(mut dirtied) = requester_dirtied.get_mut(requester) {
+					let diff = if requesters.peek().is_none() { diff.take() } else { diff.clone() };
+					dirtied.push(requester::DirtyDataArgs { param_id: holds.requester_param_id, diff });
 				}
 			}
 		}
 	}
-	for (source, mut failures) in &mut failures {
-		failures.sort_by_key(|args| (args.param_id, args.oldest));
-		failures.dedup_by_key(|args| args.param_id);
-		for args in failures.drain(..) {
-			let id = args.param_id;
-			let Some(entry) = storage.entries.get_mut(id) else { continue };
-			let Some(ticks) = entry.fulfillers.get_mut(&source) else { continue };
-			ticks.retain(|tick| !args.oldest.is_none_or(|t| *tick > t));
-			if ticks.is_empty() {
-				entry.fulfillers.remove(&source);
+	for (fulfiller, mut failures) in &mut fulfiller_failures {
+		failures.sort_by_key(|failure| (failure.param_id, failure.oldest));
+		failures.dedup_by_key(|failure| failure.param_id);
+		for failure in failures.drain(..) {
+			let param_id = failure.param_id;
+			let Some(param_state) = storage.param_states.get_mut(param_id) else { continue };
+			let Some(waiting_ticks) = param_state.fulfillers.get_mut(&fulfiller) else { continue };
+			waiting_ticks.retain(|tick| !failure.oldest.is_none_or(|t| *tick > t));
+			if waiting_ticks.is_empty() {
+				param_state.fulfillers.remove(&fulfiller);
 			}
-			if let Some(stored) = &mut entry.stored && stored.source == source
+			if let Some(cached) = &mut param_state.cached && cached.fulfiller == fulfiller
 			{
-				stored.dirty_state = stored.dirty_state.min(DirtyState::Dirty(dirtied_tick));
-				storage.diffs.record_dirty(id, dirtied_tick, None);
-				for (&entity, interest) in entry.requesters.iter() {
-					if let Ok(mut replies) = replies.get_mut(entity) {
-						replies.push(requester::DirtyDataArgs { param_id: interest.local, diff: None });
+				cached.dirty_state = cached.dirty_state.min(DirtyState::Dirty(dirtied_tick));
+				cached.diffs.record_dirty(dirtied_tick, None);
+				for (&requester, holds) in param_state.requesters.iter() {
+					if let Ok(mut dirtied) = requester_dirtied.get_mut(requester) {
+						dirtied.push(requester::DirtyDataArgs { param_id: holds.requester_param_id, diff: None });
 					}
 				}
 			}
-			let diffs = &storage.diffs;
-			let fulfillers = &entry.fulfillers;
-			entry.requesters.retain(|&entity, interest| {
+			let cached_diffs = param_state.cached.as_ref().map(|c| &c.diffs);
+			let fulfillers = &param_state.fulfillers;
+			param_state.requesters.retain(|&requester, holds| {
 				let mut first_failed: Option<DirtyState> = None;
-				interest.waiting.retain(|&mut w| {
-					let in_flight = fulfillers.iter().any(|(_, ticks)| ticks.binary_search(&w).is_ok()) || diffs.is_in_flight(id, w);
-					if args.oldest.is_none_or(|t| w > t) && !in_flight {
-						first_failed = Some(first_failed.map_or(w, |old| old.min(w)));
+				holds.waiting_ticks.retain(|&mut w| {
+					let in_flight = fulfillers.iter().any(|(_, ticks)| ticks.binary_search(&w).is_ok())
+						|| cached_diffs.is_some_and(|diffs| diffs.is_in_flight(w));
+					if failure.oldest.is_none_or(|t| w > t) && !in_flight {
+						first_failed.get_or_insert(w);
 						false
 					} else {
 						true
 					}
 				});
 				if let Some(first_failed) = first_failed {
-					let max_kept_below = interest
-						.waiting
+					let max_kept_below = holds
+						.waiting_ticks
 						.iter()
 						.filter_map(|&w| match w {
 							DirtyState::Dirty(t) if w < first_failed => Some(t),
 							_ => None,
 						})
 						.max();
-					let oldest = args.oldest.max(max_kept_below);
-					if let Ok(mut out) = failed_replies.get_mut(entity) {
-						out.push(requester::FailArgs { param_id: interest.local, oldest });
+					let oldest = failure.oldest.max(max_kept_below);
+					if let Ok(mut failed) = requester_failed.get_mut(requester) {
+						failed.push(requester::FailArgs { param_id: holds.requester_param_id, oldest });
 					}
 				}
-				!interest.waiting.is_empty() || !interest.used.is_empty()
+				!holds.waiting_ticks.is_empty() || !holds.used_ticks.is_empty()
 			});
 		}
 	}
 }
 
-/// Drain bids in request order and move the winning request to the source.
+/// Drain bids in request order and move the winning request to the fulfiller.
 fn dispatch<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>,
-	mut costs: ResMut<fulfiller::CostRequests<DT>>,
-	mut diff_costs: ResMut<diff::CostRequests<DT>>,
-	mut fulfillers: Query<(Entity, &mut fulfiller::Costs<DT>)>,
-	mut appliers: Query<(Entity, &mut diff::Costs<DT>)>,
-	mut requests: Query<&mut fulfiller::Requests<DT>>,
+	mut cost_requests: ResMut<fulfiller::CostRequests<DT>>,
+	mut diff_cost_requests: ResMut<diff::CostRequests<DT>>,
+	mut fulfiller_costs: Query<(Entity, &mut fulfiller::Costs<DT>)>,
+	mut diff_costs: Query<(Entity, &mut diff::Costs<DT>)>,
+	mut fulfiller_requests: Query<&mut fulfiller::Requests<DT>>,
 	mut diff_requests: Query<&mut diff::Requests<DT>>,
 ) {
 	let storage = &mut *storage;
-	for (_, node) in &fulfillers {
-		assert_eq!(node.len(), costs.len(), "expected one cost per request for {}", std::any::type_name::<DT>());
+	for (_, costs) in &fulfiller_costs {
+		assert_eq!(costs.len(), cost_requests.len(), "expected one cost per request for {}", std::any::type_name::<DT>());
 	}
-	for (_, node) in &appliers {
-		assert_eq!(node.len(), diff_costs.len(), "expected one cost per diff request");
+	for (_, costs) in &diff_costs {
+		assert_eq!(costs.len(), diff_cost_requests.len(), "expected one cost per diff request");
 	}
 
-	storage.queued.clear();
-	let mut diff_slots = storage.diff_indices.drain(..).enumerate().peekable();
-	let mut diff_candidates = diff_costs.drain(..);
-	for (i, arg) in costs.drain(..).enumerate() {
-		let diff = diff_slots.next_if(|&(_, slot)| slot == i).map(|(pos, _)| (pos, diff_candidates.next().unwrap()));
-		let (id, tick) = (arg.param_id, arg.allowed_tick);
-		let Some(entry) = storage.entries.get_mut(id) else { continue };
-		let regular = fulfillers
+	storage.queued_cost_requests.clear();
+	let mut diff_slots = storage.diff_cost_indices.drain(..).enumerate().peekable();
+	let mut diff_candidates = diff_cost_requests.drain(..);
+	for (i, cost_request) in cost_requests.drain(..).enumerate() {
+		let diff_bid = diff_slots.next_if(|&(_, slot)| slot == i).map(|(pos, _)| (pos, diff_candidates.next().unwrap()));
+		let (param_id, allowed_tick) = (cost_request.param_id, cost_request.allowed_tick);
+		let Some(param_state) = storage.param_states.get_mut(param_id) else { continue };
+		let best_fulfiller = fulfiller_costs
 			.iter()
-			.filter_map(|(entity, node)| Some((node[i]?, entity)))
+			.filter_map(|(fulfiller, costs)| Some((costs[i]?, fulfiller)))
 			.min_by(|a, b| a.0.total_cmp(&b.0));
-		if let Some((pos, candidate)) = diff
-			&& let Some((cost, entity)) = appliers.iter().filter_map(|(e, node)| Some((node[pos]?, e))).min_by(|a, b| a.0.total_cmp(&b.0))
-			&& regular.is_none_or(|(best, _)| cost < best)
+		if let Some((pos, candidate)) = diff_bid
+			&& let Some((cost, fulfiller)) = diff_costs.iter().filter_map(|(e, costs)| Some((costs[pos]?, e))).min_by(|a, b| a.0.total_cmp(&b.0))
+			&& best_fulfiller.is_none_or(|(best, _)| cost < best)
 		{
-			let data = entry.stored.as_ref().expect("diff candidate has a base").data.clone();
-			let request = storage.diffs.start(entity, candidate, data);
-			diff_requests.get_mut(entity).unwrap().push(request);
-		} else if let Some((_, entity)) = regular {
-			if let Some(ticks) = entry.fulfillers.get_mut(&entity) {
-				if let Err(pos) = ticks.binary_search(&tick) {
-					ticks.insert(pos, tick);
+			let cached = param_state.cached.as_mut().expect("diff candidate has a base");
+			let data = cached.data.clone();
+			let request = cached.diffs.start(fulfiller, candidate, data);
+			diff_requests.get_mut(fulfiller).unwrap().push(request);
+		} else if let Some((_, fulfiller)) = best_fulfiller {
+			if let Some(waiting_ticks) = param_state.fulfillers.get_mut(&fulfiller) {
+				if let Err(pos) = waiting_ticks.binary_search(&allowed_tick) {
+					waiting_ticks.insert(pos, allowed_tick);
 				}
 			} else {
-				entry.fulfillers.insert(entity, smallvec::smallvec![tick]);
+				param_state.fulfillers.insert(fulfiller, smallvec::smallvec![allowed_tick]);
 			}
-			requests.get_mut(entity).unwrap().push(arg);
+			fulfiller_requests.get_mut(fulfiller).unwrap().push(cost_request);
 		} else {
 			panic!("No fulfiller of {} can fulfill the request", std::any::type_name::<DT>());
 		}
 	}
-	for (_, mut node) in &mut fulfillers {
-		node.clear();
+	for (_, mut costs) in &mut fulfiller_costs {
+		costs.clear();
 	}
-	for (_, mut node) in &mut appliers {
-		node.clear();
+	for (_, mut costs) in &mut diff_costs {
+		costs.clear();
 	}
 }
 
@@ -400,8 +412,8 @@ impl BileAddSimpleStorage for App {
 				PropagateDirtySchedule,
 				dirty::<DT>
 					.in_set(fulfiller::DataSet::<DT>::PropagateDirty)
-					.run_if(|dirties: Query<&fulfiller::Dirties<DT>>, failures: Query<&fulfiller::Failures<DT>>| {
-						dirties.iter().any(|d| !d.is_empty()) || failures.iter().any(|f| !f.is_empty())
+					.run_if(|fulfiller_dirties: Query<&fulfiller::Dirties<DT>>, fulfiller_failures: Query<&fulfiller::Failures<DT>>| {
+						fulfiller_dirties.iter().any(|d| !d.is_empty()) || fulfiller_failures.iter().any(|f| !f.is_empty())
 					}),
 			)
 			.add_systems(
@@ -409,15 +421,15 @@ impl BileAddSimpleStorage for App {
 				(
 					cancels::<DT>
 						.in_set(requester::DataSet::<DT>::Cancel)
-						.run_if(|requests: Query<&requester::Cancels<DT>>| requests.iter().any(|r| !r.is_empty())),
+						.run_if(|requester_cancels: Query<&requester::Cancels<DT>>| requester_cancels.iter().any(|c| !c.is_empty())),
 					requests::<DT>
 						.in_set(requester::DataSet::<DT>::Request)
-						.run_if(|requests: Query<&requester::Requests<DT>>| requests.iter().any(|r| !r.is_empty())),
+						.run_if(|requester_requests: Query<&requester::Requests<DT>>| requester_requests.iter().any(|r| !r.is_empty())),
 					dispatch::<DT>.in_set(fulfiller::DataSet::<DT>::ReturnCosts).run_if(fulfiller::CostRequests::<DT>::pending),
 					passes::<DT>
 						.in_set(fulfiller::DataSet::<DT>::PassData)
-						.run_if(|nodes: Query<&fulfiller::Passes<DT>>, appliers: Query<&diff::Passes<DT>>| {
-							nodes.iter().any(|n| !n.is_empty()) || appliers.iter().any(|a| !a.is_empty())
+						.run_if(|fulfiller_passes: Query<&fulfiller::Passes<DT>>, diff_passes: Query<&diff::Passes<DT>>| {
+							fulfiller_passes.iter().any(|p| !p.is_empty()) || diff_passes.iter().any(|p| !p.is_empty())
 						}),
 				),
 			)

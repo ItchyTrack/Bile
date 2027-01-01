@@ -54,6 +54,7 @@ pub struct Stored<DT: DataType> {
 	pub data: Option<DT::Data>,
 	pub dirty_state: DirtyState,
 	source: Entity,
+	diffs: diff::ParamDiffState<DT>,
 }
 
 pub struct Entry<DT: DataType, E> {
@@ -85,7 +86,6 @@ pub struct Storage<DT: DataType, E: Send + Sync + 'static> {
 	pub params: ParamIdAllocator<DT::Params>,
 	pub entries: IdMap<ParamId, Entry<DT, E>>,
 	requester_params: FxHashMap<Entity, IdMap<requester::RequesterParamId, ParamId>>,
-	diffs: diff::DiffManager<DT>,
 	queued: FxHashSet<(ParamId, DirtyState)>,
 	diff_indices: Vec<usize>,
 }
@@ -96,7 +96,6 @@ impl<DT: DataType, E: Send + Sync + 'static> Default for Storage<DT, E> {
 			params: default(),
 			entries: default(),
 			requester_params: default(),
-			diffs: default(),
 			queued: default(),
 			diff_indices: default(),
 		}
@@ -175,7 +174,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 		}
 		let index = costs.len();
 		let arg = fulfiller::CostArgs { param_id: id, params: self.params.get(id).unwrap().clone(), allowed_tick: tick };
-		if self.entries[id].stored.is_some() && let Some(candidate) = self.diffs.candidate(&arg)
+		if let Some(stored) = &self.entries[id].stored && let Some(candidate) = stored.diffs.candidate(&arg)
 		{
 			self.diff_indices.push(index);
 			diff_costs.push(candidate);
@@ -204,9 +203,11 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 			for (&source, _) in entry.fulfillers.iter() {
 				send(source, CancelRange::ALL, io);
 			}
-			self.diffs.clear_param(param_id);
 			if entry.pinned {
 				entry.fulfillers = default();
+				if let Some(stored) = &mut entry.stored {
+					stored.diffs.clear();
+				}
 				return;
 			}
 			self.entries.remove(param_id);
@@ -224,7 +225,9 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 			);
 			!ticks.is_empty() || keep.is_some()
 		});
-		self.diffs.cancel(param_id, |wanted| range.contains(*wanted) && !entry.requesters.iter().any(|(_, r)| r.waiting.iter().any(|w| w <= wanted)));
+		if let Some(stored) = &mut entry.stored {
+			stored.diffs.cancel(|wanted| range.contains(*wanted) && !entry.requesters.iter().any(|(_, r)| r.waiting.first().is_some_and(|w| w <= wanted)));
+		}
 	}
 
 	pub fn receive_cancels(&mut self, io: &mut CancelIo<DT>, cancels: &mut Query<(Entity, &mut requester::Cancels<DT>)>) {
@@ -274,20 +277,24 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 					}
 					continue;
 				}
-				if let Some(old) = entry.stored.replace(Stored { data: Some(data), dirty_state, source })
-					&& old.source != source
-					&& entry.fulfillers.get(&old.source).is_some_and(SmallVec::is_empty)
-				{
-					entry.fulfillers.remove(&old.source);
+				if let Some(stored) = &mut entry.stored {
+					if stored.source != source && entry.fulfillers.get(&stored.source).is_some_and(SmallVec::is_empty) {
+						entry.fulfillers.remove(&stored.source);
+					}
+					stored.data = Some(data);
+					stored.dirty_state = dirty_state;
+					stored.source = source;
+					stored.diffs.rebase(dirty_state);
+				} else {
+					entry.stored = Some(Stored { data: Some(data), dirty_state, source, diffs: default() });
 				}
-				self.diffs.rebase(param_id, dirty_state);
 				delivered.push(param_id);
 			}
 		}
 		for (source, mut applier) in &mut io.appliers {
 			for pass in applier.drain(..) {
 				let Some(stored) = self.entries.get_mut(pass.param_id).and_then(|e| e.stored.as_mut()) else { continue };
-				if let Some(state) = self.diffs.accept_pass(source, pass.param_id, pass.last_applied_tick, stored.dirty_state) {
+				if let Some(state) = stored.diffs.accept_pass(source, pass.last_applied_tick, stored.dirty_state) {
 					stored.data = Some(pass.data);
 					stored.dirty_state = state;
 					delivered.push(pass.param_id);
@@ -330,7 +337,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 						});
 					if !applied {
 						stored.dirty_state = stored.dirty_state.min(DirtyState::Dirty(dirtied_tick));
-						self.diffs.record_dirty(id, dirtied_tick, diff.as_ref());
+						stored.diffs.record_dirty(dirtied_tick, diff.as_ref());
 					}
 					notify(DirtyEvent::Changed(id));
 				}
@@ -358,7 +365,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 					&& stored.source == source
 				{
 					stored.dirty_state = stored.dirty_state.min(DirtyState::Dirty(dirtied_tick));
-					self.diffs.record_dirty(id, dirtied_tick, None);
+					stored.diffs.record_dirty(dirtied_tick, None);
 					notify(DirtyEvent::Changed(id));
 					for (&entity, interest) in entry.requesters.iter() {
 						if let Some(param_id) = interest.local
@@ -368,12 +375,13 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 						}
 					}
 				}
-				let diffs = &self.diffs;
+				let stored_diffs = entry.stored.as_ref().map(|s| &s.diffs);
 				let fulfillers = &entry.fulfillers;
 				entry.requesters.retain(|&entity, interest| {
 					let mut first_failed: Option<DirtyState> = None;
 					interest.waiting.retain(|&mut w| {
-						let in_flight = fulfillers.iter().any(|(_, ticks)| ticks.binary_search(&w).is_ok()) || diffs.is_in_flight(id, w);
+						let in_flight = fulfillers.iter().any(|(_, ticks)| ticks.binary_search(&w).is_ok())
+							|| stored_diffs.is_some_and(|diffs| diffs.is_in_flight(w));
 						if args.oldest.is_none_or(|t| w > t) && !in_flight {
 							first_failed = Some(first_failed.map_or(w, |old| old.min(w)));
 							false
@@ -432,7 +440,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 				&& regular.is_none_or(|(best, _)| cost < best)
 			{
 				let data = entry.data(&read).expect("diff candidate has a base");
-				let request = self.diffs.start(entity, candidate, data);
+				let request = entry.stored.as_mut().expect("diff candidate has a base").diffs.start(entity, candidate, data);
 				io.diff_requests.get_mut(entity).unwrap().push(request);
 			} else if let Some((_, entity)) = regular {
 				if let Some(ticks) = entry.fulfillers.get_mut(&entity) {
