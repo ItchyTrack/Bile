@@ -93,8 +93,7 @@ impl<DT: DataType> Storage<DT> {
 		}
 		let index = costs.len();
 		let arg = fulfiller::CostArgs { param_id: id, params: self.params.get(id).unwrap().clone(), allowed_tick: tick };
-		if self.entries[id].stored.is_some()
-			&& let Some(candidate) = self.diffs.candidate(&arg)
+		if self.entries[id].stored.is_some() && let Some(candidate) = self.diffs.candidate(&arg)
 		{
 			self.diff_indices.push(index);
 			diff_costs.push(candidate);
@@ -332,9 +331,13 @@ fn dirty<DT: DataType>(
 
 /// Drain bids in request order and move the winning request to the source.
 fn dispatch<DT: DataType>(
-	mut storage: ResMut<Storage<DT>>, mut costs: ResMut<fulfiller::CostRequests<DT>>, mut diff_costs: ResMut<diff::CostRequests<DT>>,
-	mut fulfillers: Query<(Entity, &mut fulfiller::Costs<DT>)>, mut appliers: Query<(Entity, &mut diff::Costs<DT>)>,
-	mut requests: Query<&mut fulfiller::Requests<DT>>, mut diff_requests: Query<&mut diff::Requests<DT>>,
+	mut storage: ResMut<Storage<DT>>,
+	mut costs: ResMut<fulfiller::CostRequests<DT>>,
+	mut diff_costs: ResMut<diff::CostRequests<DT>>,
+	mut fulfillers: Query<(Entity, &mut fulfiller::Costs<DT>)>,
+	mut appliers: Query<(Entity, &mut diff::Costs<DT>)>,
+	mut requests: Query<&mut fulfiller::Requests<DT>>,
+	mut diff_requests: Query<&mut diff::Requests<DT>>,
 ) {
 	let storage = &mut *storage;
 	for (_, node) in &fulfillers {
