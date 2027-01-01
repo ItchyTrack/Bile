@@ -673,13 +673,9 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 								Q::untrack_held(&deps, &entry_id, true, &mut node.dep_tracker);
 								node.to_release.push(deps);
 							}
-						} else if entry.target_tick().is_none()
-							&& let Some(run) = entry.active_run.take()
-						{
+						} else if entry.target_tick().is_none() && let Some(run) = entry.active_run.take() {
 							discard_simple_run(entry_id, run, &mut node.dep_tracker, &mut node.to_release);
-						} else if let Some(run) = &entry.active_run
-							&& !entry.any_waiting_satisfied(run.dirty_state)
-						{
+						} else if let Some(run) = &entry.active_run && !entry.any_waiting_satisfied(run.dirty_state) {
 							queue_evaluate(entry_id, entry, &mut node.to_evaluate);
 						}
 					}
@@ -729,9 +725,7 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 						}
 					}
 				}
-				if entry.active_run.is_none()
-					&& let Some(target) = entry.target_tick()
-				{
+				if entry.active_run.is_none() && let Some(target) = entry.target_tick() {
 					let query_params = node.map.map(&entry.out_params);
 					let run_id = node.next_run_id;
 					node.next_run_id += 1;

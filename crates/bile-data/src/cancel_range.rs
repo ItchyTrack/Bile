@@ -20,8 +20,7 @@ impl CancelRange {
 	}
 
 	pub fn contains(self, state: DirtyState) -> bool {
-		self.oldest.is_none_or(|oldest| state > oldest)
-			&& self.latest.is_none_or(|latest| state < latest)
+		self.oldest.is_none_or(|oldest| state > oldest) && self.latest.is_none_or(|latest| state < latest)
 	}
 
 	pub fn is_empty(self) -> bool {
@@ -49,9 +48,7 @@ pub fn unheld_range_around(
 		if state == target {
 			return None;
 		}
-		if let DirtyState::Dirty(tick) = state
-			&& state < target
-		{
+		if let DirtyState::Dirty(tick) = state && state < target {
 			oldest = oldest.max(Some(tick));
 		} else if state > target && latest.is_none_or(|l| state < l) {
 			latest = Some(state);
@@ -78,9 +75,7 @@ pub fn cancel_sorted<const N: usize>(
 		if !range.contains(tick) {
 			return true;
 		}
-		if let Some(k) = keep
-			&& k < tick
-		{
+		if let Some(k) = keep && k < tick {
 			if has_cancelled {
 				on_range(CancelRange { oldest: cur_oldest, latest: Some(k) });
 			}

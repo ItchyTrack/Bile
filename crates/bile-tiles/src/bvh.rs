@@ -102,9 +102,7 @@ pub(crate) fn update_tile_bvhs<F: QueryFilter + 'static>(
 	}
 
 	for event in resolved.read() {
-		if let Ok(in_bvh) = in_bvh_query.get(event.entity)
-			&& !matching_tiles.contains(event.entity)
-		{
+		if let Ok(in_bvh) = in_bvh_query.get(event.entity) && !matching_tiles.contains(event.entity) {
 			commands.entity(event.entity).try_remove::<InTileBvh<F>>();
 			bvh_parents.remove(&event.entity);
 			dirty_parents.insert(in_bvh.parent);

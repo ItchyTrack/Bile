@@ -206,8 +206,7 @@ fn dirty<DT: DataType>(
 					storage.open.remove(&(param_id, stream.allowed_tick));
 				}
 				for sub in &stream.subscribers {
-					if stream.started
-						&& let Ok(mut reply) = replies.get_mut(sub.entity)
+					if stream.started && let Ok(mut reply) = replies.get_mut(sub.entity)
 					{
 						reply.push(requester::DirtyDataArgs { param_id: sub.param_id, diff: None });
 					}

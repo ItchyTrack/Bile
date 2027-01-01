@@ -235,9 +235,7 @@ impl SceneStorage {
 		for param_id in unloaded {
 			let entry = self.core.entries.get_mut(param_id).expect("It was just found");
 			let Some(node) = entry.extra.take() else { continue };
-			if let Some(stored) = &mut entry.stored
-				&& stored.data.is_none()
-			{
+			if let Some(stored) = &mut entry.stored && stored.data.is_none() {
 				stored.data = Some(Some(read_node(nodes, node)));
 			}
 			commands.entity(node).try_despawn();

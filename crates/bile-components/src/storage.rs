@@ -160,9 +160,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 		if let Err(pos) = interest.waiting.binary_search(&tick) {
 			interest.waiting.insert(pos, tick);
 		}
-		if let Some(stored) = &entry.stored
-			&& interest.answer(stored.dirty_state)
-		{
+		if let Some(stored) = &entry.stored && interest.answer(stored.dirty_state) {
 			return Some(stored.dirty_state);
 		}
 		if !entry.in_flight(tick) {
@@ -177,8 +175,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 		}
 		let index = costs.len();
 		let arg = fulfiller::CostArgs { param_id: id, params: self.params.get(id).unwrap().clone(), allowed_tick: tick };
-		if self.entries[id].stored.is_some()
-			&& let Some(candidate) = self.diffs.candidate(&arg)
+		if self.entries[id].stored.is_some() && let Some(candidate) = self.diffs.candidate(&arg)
 		{
 			self.diff_indices.push(index);
 			diff_costs.push(candidate);
@@ -270,8 +267,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 				let Some(entry) = self.entries.get_mut(param_id) else { continue };
 				let Some(ticks) = entry.fulfillers.get_mut(&source) else { continue };
 				ticks.drain(..ticks.partition_point(|&w| w <= dirty_state));
-				if let Some(stored) = &entry.stored
-					&& stored.dirty_state >= dirty_state
+				if let Some(stored) = &entry.stored && stored.dirty_state >= dirty_state
 				{
 					if ticks.is_empty() && stored.source != source {
 						entry.fulfillers.remove(&source);
@@ -328,8 +324,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 			for fulfiller::DirtyDataArgs { param_id: id, mut diff } in output.drain(..) {
 				let Some(entry) = self.entries.get_mut(id) else { continue };
 				if let Some(stored) = &mut entry.stored {
-					let applied = stored.dirty_state == DirtyState::UpToDate
-						&& diff.as_ref().zip(apply).is_some_and(|(diff, apply)| {
+					let applied = stored.dirty_state == DirtyState::UpToDate && diff.as_ref().zip(apply).is_some_and(|(diff, apply)| {
 							let data = stored.data.get_or_insert_with(|| read(&entry.extra));
 							apply(data, diff)
 						});
@@ -433,8 +428,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 				.filter_map(|(entity, node)| Some((node[i]?, entity)))
 				.min_by(|a, b| a.0.total_cmp(&b.0));
 			if let Some((pos, candidate)) = diff
-				&& let Some((cost, entity)) =
-					io.appliers.iter().filter_map(|(e, node)| Some((node[pos]?, e))).min_by(|a, b| a.0.total_cmp(&b.0))
+				&& let Some((cost, entity)) = io.appliers.iter().filter_map(|(e, node)| Some((node[pos]?, e))).min_by(|a, b| a.0.total_cmp(&b.0))
 				&& regular.is_none_or(|(best, _)| cost < best)
 			{
 				let data = entry.data(&read).expect("diff candidate has a base");

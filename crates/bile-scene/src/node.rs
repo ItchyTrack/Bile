@@ -64,9 +64,7 @@ impl SceneNodeIndex {
 	}
 
 	fn insert(&mut self, entity: Entity, id: SceneNodeId) {
-		if let Some(previous) = self.by_entity.insert(entity, id)
-			&& previous != id
-		{
+		if let Some(previous) = self.by_entity.insert(entity, id) && previous != id {
 			self.by_id.remove(previous);
 		}
 		self.by_id.insert(id, entity);

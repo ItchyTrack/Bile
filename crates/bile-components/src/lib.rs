@@ -284,9 +284,7 @@ fn update_components<DT: ComponentData>(
 				}
 			}
 			entry.holders.insert(entity);
-			if let Ok(mut want) = wants.get_mut(entity)
-				&& !want.resolved
-			{
+			if let Ok(mut want) = wants.get_mut(entity) && !want.resolved {
 				want.resolved = true;
 				resolved.write(ComponentResolved { entity, component: component.get() });
 			}

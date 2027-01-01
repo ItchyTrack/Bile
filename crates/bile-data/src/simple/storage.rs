@@ -160,19 +160,13 @@ fn requests<DT: DataType>(
 			if let Err(pos) = interest.waiting.binary_search(&tick) {
 				interest.waiting.insert(pos, tick);
 			}
-			if let Some(stored) = &entry.stored
-				&& interest.answer(stored.dirty_state)
-			{
+			if let Some(stored) = &entry.stored && interest.answer(stored.dirty_state) {
 				if let Ok(mut replies) = replies.get_mut(entity) {
 					replies.push(requester::PassDataArgs { param_id: local, dirty_state: stored.dirty_state, data: stored.data.clone() });
 				}
-			} else if !entry.fulfillers.iter().any(|(_, ticks)| ticks.binary_search(&tick).is_ok())
-				&& storage.queued.insert((id, tick))
-			{
+			} else if !entry.fulfillers.iter().any(|(_, ticks)| ticks.binary_search(&tick).is_ok()) && storage.queued.insert((id, tick)) {
 				let arg = fulfiller::CostArgs { param_id: id, params, allowed_tick: tick };
-				if entry.stored.is_some()
-					&& let Some(candidate) = storage.diffs.candidate(&arg)
-				{
+				if entry.stored.is_some() && let Some(candidate) = storage.diffs.candidate(&arg) {
 					storage.diff_indices.push(costs.len());
 					diff_costs.push(candidate);
 				}
@@ -274,8 +268,7 @@ fn dirty<DT: DataType>(
 			if ticks.is_empty() {
 				entry.fulfillers.remove(&source);
 			}
-			if let Some(stored) = &mut entry.stored
-				&& stored.source == source
+			if let Some(stored) = &mut entry.stored && stored.source == source
 			{
 				stored.dirty_state = stored.dirty_state.min(DirtyState::Dirty(dirtied_tick));
 				storage.diffs.record_dirty(id, dirtied_tick, None);

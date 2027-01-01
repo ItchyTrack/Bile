@@ -1142,9 +1142,7 @@ impl<S: QuerySource> NodeQuery for During<S> {
 			for (call, (param_id, immediate)) in outgoing_buf.drain(..).zip(immediates) {
 				deps.push((param_id, call.allowed_tick));
 				tracker.track_held(&param_id, out_params, false);
-				if let Some((output, dirty_state)) = immediate
-					&& dirty_state.satisfies(call.allowed_tick)
-				{
+				if let Some((output, dirty_state)) = immediate && dirty_state.satisfies(call.allowed_tick) {
 					*run_dirty = (*run_dirty).min(dirty_state);
 					ready_buf.push((call.call_id, output, call.waker));
 				} else {
