@@ -12,7 +12,7 @@ use crate::{
 	ParamId,
 	ParamIdAllocator,
 	PropagateDirtySchedule,
-	cancel_range::{CancelRange, for_each_unheld_range},
+	cancel_range::for_each_unheld_range,
 };
 
 struct Subscriber {
@@ -50,26 +50,6 @@ impl<DT: DataType> Default for Storage<DT> {
 impl<DT: DataType> Storage<DT> {
 	pub fn param_id(&self, params: &DT::Params) -> Option<ParamId> { self.params.id(params) }
 
-	fn request(
-		&mut self, entity: Entity, local: requester::RequesterStreamId, local_param: requester::RequesterParamId, params: &DT::Params,
-		allowed_tick: DirtyState, costs: &mut fulfiller::CostRequests<DT>,
-	) -> ParamId {
-		let (param_id, _) = self.params.allocate(params);
-		self.requester_params.entry(entity).or_default().insert(local_param, param_id);
-		let stream_id = *self.open.entry((param_id, allowed_tick)).or_insert_with(|| {
-			let stream_id = self.ids.alloc();
-			self.streams.insert(
-				stream_id,
-				Stream { param_id, allowed_tick, source: None, subscribers: default(), started: false, finished: false },
-			);
-			self.by_param.get_or_default(param_id).push(stream_id);
-			costs.push(fulfiller::RequestArgs { stream_id, param_id, params: params.clone(), allowed_tick });
-			stream_id
-		});
-		self.streams[stream_id].subscribers.push(Subscriber { entity, stream_id: local, param_id: local_param });
-		param_id
-	}
-
 	/// Once any output arrives, late subscribers need their own stream.
 	fn begin_output(&mut self, id: fulfiller::StreamId) -> Option<&mut Stream> {
 		let stream = self.streams.get_mut(id)?;
@@ -82,50 +62,12 @@ impl<DT: DataType> Storage<DT> {
 		}
 		Some(stream)
 	}
-
-	fn cancel(
-		&mut self, entity: Entity, param_id: ParamId, range: CancelRange, nodes: &mut Query<&mut fulfiller::Cancels<DT>>,
-	) {
-		let Some(ids) = self.by_param.get_mut(param_id) else { return };
-		let mut cancelled = SmallVec::<[DirtyState; 4]>::new();
-		ids.retain(|&mut id| {
-			let stream = &mut self.streams[id];
-			if !range.contains(stream.allowed_tick) {
-				return true;
-			}
-			stream.subscribers.retain(|sub| sub.entity != entity);
-			if !stream.subscribers.is_empty() {
-				return true;
-			}
-			if !stream.started {
-				self.open.remove(&(param_id, stream.allowed_tick));
-			}
-			cancelled.push(stream.allowed_tick);
-			self.streams.remove(id);
-			self.ids.free(id);
-			false
-		});
-		if cancelled.is_empty() {
-			return;
-		}
-		let held = ids.iter().map(|&id| self.streams[id].allowed_tick);
-		for_each_unheld_range(held, range, |range| {
-			if cancelled.iter().any(|&tick| range.contains(tick)) {
-				for mut node in &mut *nodes {
-					node.push(fulfiller::CancelArgs { param_id, range });
-				}
-			}
-		});
-		if ids.is_empty() {
-			self.by_param.remove(param_id);
-			self.params.remove(param_id);
-		}
-	}
 }
 
 fn cancel<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>, mut requests: Query<(Entity, &mut requester::Cancels<DT>)>, mut nodes: Query<&mut fulfiller::Cancels<DT>>,
 ) {
+	let storage = &mut *storage;
 	for (entity, mut column) in &mut requests {
 		for requester::CancelArgs { param_id: local, range } in column.drain(..) {
 			let param_id = {
@@ -136,8 +78,40 @@ fn cancel<DT: DataType>(
 				}
 				param_id
 			};
-			if let Some(param_id) = param_id {
-				storage.cancel(entity, param_id, range, &mut nodes);
+			let Some(param_id) = param_id else { continue };
+			let Some(ids) = storage.by_param.get_mut(param_id) else { continue };
+			let mut cancelled = SmallVec::<[DirtyState; 4]>::new();
+			ids.retain(|&mut id| {
+				let stream = &mut storage.streams[id];
+				if !range.contains(stream.allowed_tick) {
+					return true;
+				}
+				stream.subscribers.retain(|sub| sub.entity != entity);
+				if !stream.subscribers.is_empty() {
+					return true;
+				}
+				if !stream.started {
+					storage.open.remove(&(param_id, stream.allowed_tick));
+				}
+				cancelled.push(stream.allowed_tick);
+				storage.streams.remove(id);
+				storage.ids.free(id);
+				false
+			});
+			if cancelled.is_empty() {
+				continue;
+			}
+			let held = ids.iter().map(|&id| storage.streams[id].allowed_tick);
+			for_each_unheld_range(held, range, |range| {
+				if cancelled.iter().any(|&tick| range.contains(tick)) {
+					for mut node in &mut *nodes {
+						node.push(fulfiller::CancelArgs { param_id, range });
+					}
+				}
+			});
+			if ids.is_empty() {
+				storage.by_param.remove(param_id);
+				storage.params.remove(param_id);
 			}
 		}
 	}
@@ -146,9 +120,22 @@ fn cancel<DT: DataType>(
 fn request<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>, mut costs: ResMut<fulfiller::CostRequests<DT>>, mut requests: Query<(Entity, &mut requester::Requests<DT>)>,
 ) {
+	let storage = &mut *storage;
 	for (entity, mut column) in &mut requests {
-		for requester::RequestArgs { stream_id, param_id: local, params, allowed_tick } in column.drain(..) {
-			storage.request(entity, stream_id, local, &params, allowed_tick, &mut costs);
+		for requester::RequestArgs { stream_id: local, param_id: local_param, params, allowed_tick } in column.drain(..) {
+			let (param_id, _) = storage.params.allocate(&params);
+			storage.requester_params.entry(entity).or_default().insert(local_param, param_id);
+			let stream_id = *storage.open.entry((param_id, allowed_tick)).or_insert_with(|| {
+				let stream_id = storage.ids.alloc();
+				storage.streams.insert(
+					stream_id,
+					Stream { param_id, allowed_tick, source: None, subscribers: default(), started: false, finished: false },
+				);
+				storage.by_param.get_or_default(param_id).push(stream_id);
+				costs.push(fulfiller::RequestArgs { stream_id, param_id, params, allowed_tick });
+				stream_id
+			});
+			storage.streams[stream_id].subscribers.push(Subscriber { entity, stream_id: local, param_id: local_param });
 		}
 	}
 }

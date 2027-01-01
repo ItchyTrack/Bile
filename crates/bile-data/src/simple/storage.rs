@@ -86,68 +86,12 @@ impl<DT: DataType> Storage<DT> {
 		let stored = self.entries.get(self.params.id(params)?)?.stored.as_ref()?;
 		Some((stored.dirty_state, stored.data.clone()))
 	}
-
-	fn queue(&mut self, costs: &mut fulfiller::CostRequests<DT>, diff_costs: &mut diff::CostRequests<DT>, id: ParamId, tick: DirtyState) {
-		if !self.queued.insert((id, tick)) {
-			return;
-		}
-		let index = costs.len();
-		let arg = fulfiller::CostArgs { param_id: id, params: self.params.get(id).unwrap().clone(), allowed_tick: tick };
-		if self.entries[id].stored.is_some() && let Some(candidate) = self.diffs.candidate(&arg)
-		{
-			self.diff_indices.push(index);
-			diff_costs.push(candidate);
-		}
-		costs.push(arg);
-	}
-
-	fn cancel(
-		&mut self, fulfillers: &mut Query<&mut fulfiller::Cancels<DT>>, entity: Entity, cancel: fulfiller::CancelArgs,
-	) {
-		let fulfiller::CancelArgs { param_id, range } = cancel;
-		let Some(entry) = self.entries.get_mut(param_id) else { return };
-		// A failure may already have removed the last waiting interest.
-		if let Some(interest) = entry.requesters.get_mut(&entity) {
-			interest.waiting.retain(|tick| !range.contains(*tick));
-			interest.used.retain(|tick| !range.contains(*tick));
-			if interest.waiting.is_empty() && interest.used.is_empty() {
-				entry.requesters.remove(&entity);
-			}
-		} else if !entry.requesters.is_empty() {
-			return;
-		}
-		let mut send = |entity, range| {
-			if let Ok(mut inbox) = fulfillers.get_mut(entity) {
-				inbox.push(fulfiller::CancelArgs { param_id, range });
-			}
-		};
-		if entry.requesters.is_empty() {
-			for (&source, _) in entry.fulfillers.iter() {
-				send(source, CancelRange::ALL);
-			}
-			self.diffs.clear_param(param_id);
-			self.entries.remove(param_id);
-			self.params.remove(param_id);
-			return;
-		}
-		entry.fulfillers.retain(|&source, ticks| {
-			let keep = entry.stored.as_ref().filter(|s| s.source == source).map(|s| s.dirty_state);
-			cancel_sorted(
-				ticks,
-				range,
-				keep,
-				|tick| !entry.requesters.iter().any(|(_, r)| r.waiting.binary_search(&tick).is_ok()),
-				|sub| send(source, sub),
-			);
-			!ticks.is_empty() || keep.is_some()
-		});
-		self.diffs.cancel(param_id, |wanted| range.contains(*wanted) && !entry.requesters.iter().any(|(_, r)| r.waiting.iter().any(|w| w <= wanted)));
-	}
 }
 
 fn cancels<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>, mut fulfillers: Query<&mut fulfiller::Cancels<DT>>, mut requests: Query<(Entity, &mut requester::Cancels<DT>)>,
 ) {
+	let storage = &mut *storage;
 	for (entity, mut column) in &mut requests {
 		for requester::CancelArgs { param_id: local, range } in column.drain(..) {
 			let param_id = {
@@ -158,9 +102,44 @@ fn cancels<DT: DataType>(
 				}
 				param_id
 			};
-			if let Some(param_id) = param_id {
-				storage.cancel(&mut fulfillers, entity, fulfiller::CancelArgs { param_id, range });
+			let Some(param_id) = param_id else { continue };
+			let Some(entry) = storage.entries.get_mut(param_id) else { continue };
+			// A failure may already have removed the last waiting interest.
+			if let Some(interest) = entry.requesters.get_mut(&entity) {
+				interest.waiting.retain(|tick| !range.contains(*tick));
+				interest.used.retain(|tick| !range.contains(*tick));
+				if interest.waiting.is_empty() && interest.used.is_empty() {
+					entry.requesters.remove(&entity);
+				}
+			} else if !entry.requesters.is_empty() {
+				continue;
 			}
+			let mut send = |entity, range| {
+				if let Ok(mut inbox) = fulfillers.get_mut(entity) {
+					inbox.push(fulfiller::CancelArgs { param_id, range });
+				}
+			};
+			if entry.requesters.is_empty() {
+				for (&source, _) in entry.fulfillers.iter() {
+					send(source, CancelRange::ALL);
+				}
+				storage.diffs.clear_param(param_id);
+				storage.entries.remove(param_id);
+				storage.params.remove(param_id);
+				continue;
+			}
+			entry.fulfillers.retain(|&source, ticks| {
+				let keep = entry.stored.as_ref().filter(|s| s.source == source).map(|s| s.dirty_state);
+				cancel_sorted(
+					ticks,
+					range,
+					keep,
+					|tick| !entry.requesters.iter().any(|(_, r)| r.waiting.binary_search(&tick).is_ok()),
+					|sub| send(source, sub),
+				);
+				!ticks.is_empty() || keep.is_some()
+			});
+			storage.diffs.cancel(param_id, |wanted| range.contains(*wanted) && !entry.requesters.iter().any(|(_, r)| r.waiting.iter().any(|w| w <= wanted)));
 		}
 	}
 }
@@ -169,6 +148,7 @@ fn requests<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>, mut costs: ResMut<fulfiller::CostRequests<DT>>, mut diff_costs: ResMut<diff::CostRequests<DT>>,
 	mut replies: Query<&mut requester::Passed<DT>>, mut requests: Query<(Entity, &mut requester::Requests<DT>)>,
 ) {
+	let storage = &mut *storage;
 	for (entity, mut column) in &mut requests {
 		for requester::RequestArgs { param_id: local, params, allowed_tick: tick } in column.drain(..) {
 			let (id, _) = storage.params.allocate(&params);
@@ -187,8 +167,18 @@ fn requests<DT: DataType>(
 				if let Ok(mut replies) = replies.get_mut(entity) {
 					replies.push(requester::PassDataArgs { param_id: local, dirty_state: stored.dirty_state, data: stored.data.clone() });
 				}
-			} else if !entry.in_flight(tick) {
-				storage.queue(&mut costs, &mut diff_costs, id, tick);
+			} else if !entry.in_flight(tick)
+				&& storage.queued.insert((id, tick))
+			{
+				let index = costs.len();
+				let arg = fulfiller::CostArgs { param_id: id, params, allowed_tick: tick };
+				if entry.stored.is_some()
+					&& let Some(candidate) = storage.diffs.candidate(&arg)
+				{
+					storage.diff_indices.push(index);
+					diff_costs.push(candidate);
+				}
+				costs.push(arg);
 			}
 		}
 	}
