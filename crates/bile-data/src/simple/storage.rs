@@ -60,7 +60,7 @@ impl<DT: DataType> Entry<DT> {
 
 #[derive(Resource)]
 pub struct Storage<DT: DataType> {
-	pub params: ParamIdAllocator<DT::Params>,
+	params: ParamIdAllocator<DT::Params>,
 	entries: IdMap<ParamId, Entry<DT>>,
 	requester_params: FxHashMap<Entity, IdMap<requester::RequesterParamId, ParamId>>,
 	diffs: diff::DiffManager<DT>,
