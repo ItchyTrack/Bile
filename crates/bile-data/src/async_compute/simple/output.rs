@@ -343,16 +343,6 @@ fn discard_simple_run<DT: DataType, Q: NodeQuery>(
 	to_release.push(run.deps);
 }
 
-fn discard_simple_delivered<Q: NodeQuery>(
-	entry_id: EntryId,
-	deps: Q::HeldDeps,
-	dep_tracker: &mut Q::Tracker<EntryId>,
-	to_release: &mut Vec<Q::HeldDeps>,
-) {
-	Q::untrack_held(&deps, &entry_id, true, dep_tracker);
-	to_release.push(deps);
-}
-
 fn cost<DT, Q, Map, Func, Marker>(
 	costs: Res<simple_api::CostRequests<DT>>,
 	mut nodes: Query<&mut simple_api::Costs<DT>, With<SimpleAsyncNode<DT, Q, Map, Func, Marker>>>,
@@ -680,7 +670,8 @@ fn update_requests<DT, Q, Map, Func, Marker>(
 								discard_simple_run(entry_id, run, &mut node.dep_tracker, &mut node.to_release);
 							}
 							if let Some(deps) = entry.delivered_deps {
-								discard_simple_delivered::<Q>(entry_id, deps, &mut node.dep_tracker, &mut node.to_release);
+								Q::untrack_held(&deps, &entry_id, true, &mut node.dep_tracker);
+								node.to_release.push(deps);
 							}
 						} else if entry.target_tick().is_none()
 							&& let Some(run) = entry.active_run.take()
@@ -999,7 +990,8 @@ fn pass_outputs<DT, Q, Map, Func, Marker>(
 					if entry.finish(run.dirty_state) {
 						Q::promote_held(&run.deps, &entry_id, &mut node.dep_tracker);
 						if let Some(old_deps) = entry.delivered_deps.replace(run.deps) {
-							discard_simple_delivered::<Q>(entry_id, old_deps, &mut node.dep_tracker, &mut node.to_release);
+							Q::untrack_held(&old_deps, &entry_id, true, &mut node.dep_tracker);
+							node.to_release.push(old_deps);
 						}
 						output.push(simple_api::PassDataArgs { param_id: entry.param_id, dirty_state: run.dirty_state, data });
 					} else {

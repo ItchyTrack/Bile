@@ -54,10 +54,6 @@ impl<DT: DataType> Default for Entry<DT> {
 	fn default() -> Self { Self { stored: None, requesters: default(), fulfillers: default() } }
 }
 
-impl<DT: DataType> Entry<DT> {
-	fn in_flight(&self, tick: DirtyState) -> bool { self.fulfillers.iter().any(|(_, ticks)| ticks.binary_search(&tick).is_ok()) }
-}
-
 #[derive(Resource)]
 pub struct Storage<DT: DataType> {
 	params: ParamIdAllocator<DT::Params>,
@@ -94,14 +90,11 @@ fn cancels<DT: DataType>(
 	let storage = &mut *storage;
 	for (entity, mut column) in &mut requests {
 		for requester::CancelArgs { param_id: local, range } in column.drain(..) {
-			let param_id = {
-				let Some(mapped) = storage.requester_params.get_mut(&entity) else { continue };
-				let param_id = if range.is_all() { mapped.remove(local) } else { mapped.get(local).copied() };
-				if mapped.is_empty() {
-					storage.requester_params.remove(&entity);
-				}
-				param_id
-			};
+			let Some(mapped) = storage.requester_params.get_mut(&entity) else { continue };
+			let param_id = if range.is_all() { mapped.remove(local) } else { mapped.get(local).copied() };
+			if mapped.is_empty() {
+				storage.requester_params.remove(&entity);
+			}
 			let Some(param_id) = param_id else { continue };
 			let Some(entry) = storage.entries.get_mut(param_id) else { continue };
 			// A failure may already have removed the last waiting interest.
@@ -114,14 +107,11 @@ fn cancels<DT: DataType>(
 			} else if !entry.requesters.is_empty() {
 				continue;
 			}
-			let mut send = |entity, range| {
-				if let Ok(mut inbox) = fulfillers.get_mut(entity) {
-					inbox.push(fulfiller::CancelArgs { param_id, range });
-				}
-			};
 			if entry.requesters.is_empty() {
 				for (&source, _) in entry.fulfillers.iter() {
-					send(source, CancelRange::ALL);
+					if let Ok(mut inbox) = fulfillers.get_mut(source) {
+						inbox.push(fulfiller::CancelArgs { param_id, range: CancelRange::ALL });
+					}
 				}
 				storage.diffs.clear_param(param_id);
 				storage.entries.remove(param_id);
@@ -135,7 +125,11 @@ fn cancels<DT: DataType>(
 					range,
 					keep,
 					|tick| !entry.requesters.iter().any(|(_, r)| r.waiting.binary_search(&tick).is_ok()),
-					|sub| send(source, sub),
+					|sub| {
+						if let Ok(mut inbox) = fulfillers.get_mut(source) {
+							inbox.push(fulfiller::CancelArgs { param_id, range: sub });
+						}
+					},
 				);
 				!ticks.is_empty() || keep.is_some()
 			});
@@ -167,15 +161,14 @@ fn requests<DT: DataType>(
 				if let Ok(mut replies) = replies.get_mut(entity) {
 					replies.push(requester::PassDataArgs { param_id: local, dirty_state: stored.dirty_state, data: stored.data.clone() });
 				}
-			} else if !entry.in_flight(tick)
+			} else if !entry.fulfillers.iter().any(|(_, ticks)| ticks.binary_search(&tick).is_ok())
 				&& storage.queued.insert((id, tick))
 			{
-				let index = costs.len();
 				let arg = fulfiller::CostArgs { param_id: id, params, allowed_tick: tick };
 				if entry.stored.is_some()
 					&& let Some(candidate) = storage.diffs.candidate(&arg)
 				{
-					storage.diff_indices.push(index);
+					storage.diff_indices.push(costs.len());
 					diff_costs.push(candidate);
 				}
 				costs.push(arg);

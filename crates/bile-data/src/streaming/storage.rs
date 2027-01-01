@@ -70,14 +70,11 @@ fn cancel<DT: DataType>(
 	let storage = &mut *storage;
 	for (entity, mut column) in &mut requests {
 		for requester::CancelArgs { param_id: local, range } in column.drain(..) {
-			let param_id = {
-				let Some(mapped) = storage.requester_params.get_mut(&entity) else { continue };
-				let param_id = if range.is_all() { mapped.remove(local) } else { mapped.get(local).copied() };
-				if mapped.is_empty() {
-					storage.requester_params.remove(&entity);
-				}
-				param_id
-			};
+			let Some(mapped) = storage.requester_params.get_mut(&entity) else { continue };
+			let param_id = if range.is_all() { mapped.remove(local) } else { mapped.get(local).copied() };
+			if mapped.is_empty() {
+				storage.requester_params.remove(&entity);
+			}
 			let Some(param_id) = param_id else { continue };
 			let Some(ids) = storage.by_param.get_mut(param_id) else { continue };
 			let mut cancelled = SmallVec::<[DirtyState; 4]>::new();
@@ -104,7 +101,7 @@ fn cancel<DT: DataType>(
 			let held = ids.iter().map(|&id| storage.streams[id].allowed_tick);
 			for_each_unheld_range(held, range, |range| {
 				if cancelled.iter().any(|&tick| range.contains(tick)) {
-					for mut node in &mut *nodes {
+					for mut node in &mut nodes {
 						node.push(fulfiller::CancelArgs { param_id, range });
 					}
 				}

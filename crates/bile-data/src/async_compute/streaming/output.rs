@@ -267,13 +267,13 @@ fn stream_on_finish(
 
 fn stream_on_stale_abort(
 	entry: &mut StreamEntryState,
-	mut finish: impl FnMut(streaming_api::StreamId),
+	finishes: &mut Vec<streaming_api::StreamId>,
 ) {
 	let mut i = 0;
 	while i < entry.streams.len() {
 		if entry.streams[i].passed {
 			let stream = entry.streams.swap_remove(i);
-			finish(stream.stream_id);
+			finishes.push(stream.stream_id);
 			entry.held.insert(stream.allowed_tick);
 		} else {
 			i += 1;
@@ -437,16 +437,6 @@ fn discard_stream_run<DT: DataType, Q: NodeQuery>(
 	}
 	Q::untrack_held(&run.deps, &entry_id, false, dep_tracker);
 	to_release.push(run.deps);
-}
-
-fn discard_stream_delivered<Q: NodeQuery>(
-	entry_id: EntryId,
-	deps: Q::HeldDeps,
-	dep_tracker: &mut Q::Tracker<EntryId>,
-	to_release: &mut Vec<Q::HeldDeps>,
-) {
-	Q::untrack_held(&deps, &entry_id, true, dep_tracker);
-	to_release.push(deps);
 }
 
 pub(crate) struct StreamPropagateScratch<Q: NodeQuery> {
@@ -732,7 +722,8 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 								discard_stream_run(entry_id, run, &mut core.dep_tracker, &mut core.to_release);
 							}
 							if let Some(deps) = entry.delivered_deps {
-								discard_stream_delivered::<Q>(entry_id, deps, &mut core.dep_tracker, &mut core.to_release);
+								Q::untrack_held(&deps, &entry_id, true, &mut core.dep_tracker);
+								core.to_release.push(deps);
 							}
 						} else if entry.stream.target_tick().is_none()
 							&& let Some(run) = entry.active_run.take()
@@ -759,9 +750,7 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 					}
 					if !entry.stream.any_waiting_satisfied(run.dirty_state) {
 						if entry.stream.should_notify_dirty() {
-							stream_on_stale_abort(&mut entry.stream, |stream_id| {
-								core.pending_finishes.push(stream_id);
-							});
+							stream_on_stale_abort(&mut entry.stream, &mut core.pending_finishes);
 						}
 						discard_stream_run(entry_id, run, &mut core.dep_tracker, &mut core.to_release);
 					} else {
@@ -874,9 +863,7 @@ pub(crate) fn stream_update_requests<C, DT, Q, Map, Func>(
 				entry.active_run = Some(run);
 			} else {
 				if entry.stream.should_notify_dirty() {
-					stream_on_stale_abort(&mut entry.stream, |stream_id| {
-						core.pending_finishes.push(stream_id);
-					});
+					stream_on_stale_abort(&mut entry.stream, &mut core.pending_finishes);
 				}
 				discard_stream_run(entry_id, run, &mut core.dep_tracker, &mut core.to_release);
 				if entry.stream.target_tick().is_some() {
@@ -1089,7 +1076,8 @@ pub(crate) fn stream_poll_node<DT, Q, Map, Func>(
 				if delivered {
 					Q::promote_held(&run.deps, &entry_id, &mut core.dep_tracker);
 					if let Some(old_deps) = entry.delivered_deps.replace(run.deps) {
-						discard_stream_delivered::<Q>(entry_id, old_deps, &mut core.dep_tracker, &mut core.to_release);
+						Q::untrack_held(&old_deps, &entry_id, true, &mut core.dep_tracker);
+						core.to_release.push(old_deps);
 					}
 				} else {
 					Q::untrack_held(&run.deps, &entry_id, false, &mut core.dep_tracker);
