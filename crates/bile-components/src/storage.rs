@@ -2,7 +2,6 @@
 use bevy::{ecs::system::SystemParam, prelude::*};
 use bile_data::{
 	DataType,
-	DirtyNotifier,
 	DirtyState,
 	IdMap,
 	ParamId,
@@ -140,7 +139,6 @@ pub struct DirtyIo<'w, 's, DT: DataType> {
 	dirties: Query<'w, 's, &'static mut fulfiller::Dirties<DT>>,
 	failures: Query<'w, 's, (Entity, &'static mut fulfiller::Failures<DT>)>,
 	tick: Res<'w, StateTick>,
-	work: DirtyNotifier<'w>,
 }
 
 impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
@@ -346,7 +344,6 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 					if let Ok(mut replies) = io.replies.get_mut(entity) {
 						let diff = if readers.peek().is_none() { diff.take() } else { diff.clone() };
 						replies.push(requester::DirtyDataArgs { param_id, diff });
-						io.work.notify();
 					}
 				}
 			}
@@ -373,7 +370,6 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 							&& let Ok(mut replies) = io.replies.get_mut(entity)
 						{
 							replies.push(requester::DirtyDataArgs { param_id, diff: None });
-							io.work.notify();
 						}
 					}
 				}

@@ -1,7 +1,7 @@
 //! Streaming columns for requesters. Each requester owns its request, cancel, and reply columns using requester-local
 //! [`RequesterParamId`] and [`RequesterStreamId`]. Storage remaps them per requester entity to shared upstream work.
 use super::fulfiller_api::StreamId;
-use crate::{ArenaId, BileDataSet, DataType, DirtyState, ParamId, bile_column, cancel_range::CancelRange, setup::{DirtiedTick, data_set}};
+use crate::{ArenaId, BileDataSet, DataType, DirtyNotifier, DirtyState, ParamId, PrePropagateDirtySchedule, bile_column, cancel_range::CancelRange, setup::{DirtiedTick, data_set}};
 use bevy::prelude::*;
 
 data_set!(DataSet { PropagateDirty, Cancel, Request, PassData });
@@ -56,6 +56,10 @@ pub struct DirtyDataArgs<DT: DataType> {
 }
 bile_column!(Dirtied<DT>, DirtyDataArgs<DT>);
 
+pub fn notify_dirtied_dirty<DT: DataType>(items: Query<&Dirtied<DT>>, mut work: DirtyNotifier) {
+	if items.iter().any(|i| !i.is_empty()) { work.notify(); }
+}
+
 /// Push delivered from storage to a requester.
 pub struct PushArgs<DT: DataType> {
 	pub stream_id: RequesterStreamId,
@@ -92,6 +96,7 @@ impl<DT: DataType> Default for RequesterApiPlugin<DT> {
 impl<DT: DataType> Plugin for RequesterApiPlugin<DT> {
 	fn build(&self, app: &mut App) {
 		app.configure_sets(Update, (DataSet::<DT>::Cancel, DataSet::<DT>::Request).chain().in_set(BileDataSet))
-			.configure_sets(Update, DataSet::<DT>::PassData.in_set(BileDataSet));
+			.configure_sets(Update, DataSet::<DT>::PassData.in_set(BileDataSet))
+			.add_systems(PrePropagateDirtySchedule, notify_dirtied_dirty::<DT>);
 	}
 }

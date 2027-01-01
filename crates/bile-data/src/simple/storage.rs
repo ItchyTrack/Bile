@@ -7,7 +7,6 @@ use smallvec::SmallVec;
 use super::{diff, fulfiller_api as fulfiller, requester_api as requester};
 use crate::{
 	DataType,
-	DirtyNotifier,
 	DirtyState,
 	IdMap,
 	ParamId,
@@ -257,7 +256,6 @@ fn passes<DT: DataType>(
 fn dirty<DT: DataType>(
 	mut storage: ResMut<Storage<DT>>, mut dirties: Query<&mut fulfiller::Dirties<DT>>, mut failures: Query<(Entity, &mut fulfiller::Failures<DT>)>,
 	mut replies: Query<&mut requester::Dirtied<DT>>, mut failed_replies: Query<&mut requester::Failed<DT>>, tick: Res<StateTick>,
-	mut work: DirtyNotifier,
 ) {
 	let storage = &mut *storage;
 	let dirtied_tick = tick.dirtied_tick();
@@ -273,7 +271,6 @@ fn dirty<DT: DataType>(
 				if let Ok(mut replies) = replies.get_mut(entity) {
 					let diff = if readers.peek().is_none() { diff.take() } else { diff.clone() };
 					replies.push(requester::DirtyDataArgs { param_id: interest.local, diff });
-					work.notify();
 				}
 			}
 		}
@@ -297,7 +294,6 @@ fn dirty<DT: DataType>(
 				for (&entity, interest) in entry.requesters.iter() {
 					if let Ok(mut replies) = replies.get_mut(entity) {
 						replies.push(requester::DirtyDataArgs { param_id: interest.local, diff: None });
-						work.notify();
 					}
 				}
 			}
