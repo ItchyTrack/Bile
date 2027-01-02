@@ -1267,7 +1267,7 @@ impl<DT: DataType> ComputeTarget for StreamTarget<DT> {
 						}),
 					cost::<DT, Q, Map, Func, Marker>
 						.in_set(streaming_api::DataSet::<DT>::RequestCosts)
-						.run_if(streaming_api::CostRequests::<DT>::pending),
+						.run_if(|costs: Res<streaming_api::CostRequests<DT>>| { !costs.is_empty() }),
 					handle::<DT, Q, Map, Func, Marker>
 						.in_set(streaming_api::DataSet::<DT>::RequestData)
 						.run_if(|nodes: Query<&streaming_api::Requests<DT>, With<StreamAsyncNode<DT, Q, Map, Func, Marker>>>| {

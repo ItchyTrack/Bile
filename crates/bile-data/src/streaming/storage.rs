@@ -323,7 +323,7 @@ impl BileAddStreamingStorage for App {
 					request::<DT>
 						.in_set(requester::DataSet::<DT>::Request)
 						.run_if(|requester_requests: Query<&requester::Requests<DT>>| requester_requests.iter().any(|r| !r.is_empty())),
-					dispatch::<DT>.in_set(fulfiller::DataSet::<DT>::ReturnCosts).run_if(fulfiller::CostRequests::<DT>::pending),
+					dispatch::<DT>.in_set(fulfiller::DataSet::<DT>::ReturnCosts).run_if(|costs: Res<fulfiller::CostRequests<DT>>| { !costs.is_empty() }),
 					pass::<DT>
 						.in_set(fulfiller::DataSet::<DT>::PassData)
 						.run_if(|fulfillers: Query<(&fulfiller::Pushes<DT>, &fulfiller::Finishes<DT>)>| {

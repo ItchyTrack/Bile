@@ -127,7 +127,7 @@ pub struct DispatchIo<'w, 's, DT: DataType> {
 	appliers: Query<'w, 's, (Entity, &'static mut diff::Costs<DT>)>,
 	requests: Query<'w, 's, &'static mut fulfiller::Requests<DT>>,
 	diff_requests: Query<'w, 's, &'static mut diff::Requests<DT>>,
-	costs: ResMut<'w, fulfiller::CostRequests<DT>>,
+	cost_requests: ResMut<'w, fulfiller::CostRequests<DT>>,
 	diff_costs: ResMut<'w, diff::CostRequests<DT>>,
 }
 
@@ -173,7 +173,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 			return;
 		}
 		let index = costs.len();
-		let arg = fulfiller::CostArgs { param_id: id, params: self.params.get(id).unwrap().clone(), allowed_tick: tick };
+		let arg = fulfiller::CostRequestArgs { param_id: id, params: self.params.get(id).unwrap().clone(), allowed_tick: tick };
 		if let Some(stored) = &self.entries[id].stored && let Some(candidate) = stored.diffs.candidate(&arg)
 		{
 			self.diff_indices.push(index);
@@ -414,10 +414,10 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 
 	/// Drain bids in request order and move the winning request to the source.
 	pub fn dispatch(&mut self, io: &mut DispatchIo<DT>, read: impl Fn(&E) -> DT::Data) {
-		let costs = &mut *io.costs;
+		let cost_requests = &mut *io.cost_requests;
 		let diff_costs = &mut *io.diff_costs;
 		for (_, node) in &io.fulfillers {
-			assert_eq!(node.len(), costs.len(), "expected one cost per request for {}", std::any::type_name::<DT>());
+			assert_eq!(node.len(), cost_requests.len(), "expected one cost per request for {}", std::any::type_name::<DT>());
 		}
 		for (_, node) in &io.appliers {
 			assert_eq!(node.len(), diff_costs.len(), "expected one cost per diff request");
@@ -426,7 +426,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 		self.queued.clear();
 		let mut diff_slots = self.diff_indices.drain(..).enumerate().peekable();
 		let mut diff_candidates = diff_costs.drain(..);
-		for (i, arg) in costs.drain(..).enumerate() {
+		for (i, arg) in cost_requests.drain(..).enumerate() {
 			let diff = diff_slots.next_if(|&(_, slot)| slot == i).map(|(pos, _)| (pos, diff_candidates.next().unwrap()));
 			let (id, tick) = (arg.param_id, arg.allowed_tick);
 			let Some(entry) = self.entries.get_mut(id) else { continue };
@@ -450,7 +450,7 @@ impl<DT: DataType, E: Default + Send + Sync + 'static> Storage<DT, E> {
 				} else {
 					entry.fulfillers.insert(entity, smallvec::smallvec![tick]);
 				}
-				io.requests.get_mut(entity).unwrap().push(arg);
+				io.requests.get_mut(entity).unwrap().push(fulfiller::RequestArgs { param_id: arg.param_id, params: arg.params, allowed_tick: arg.allowed_tick });
 			} else {
 				panic!("No fulfiller of {} can fulfill the request", std::any::type_name::<DT>());
 			}

@@ -3,14 +3,14 @@ use crate::{DataType, DirtyState, ParamId, bile_column, bile_resource_column, Di
 use bevy::prelude::*;
 use smallvec::SmallVec;
 
-pub struct CostArgs<DT: DataType> {
+pub struct CostRequestArgs<DT: DataType> {
 	pub param_id: ParamId,
 	pub params: DT::Params,
 	pub allowed_tick: DirtyState,
 	pub diffs: SmallVec<[DT::Diff; 1]>,
 	pub(crate) last_applied_tick: DirtiedTick,
 }
-bile_resource_column!(CostRequests<DT>, CostArgs<DT>);
+bile_resource_column!(CostRequests<DT>, CostRequestArgs<DT>);
 
 bile_column!(Costs<DT>, Option<f32>);
 
@@ -138,12 +138,12 @@ impl<DT: DataType> ParamDiffState<DT> {
 		Some(dirty_state)
 	}
 
-	pub fn candidate(&self, arg: &super::fulfiller_api::CostArgs<DT>) -> Option<CostArgs<DT>> {
+	pub fn candidate(&self, arg: &super::fulfiller_api::CostRequestArgs<DT>) -> Option<CostRequestArgs<DT>> {
 		let count = self.breaks.first().map_or(self.diffs.len(), |&(idx, ..)| idx);
 		if count == 0 || !self.state_after(count).satisfies(arg.allowed_tick) {
 			return None;
 		}
-		Some(CostArgs {
+		Some(CostRequestArgs {
 			param_id: arg.param_id,
 			params: arg.params.clone(),
 			allowed_tick: arg.allowed_tick,
@@ -152,8 +152,8 @@ impl<DT: DataType> ParamDiffState<DT> {
 		})
 	}
 
-	pub fn start(&mut self, fulfiller: Entity, candidate: CostArgs<DT>, data: DT::Data) -> DiffApplyArgs<DT> {
-		let CostArgs { param_id, params, allowed_tick, last_applied_tick, diffs, .. } = candidate;
+	pub fn start(&mut self, fulfiller: Entity, candidate: CostRequestArgs<DT>, data: DT::Data) -> DiffApplyArgs<DT> {
+		let CostRequestArgs { param_id, params, allowed_tick, last_applied_tick, diffs, .. } = candidate;
 		self.in_flight.push(InFlight { fulfiller, wanted: allowed_tick, last_applied_tick, applied_len: diffs.len() });
 		DiffApplyArgs { param_id, params, data, diffs, last_applied_tick }
 	}

@@ -200,7 +200,7 @@ impl BileRegisterGather for App {
 		.add_systems(
 			Update,
 			(
-				cost::<DT>.in_set(DataSet::<DT>::RequestCosts).run_if(CostRequests::<DT>::pending),
+				cost::<DT>.in_set(DataSet::<DT>::RequestCosts).run_if(|costs: Res<CostRequests<DT>>| { !costs.is_empty() }),
 				cancel::<DT>
 					.in_set(DataSet::<DT>::Cancel)
 					.run_if(|node: Single<&Cancels<DT>, With<Gather<DT>>>, shared: Res<GatherCancels<DT>>| {

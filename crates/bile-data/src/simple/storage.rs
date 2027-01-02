@@ -6,14 +6,7 @@ use smallvec::SmallVec;
 
 use super::{diff, fulfiller_api as fulfiller, requester_api as requester};
 use crate::{
-	DataType,
-	DirtyState,
-	IdMap,
-	ParamId,
-	ParamIdAllocator,
-	PropagateDirtySchedule,
-	StateTick,
-	cancel_range::{CancelRange, cancel_sorted},
+	DataType, DirtyState, IdMap, ParamId, ParamIdAllocator, PropagateDirtySchedule, StateTick, cancel_range::{CancelRange, cancel_sorted}, simple::fulfiller_api::RequestArgs,
 };
 
 struct RequesterHolds {
@@ -170,7 +163,7 @@ fn requests<DT: DataType>(
 			} else if !param_state.fulfillers.iter().any(|(_, ticks)| ticks.binary_search(&allowed_tick).is_ok())
 				&& storage.queued_cost_requests.insert((param_id, allowed_tick))
 			{
-				let cost_request = fulfiller::CostArgs { param_id, params, allowed_tick };
+				let cost_request = fulfiller::CostRequestArgs { param_id, params, allowed_tick };
 				if let Some(cached) = &param_state.cached && let Some(candidate) = cached.diffs.candidate(&cost_request) {
 					storage.diff_cost_indices.push(cost_requests.len());
 					diff_cost_requests.push(candidate);
@@ -367,7 +360,7 @@ fn dispatch<DT: DataType>(
 			} else {
 				param_state.fulfillers.insert(fulfiller, smallvec::smallvec![allowed_tick]);
 			}
-			fulfiller_requests.get_mut(fulfiller).unwrap().push(cost_request);
+			fulfiller_requests.get_mut(fulfiller).unwrap().push(RequestArgs { param_id: cost_request.param_id, params: cost_request.params, allowed_tick: cost_request.allowed_tick });
 		} else {
 			panic!("No fulfiller of {} can fulfill the request", std::any::type_name::<DT>());
 		}

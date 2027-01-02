@@ -4,20 +4,25 @@ use bevy::prelude::*;
 
 data_set!(DataSet { PropagateDirty, Cancel, RequestCosts, ReturnCosts, RequestData, PassData });
 
-pub struct CostArgs<DT: DataType> {
+pub struct CostRequestArgs<DT: DataType> {
 	pub param_id: ParamId,
 	pub params: DT::Params,
 	pub allowed_tick: DirtyState,
 }
-bile_resource_column!(CostRequests<DT>, CostArgs<DT>);
+bile_resource_column!(CostRequests<DT>, CostRequestArgs<DT>);
 
 impl<DT: DataType> CostRequests<DT> {
 	pub fn pending(costs: Res<Self>) -> bool { !costs.is_empty() }
 }
 
-bile_column!(Costs<DT>, Option<f32>);
+pub type CostArgs = Option<f32>;
+bile_column!(Costs<DT>, CostArgs);
 
-pub type RequestArgs<DT> = CostArgs<DT>;
+pub struct RequestArgs<DT: DataType> {
+	pub param_id: ParamId,
+	pub params: DT::Params,
+	pub allowed_tick: DirtyState,
+}
 bile_column!(Requests<DT>, RequestArgs<DT>);
 
 /// Cancellation sent from storage to a fulfiller.
