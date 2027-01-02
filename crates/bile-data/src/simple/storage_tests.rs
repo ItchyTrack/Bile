@@ -1,9 +1,6 @@
 //! Human written unit tests. Stay away AI!
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
-};
+use std::collections::{BTreeMap, HashMap};
 
 use bevy::prelude::*;
 
@@ -15,6 +12,7 @@ use crate::{
     ParamId,
     ParamIdAllocator,
     cancel_range::CancelRange,
+    run_state_update,
     simple::{fulfiller_api, requester_api, requester_api::RequesterParamId, storage::BileAddSimpleStorage},
 };
 
@@ -46,7 +44,8 @@ struct RequesterDirty { requester_index: usize, params: u32, diff: Option<i32> }
 #[derive(Debug, PartialEq)]
 struct RequesterFail { requester_index: usize, params: u32, oldest: Option<DirtiedTick> }
 
-struct Fuzzer {
+#[derive(Resource)]
+struct TestCase {
 	requester_count: usize,
 	fulfiller_count: usize,
 	requester_requests: BTreeMap<u32, Vec<RequesterRequest>>,
@@ -63,7 +62,140 @@ struct Fuzzer {
 	expected_requester_failures: BTreeMap<u32, Vec<RequesterFail>>,
 }
 
-impl Fuzzer {
+#[derive(Resource)]
+struct TestState {
+	tick: u32,
+	requesters: Vec<Entity>,
+	fulfillers: Vec<Entity>,
+	requester_param_ids: Vec<ParamIdAllocator<u32>>,
+	storage_param_ids: HashMap<u32, ParamId>,
+	storage_params_by_id: HashMap<ParamId, u32>,
+}
+
+fn check_item<T: std::fmt::Debug + PartialEq>(tick: u32, queue: &str, expected: &mut Vec<T>, item: T) {
+	if let Some(index) = expected.iter().position(|candidate| candidate == &item) {
+		expected.swap_remove(index);
+	} else {
+		panic!("tick {tick} unexpected {queue}: {item:?}");
+	}
+}
+
+fn check_empty<T: std::fmt::Debug>(tick: u32, queue: &str, expected: &[T]) {
+	assert!(expected.is_empty(), "tick {tick} missing {queue}: {expected:?}");
+}
+
+fn push_inputs(
+	mut test_case: ResMut<TestCase>,
+	mut state: ResMut<TestState>,
+	mut requester_requests: Query<&mut requester_api::Requests<IntDT>>,
+	mut requester_cancels: Query<&mut requester_api::Cancels<IntDT>>,
+	mut fulfiller_passes: Query<&mut fulfiller_api::Passes<IntDT>>,
+	mut fulfiller_dirties: Query<&mut fulfiller_api::Dirties<IntDT>>,
+	mut fulfiller_failures: Query<&mut fulfiller_api::Failures<IntDT>>,
+) {
+	let test_case = &mut *test_case;
+	let state = &mut *state;
+	let tick = state.tick;
+	for requester_request in test_case.requester_requests.remove(&tick).unwrap_or_default() {
+		let param_id = RequesterParamId(state.requester_param_ids[requester_request.requester_index].allocate_owned(requester_request.params).0);
+		requester_requests.get_mut(state.requesters[requester_request.requester_index]).unwrap().push(requester_api::RequestArgs {
+			param_id,
+			params: requester_request.params,
+			allowed_tick: requester_request.allowed_tick,
+		});
+	}
+	for requester_cancel in test_case.requester_cancels.remove(&tick).unwrap_or_default() {
+		let param_id = RequesterParamId(state.requester_param_ids[requester_cancel.requester_index].id(&requester_cancel.params).expect("unknown requester params"));
+		requester_cancels.get_mut(state.requesters[requester_cancel.requester_index]).unwrap().push(requester_api::CancelArgs { param_id, range: requester_cancel.range });
+	}
+	for fulfiller_pass in test_case.fulfiller_passes.remove(&tick).unwrap_or_default() {
+		let param_id = state.storage_param_ids[&fulfiller_pass.params];
+		fulfiller_passes.get_mut(state.fulfillers[fulfiller_pass.fulfiller_index]).unwrap().push(fulfiller_api::PassDataArgs {
+			param_id,
+			dirty_state: fulfiller_pass.dirty_state,
+			data: fulfiller_pass.data,
+		});
+	}
+	for fulfiller_dirty in test_case.fulfiller_dirties.remove(&tick).unwrap_or_default() {
+		let param_id = state.storage_param_ids[&fulfiller_dirty.params];
+		fulfiller_dirties.get_mut(state.fulfillers[fulfiller_dirty.fulfiller_index]).unwrap().push(fulfiller_api::DirtyDataArgs { param_id, diff: fulfiller_dirty.diff });
+	}
+	for fulfiller_fail in test_case.fulfiller_failures.remove(&tick).unwrap_or_default() {
+		let param_id = state.storage_param_ids[&fulfiller_fail.params];
+		fulfiller_failures.get_mut(state.fulfillers[fulfiller_fail.fulfiller_index]).unwrap().push(fulfiller_api::FailArgs { param_id, oldest: fulfiller_fail.oldest });
+	}
+}
+
+fn handle_costs(
+	mut test_case: ResMut<TestCase>,
+	mut state: ResMut<TestState>,
+	cost_requests: Res<fulfiller_api::CostRequests<IntDT>>,
+	mut costs: Query<&mut fulfiller_api::Costs<IntDT>>,
+) {
+	let test_case = &mut *test_case;
+	let state = &mut *state;
+	let tick = state.tick;
+	let mut expected = test_case.expected_fulfiller_cost_requests.remove(&tick).unwrap_or_default();
+	for cost_request in cost_requests.iter() {
+		state.storage_param_ids.insert(cost_request.params, cost_request.param_id);
+		state.storage_params_by_id.insert(cost_request.param_id, cost_request.params);
+		check_item(tick, "fulfiller_cost_requests", &mut expected, FulfillerCostRequest { params: cost_request.params, allowed_tick: cost_request.allowed_tick });
+	}
+	check_empty(tick, "fulfiller_cost_requests", &expected);
+	for fulfiller_cost in test_case.fulfiller_costs.remove(&tick).unwrap_or_default() {
+		costs.get_mut(state.fulfillers[fulfiller_cost.fulfiller_index]).unwrap().push(fulfiller_cost.cost);
+	}
+}
+
+fn check_outputs(
+	mut test_case: ResMut<TestCase>,
+	mut state: ResMut<TestState>,
+	mut fulfiller_requests: Query<&mut fulfiller_api::Requests<IntDT>>,
+	mut fulfiller_cancels: Query<&mut fulfiller_api::Cancels<IntDT>>,
+	mut requester_passed: Query<&mut requester_api::Passed<IntDT>>,
+	mut requester_dirtied: Query<&mut requester_api::Dirtied<IntDT>>,
+	mut requester_failed: Query<&mut requester_api::Failed<IntDT>>,
+) {
+	let test_case = &mut *test_case;
+	let state = &mut *state;
+	let tick = state.tick;
+
+	let mut expected_fulfiller_requests = test_case.expected_fulfiller_requests.remove(&tick).unwrap_or_default();
+	let mut expected_fulfiller_cancels = test_case.expected_fulfiller_cancels.remove(&tick).unwrap_or_default();
+	for (fulfiller_index, &fulfiller) in state.fulfillers.iter().enumerate() {
+		for request in fulfiller_requests.get_mut(fulfiller).unwrap().drain(..) {
+			check_item(tick, "fulfiller_requests", &mut expected_fulfiller_requests, FulfillerRequest { fulfiller_index, params: request.params, allowed_tick: request.allowed_tick });
+		}
+		for cancel in fulfiller_cancels.get_mut(fulfiller).unwrap().drain(..) {
+			check_item(tick, "fulfiller_cancels", &mut expected_fulfiller_cancels, FulfillerCancel { fulfiller_index, params: state.storage_params_by_id[&cancel.param_id], range: cancel.range });
+		}
+	}
+	check_empty(tick, "fulfiller_requests", &expected_fulfiller_requests);
+	check_empty(tick, "fulfiller_cancels", &expected_fulfiller_cancels);
+
+	let mut expected_requester_passes = test_case.expected_requester_passes.remove(&tick).unwrap_or_default();
+	let mut expected_requester_dirties = test_case.expected_requester_dirties.remove(&tick).unwrap_or_default();
+	let mut expected_requester_failures = test_case.expected_requester_failures.remove(&tick).unwrap_or_default();
+	for (requester_index, &requester) in state.requesters.iter().enumerate() {
+		let param_ids = &state.requester_param_ids[requester_index];
+		for passed in requester_passed.get_mut(requester).unwrap().drain(..) {
+			check_item(tick, "requester_passes", &mut expected_requester_passes, RequesterPassData { requester_index, params: *param_ids.get(passed.param_id.0).unwrap(), dirty_state: passed.dirty_state, data: passed.data });
+		}
+		for dirtied in requester_dirtied.get_mut(requester).unwrap().drain(..) {
+			check_item(tick, "requester_dirties", &mut expected_requester_dirties, RequesterDirty { requester_index, params: *param_ids.get(dirtied.param_id.0).unwrap(), diff: dirtied.diff });
+		}
+		for failed in requester_failed.get_mut(requester).unwrap().drain(..) {
+			check_item(tick, "requester_failures", &mut expected_requester_failures, RequesterFail { requester_index, params: *param_ids.get(failed.param_id.0).unwrap(), oldest: failed.oldest });
+		}
+	}
+	check_empty(tick, "requester_passes", &expected_requester_passes);
+	check_empty(tick, "requester_dirties", &expected_requester_dirties);
+	check_empty(tick, "requester_failures", &expected_requester_failures);
+
+	state.tick += 1;
+}
+
+impl TestCase {
 	fn new(requester_count: usize, fulfiller_count: usize) -> Self {
 		Self {
 			requester_count,
@@ -121,15 +253,7 @@ impl Fuzzer {
 		self.expected_requester_failures.entry(tick).or_default().push(RequesterFail { requester_index, params, oldest });
 	}
 
-	fn run(mut self) {
-		fn check_item<T: std::fmt::Debug + PartialEq>(tick: u32, queue: &str, expected: &mut Vec<T>, item: T) {
-			if let Some(index) = expected.iter().position(|candidate| candidate == &item) {
-				expected.swap_remove(index);
-			} else {
-				panic!("tick {tick} unexpected {queue}: {item:?}");
-			}
-		}
-
+	fn run(self) {
 		let Some(max_tick) = [
 			self.requester_requests.last_key_value().map(|(&t, _)| t),
 			self.requester_cancels.last_key_value().map(|(&t, _)| t),
@@ -176,137 +300,45 @@ impl Fuzzer {
 			)).id())
 			.collect();
 
-		let mut requester_param_ids: Vec<ParamIdAllocator<u32>> = (0..self.requester_count).map(|_| default()).collect();
-		let storage_param_ids: Arc<Mutex<HashMap<u32, ParamId>>> = default();
-		let storage_params_by_id: Arc<Mutex<HashMap<ParamId, u32>>> = default();
-		let pending_costs: Arc<Mutex<Vec<FulfillerCost>>> = default();
-		let pending_expected_cost_requests: Arc<Mutex<(u32, Vec<FulfillerCostRequest>)>> = default();
+		let requester_param_ids = (0..self.requester_count).map(|_| default()).collect();
+		app.insert_resource(self);
+		app.insert_resource(TestState {
+			tick: 0,
+			requesters,
+			fulfillers,
+			requester_param_ids,
+			storage_param_ids: HashMap::new(),
+			storage_params_by_id: HashMap::new(),
+		});
+		app.add_systems(Update, push_inputs.before(run_state_update));
+		app.add_systems(Update, handle_costs.in_set(fulfiller_api::DataSet::<IntDT>::RequestCosts));
+		app.add_systems(Last, check_outputs);
 
-		{
-			let fulfillers = fulfillers.clone();
-			let storage_param_ids = Arc::clone(&storage_param_ids);
-			let storage_params_by_id = Arc::clone(&storage_params_by_id);
-			let pending_costs = Arc::clone(&pending_costs);
-			let pending_expected_cost_requests = Arc::clone(&pending_expected_cost_requests);
-			app.add_systems(
-				Update,
-				(move |cost_requests: Res<fulfiller_api::CostRequests<IntDT>>, mut costs: Query<&mut fulfiller_api::Costs<IntDT>>| {
-					let mut storage_param_ids = storage_param_ids.lock().unwrap();
-					let mut storage_params_by_id = storage_params_by_id.lock().unwrap();
-					let (tick, expected_cost_requests) = &mut *pending_expected_cost_requests.lock().unwrap();
-					for cost_request in cost_requests.iter() {
-						storage_param_ids.insert(cost_request.params, cost_request.param_id);
-						storage_params_by_id.insert(cost_request.param_id, cost_request.params);
-						check_item(*tick, "fulfiller_cost_requests", expected_cost_requests, FulfillerCostRequest { params: cost_request.params, allowed_tick: cost_request.allowed_tick });
-					}
-					for fulfiller_cost in pending_costs.lock().unwrap().drain(..) {
-						costs.get_mut(fulfillers[fulfiller_cost.fulfiller_index]).unwrap().push(fulfiller_cost.cost);
-					}
-				})
-				.in_set(fulfiller_api::DataSet::<IntDT>::RequestCosts),
-			);
-		}
-
-		for tick in 0..=max_tick {
-			*pending_expected_cost_requests.lock().unwrap() = (tick, self.expected_fulfiller_cost_requests.remove(&tick).unwrap_or_default());
-			let world = app.world_mut();
-			for requester_request in self.requester_requests.remove(&tick).unwrap_or_default() {
-				let param_id = RequesterParamId(requester_param_ids[requester_request.requester_index].allocate_owned(requester_request.params).0);
-				world.get_mut::<requester_api::Requests<IntDT>>(requesters[requester_request.requester_index]).unwrap().push(requester_api::RequestArgs {
-					param_id,
-					params: requester_request.params,
-					allowed_tick: requester_request.allowed_tick,
-				});
-			}
-			for requester_cancel in self.requester_cancels.remove(&tick).unwrap_or_default() {
-				let param_id = RequesterParamId(requester_param_ids[requester_cancel.requester_index].id(&requester_cancel.params).expect("unknown requester params"));
-				world.get_mut::<requester_api::Cancels<IntDT>>(requesters[requester_cancel.requester_index]).unwrap().push(requester_api::CancelArgs { param_id, range: requester_cancel.range });
-			}
-			if let Some(costs) = self.fulfiller_costs.remove(&tick) {
-				pending_costs.lock().unwrap().extend(costs);
-			}
-			for fulfiller_pass in self.fulfiller_passes.remove(&tick).unwrap_or_default() {
-				let param_id = storage_param_ids.lock().unwrap()[&fulfiller_pass.params];
-				world.get_mut::<fulfiller_api::Passes<IntDT>>(fulfillers[fulfiller_pass.fulfiller_index]).unwrap().push(fulfiller_api::PassDataArgs {
-					param_id,
-					dirty_state: fulfiller_pass.dirty_state,
-					data: fulfiller_pass.data,
-				});
-			}
-			for fulfiller_dirty in self.fulfiller_dirties.remove(&tick).unwrap_or_default() {
-				let param_id = storage_param_ids.lock().unwrap()[&fulfiller_dirty.params];
-				world.get_mut::<fulfiller_api::Dirties<IntDT>>(fulfillers[fulfiller_dirty.fulfiller_index]).unwrap().push(fulfiller_api::DirtyDataArgs { param_id, diff: fulfiller_dirty.diff });
-			}
-			for fulfiller_fail in self.fulfiller_failures.remove(&tick).unwrap_or_default() {
-				let param_id = storage_param_ids.lock().unwrap()[&fulfiller_fail.params];
-				world.get_mut::<fulfiller_api::Failures<IntDT>>(fulfillers[fulfiller_fail.fulfiller_index]).unwrap().push(fulfiller_api::FailArgs { param_id, oldest: fulfiller_fail.oldest });
-			}
-
+		for _ in 0..=max_tick {
 			app.update();
-			assert!(pending_costs.lock().unwrap().is_empty(), "tick {tick}: unconsumed fulfiller costs");
-			{
-				let (_, expected_cost_requests) = &*pending_expected_cost_requests.lock().unwrap();
-				assert!(expected_cost_requests.is_empty(), "tick {tick} missing fulfiller_cost_requests: {expected_cost_requests:?}");
-			}
-
-			let mut expected_fulfiller_requests = self.expected_fulfiller_requests.remove(&tick).unwrap_or_default();
-			let mut expected_fulfiller_cancels = self.expected_fulfiller_cancels.remove(&tick).unwrap_or_default();
-			let storage_params_by_id = storage_params_by_id.lock().unwrap();
-			for (fulfiller_index, &fulfiller) in fulfillers.iter().enumerate() {
-				let world = app.world_mut();
-				for request in world.get_mut::<fulfiller_api::Requests<IntDT>>(fulfiller).unwrap().drain(..) {
-					check_item(tick, "fulfiller_requests", &mut expected_fulfiller_requests, FulfillerRequest { fulfiller_index, params: request.params, allowed_tick: request.allowed_tick });
-				}
-				for cancel in world.get_mut::<fulfiller_api::Cancels<IntDT>>(fulfiller).unwrap().drain(..) {
-					check_item(tick, "fulfiller_cancels", &mut expected_fulfiller_cancels, FulfillerCancel { fulfiller_index, params: storage_params_by_id[&cancel.param_id], range: cancel.range });
-				}
-			}
-			// drop(storage_params_by_id);
-			assert!(expected_fulfiller_requests.is_empty(), "tick {tick} missing fulfiller_requests: {expected_fulfiller_requests:?}");
-			assert!(expected_fulfiller_cancels.is_empty(), "tick {tick} missing fulfiller_cancels: {expected_fulfiller_cancels:?}");
-
-			let mut expected_requester_passes = self.expected_requester_passes.remove(&tick).unwrap_or_default();
-			let mut expected_requester_dirties = self.expected_requester_dirties.remove(&tick).unwrap_or_default();
-			let mut expected_requester_failures = self.expected_requester_failures.remove(&tick).unwrap_or_default();
-			for (requester_index, &requester) in requesters.iter().enumerate() {
-				let world = app.world_mut();
-				let param_ids = &requester_param_ids[requester_index];
-				for passed in world.get_mut::<requester_api::Passed<IntDT>>(requester).unwrap().drain(..) {
-					check_item(tick, "requester_passes", &mut expected_requester_passes, RequesterPassData { requester_index, params: *param_ids.get(passed.param_id.0).unwrap(), dirty_state: passed.dirty_state, data: passed.data });
-				}
-				for dirtied in world.get_mut::<requester_api::Dirtied<IntDT>>(requester).unwrap().drain(..) {
-					check_item(tick, "requester_dirties", &mut expected_requester_dirties, RequesterDirty { requester_index, params: *param_ids.get(dirtied.param_id.0).unwrap(), diff: dirtied.diff });
-				}
-				for failed in world.get_mut::<requester_api::Failed<IntDT>>(requester).unwrap().drain(..) {
-					check_item(tick, "requester_failures", &mut expected_requester_failures, RequesterFail { requester_index, params: *param_ids.get(failed.param_id.0).unwrap(), oldest: failed.oldest });
-				}
-			}
-			assert!(expected_requester_passes.is_empty(), "tick {tick} missing requester_passes: {expected_requester_passes:?}");
-			assert!(expected_requester_dirties.is_empty(), "tick {tick} missing requester_dirties: {expected_requester_dirties:?}");
-			assert!(expected_requester_failures.is_empty(), "tick {tick} missing requester_failures: {expected_requester_failures:?}");
 		}
 	}
 }
 
 #[test]
 fn request_spam() {
-	let mut fuzzer = Fuzzer::new(1, 1);
-	fuzzer.add_requester_request(0, 0, 42, DirtyState::Dirty(DirtiedTick(10)));
-	fuzzer.add_requester_request(0, 0, 42, DirtyState::Dirty(DirtiedTick(10)));
-	fuzzer.add_requester_request(0, 0, 69, DirtyState::UpToDate);
-	fuzzer.add_requester_request(0, 0, 0, DirtyState::Dirty(DirtiedTick(5)));
-	fuzzer.add_requester_request(0, 0, 0, DirtyState::Dirty(DirtiedTick(10)));
-	fuzzer.add_fulfiller_cost(0, 0, Some(0.5));
-	fuzzer.add_fulfiller_cost(0, 0, Some(0.4));
-	fuzzer.add_fulfiller_cost(0, 0, Some(0.3));
-	fuzzer.add_fulfiller_cost(0, 0, Some(0.2));
-	fuzzer.add_expected_fulfiller_cost_request(0, 42, DirtyState::Dirty(DirtiedTick(10)));
-	fuzzer.add_expected_fulfiller_cost_request(0, 69, DirtyState::UpToDate);
-	fuzzer.add_expected_fulfiller_cost_request(0, 0, DirtyState::Dirty(DirtiedTick(5)));
-	fuzzer.add_expected_fulfiller_cost_request(0, 0, DirtyState::Dirty(DirtiedTick(10)));
-	fuzzer.add_expected_fulfiller_request(0, 0, 42, DirtyState::Dirty(DirtiedTick(10)));
-	fuzzer.add_expected_fulfiller_request(0, 0, 69, DirtyState::UpToDate);
-	fuzzer.add_expected_fulfiller_request(0, 0, 0, DirtyState::Dirty(DirtiedTick(5)));
-	fuzzer.add_expected_fulfiller_request(0, 0, 0, DirtyState::Dirty(DirtiedTick(10)));
-	fuzzer.run();
+	let mut test_case = TestCase::new(1, 1);
+	test_case.add_requester_request(0, 0, 42, DirtyState::Dirty(DirtiedTick(10)));
+	test_case.add_requester_request(0, 0, 42, DirtyState::Dirty(DirtiedTick(10)));
+	test_case.add_requester_request(0, 0, 69, DirtyState::UpToDate);
+	test_case.add_requester_request(0, 0, 0, DirtyState::Dirty(DirtiedTick(5)));
+	test_case.add_requester_request(0, 0, 0, DirtyState::Dirty(DirtiedTick(10)));
+	test_case.add_fulfiller_cost(0, 0, Some(0.5));
+	test_case.add_fulfiller_cost(0, 0, Some(0.4));
+	test_case.add_fulfiller_cost(0, 0, Some(0.3));
+	test_case.add_fulfiller_cost(0, 0, Some(0.2));
+	test_case.add_expected_fulfiller_cost_request(0, 42, DirtyState::Dirty(DirtiedTick(10)));
+	test_case.add_expected_fulfiller_cost_request(0, 69, DirtyState::UpToDate);
+	test_case.add_expected_fulfiller_cost_request(0, 0, DirtyState::Dirty(DirtiedTick(5)));
+	test_case.add_expected_fulfiller_cost_request(0, 0, DirtyState::Dirty(DirtiedTick(10)));
+	test_case.add_expected_fulfiller_request(0, 0, 42, DirtyState::Dirty(DirtiedTick(10)));
+	test_case.add_expected_fulfiller_request(0, 0, 69, DirtyState::UpToDate);
+	test_case.add_expected_fulfiller_request(0, 0, 0, DirtyState::Dirty(DirtiedTick(5)));
+	test_case.add_expected_fulfiller_request(0, 0, 0, DirtyState::Dirty(DirtiedTick(10)));
+	test_case.run();
 }
