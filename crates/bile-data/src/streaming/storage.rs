@@ -30,7 +30,6 @@ enum StreamState {
 }
 
 struct Stream {
-	param_id: ParamId,
 	allowed_tick: DirtyState,
 	fulfiller: Option<Entity>,
 	subscribers: SmallVec<[Subscriber; 2]>,
@@ -137,7 +136,7 @@ fn request<DT: DataType>(
 					let stream_id = storage.stream_ids.alloc();
 					storage.streams.insert(
 						stream_id,
-						Stream { param_id, allowed_tick, fulfiller: None, subscribers: default(), state: StreamState::Open },
+						Stream { allowed_tick, fulfiller: None, subscribers: default(), state: StreamState::Open },
 					);
 					stream_ids.push(stream_id);
 					cost_requests.push(fulfiller::RequestArgs { stream_id, param_id, params, allowed_tick });
