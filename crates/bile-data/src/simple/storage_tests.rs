@@ -5,12 +5,12 @@ use std::collections::{BTreeMap, HashMap};
 use bevy::prelude::*;
 
 use crate::{
+    ArenaId,
     BileDataPlugin,
     DataType,
     DirtiedTick,
     DirtyState,
     ParamId,
-    ParamIdAllocator,
     cancel_range::CancelRange,
     run_state_update,
     simple::{fulfiller_api, requester_api, requester_api::RequesterParamId, storage::BileAddSimpleStorage},
@@ -24,8 +24,8 @@ impl DataType for IntDT {
     type Diff = i32;
 }
 
-struct RequesterRequest { requester_index: usize, params: u32, allowed_tick: DirtyState }
-struct RequesterCancel { requester_index: usize, params: u32, range: CancelRange }
+struct RequesterRequest { requester_index: usize, param_id: RequesterParamId, params: u32, allowed_tick: DirtyState }
+struct RequesterCancel { requester_index: usize, param_id: RequesterParamId, range: CancelRange }
 struct FulfillerCost { fulfiller_index: usize, cost: Option<f32> }
 struct FulfillerPassData { fulfiller_index: usize, params: u32, dirty_state: DirtyState, data: u32 }
 struct FulfillerDirty { fulfiller_index: usize, params: u32, diff: Option<i32> }
@@ -38,11 +38,11 @@ struct FulfillerRequest { fulfiller_index: usize, params: u32, allowed_tick: Dir
 #[derive(Debug, PartialEq)]
 struct FulfillerCancel { fulfiller_index: usize, params: u32, range: CancelRange }
 #[derive(Debug, PartialEq)]
-struct RequesterPassData { requester_index: usize, params: u32, dirty_state: DirtyState, data: u32 }
+struct RequesterPassData { requester_index: usize, param_id: RequesterParamId, dirty_state: DirtyState, data: u32 }
 #[derive(Debug, PartialEq)]
-struct RequesterDirty { requester_index: usize, params: u32, diff: Option<i32> }
+struct RequesterDirty { requester_index: usize, param_id: RequesterParamId, diff: Option<i32> }
 #[derive(Debug, PartialEq)]
-struct RequesterFail { requester_index: usize, params: u32, oldest: Option<DirtiedTick> }
+struct RequesterFail { requester_index: usize, param_id: RequesterParamId, oldest: Option<DirtiedTick> }
 
 #[derive(Resource)]
 struct TestCase {
@@ -67,7 +67,6 @@ struct TestState {
 	tick: u32,
 	requesters: Vec<Entity>,
 	fulfillers: Vec<Entity>,
-	requester_param_ids: Vec<ParamIdAllocator<u32>>,
 	storage_param_ids: HashMap<u32, ParamId>,
 	storage_params_by_id: HashMap<ParamId, u32>,
 }
@@ -97,16 +96,14 @@ fn push_inputs(
 	let state = &mut *state;
 	let tick = state.tick;
 	for requester_request in test_case.requester_requests.remove(&tick).unwrap_or_default() {
-		let param_id = RequesterParamId(state.requester_param_ids[requester_request.requester_index].allocate_owned(requester_request.params).0);
 		requester_requests.get_mut(state.requesters[requester_request.requester_index]).unwrap().push(requester_api::RequestArgs {
-			param_id,
+			param_id: requester_request.param_id,
 			params: requester_request.params,
 			allowed_tick: requester_request.allowed_tick,
 		});
 	}
 	for requester_cancel in test_case.requester_cancels.remove(&tick).unwrap_or_default() {
-		let param_id = RequesterParamId(state.requester_param_ids[requester_cancel.requester_index].id(&requester_cancel.params).expect("unknown requester params"));
-		requester_cancels.get_mut(state.requesters[requester_cancel.requester_index]).unwrap().push(requester_api::CancelArgs { param_id, range: requester_cancel.range });
+		requester_cancels.get_mut(state.requesters[requester_cancel.requester_index]).unwrap().push(requester_api::CancelArgs { param_id: requester_cancel.param_id, range: requester_cancel.range });
 	}
 	for fulfiller_pass in test_case.fulfiller_passes.remove(&tick).unwrap_or_default() {
 		let param_id = state.storage_param_ids[&fulfiller_pass.params];
@@ -177,15 +174,14 @@ fn check_outputs(
 	let mut expected_requester_dirties = test_case.expected_requester_dirties.remove(&tick).unwrap_or_default();
 	let mut expected_requester_failures = test_case.expected_requester_failures.remove(&tick).unwrap_or_default();
 	for (requester_index, &requester) in state.requesters.iter().enumerate() {
-		let param_ids = &state.requester_param_ids[requester_index];
 		for passed in requester_passed.get_mut(requester).unwrap().drain(..) {
-			check_item(tick, "requester_passes", &mut expected_requester_passes, RequesterPassData { requester_index, params: *param_ids.get(passed.param_id.0).unwrap(), dirty_state: passed.dirty_state, data: passed.data });
+			check_item(tick, "requester_passes", &mut expected_requester_passes, RequesterPassData { requester_index, param_id: passed.param_id, dirty_state: passed.dirty_state, data: passed.data });
 		}
 		for dirtied in requester_dirtied.get_mut(requester).unwrap().drain(..) {
-			check_item(tick, "requester_dirties", &mut expected_requester_dirties, RequesterDirty { requester_index, params: *param_ids.get(dirtied.param_id.0).unwrap(), diff: dirtied.diff });
+			check_item(tick, "requester_dirties", &mut expected_requester_dirties, RequesterDirty { requester_index, param_id: dirtied.param_id, diff: dirtied.diff });
 		}
 		for failed in requester_failed.get_mut(requester).unwrap().drain(..) {
-			check_item(tick, "requester_failures", &mut expected_requester_failures, RequesterFail { requester_index, params: *param_ids.get(failed.param_id.0).unwrap(), oldest: failed.oldest });
+			check_item(tick, "requester_failures", &mut expected_requester_failures, RequesterFail { requester_index, param_id: failed.param_id, oldest: failed.oldest });
 		}
 	}
 	check_empty(tick, "requester_passes", &expected_requester_passes);
@@ -215,11 +211,11 @@ impl TestCase {
 		}
 	}
 
-	fn add_requester_request(&mut self, tick: u32, requester_index: usize, params: u32, allowed_tick: DirtyState) {
-		self.requester_requests.entry(tick).or_default().push(RequesterRequest { requester_index, params, allowed_tick });
+	fn add_requester_request(&mut self, tick: u32, requester_index: usize, param_id: RequesterParamId, params: u32, allowed_tick: DirtyState) {
+		self.requester_requests.entry(tick).or_default().push(RequesterRequest { requester_index, param_id, params, allowed_tick });
 	}
-	fn add_requester_cancel(&mut self, tick: u32, requester_index: usize, params: u32, range: CancelRange) {
-		self.requester_cancels.entry(tick).or_default().push(RequesterCancel { requester_index, params, range });
+	fn add_requester_cancel(&mut self, tick: u32, requester_index: usize, param_id: RequesterParamId, range: CancelRange) {
+		self.requester_cancels.entry(tick).or_default().push(RequesterCancel { requester_index, param_id, range });
 	}
 	fn add_fulfiller_cost(&mut self, tick: u32, fulfiller_index: usize, cost: Option<f32>) {
 		self.fulfiller_costs.entry(tick).or_default().push(FulfillerCost { fulfiller_index, cost });
@@ -243,14 +239,14 @@ impl TestCase {
 	fn add_expected_fulfiller_cancel(&mut self, tick: u32, fulfiller_index: usize, params: u32, range: CancelRange) {
 		self.expected_fulfiller_cancels.entry(tick).or_default().push(FulfillerCancel { fulfiller_index, params, range });
 	}
-	fn add_expected_requester_pass_data(&mut self, tick: u32, requester_index: usize, params: u32, dirty_state: DirtyState, data: u32) {
-		self.expected_requester_passes.entry(tick).or_default().push(RequesterPassData { requester_index, params, dirty_state, data });
+	fn add_expected_requester_pass_data(&mut self, tick: u32, requester_index: usize, param_id: RequesterParamId, dirty_state: DirtyState, data: u32) {
+		self.expected_requester_passes.entry(tick).or_default().push(RequesterPassData { requester_index, param_id, dirty_state, data });
 	}
-	fn add_expected_requester_dirty(&mut self, tick: u32, requester_index: usize, params: u32, diff: Option<i32>) {
-		self.expected_requester_dirties.entry(tick).or_default().push(RequesterDirty { requester_index, params, diff });
+	fn add_expected_requester_dirty(&mut self, tick: u32, requester_index: usize, param_id: RequesterParamId, diff: Option<i32>) {
+		self.expected_requester_dirties.entry(tick).or_default().push(RequesterDirty { requester_index, param_id, diff });
 	}
-	fn add_expected_requester_fail(&mut self, tick: u32, requester_index: usize, params: u32, oldest: Option<DirtiedTick>) {
-		self.expected_requester_failures.entry(tick).or_default().push(RequesterFail { requester_index, params, oldest });
+	fn add_expected_requester_fail(&mut self, tick: u32, requester_index: usize, param_id: RequesterParamId, oldest: Option<DirtiedTick>) {
+		self.expected_requester_failures.entry(tick).or_default().push(RequesterFail { requester_index, param_id, oldest });
 	}
 
 	fn run(self) {
@@ -300,13 +296,11 @@ impl TestCase {
 			)).id())
 			.collect();
 
-		let requester_param_ids = (0..self.requester_count).map(|_| default()).collect();
 		app.insert_resource(self);
 		app.insert_resource(TestState {
 			tick: 0,
 			requesters,
 			fulfillers,
-			requester_param_ids,
 			storage_param_ids: HashMap::new(),
 			storage_params_by_id: HashMap::new(),
 		});
@@ -322,12 +316,15 @@ impl TestCase {
 
 #[test]
 fn request_spam() {
+	let param_id_42 = RequesterParamId(ParamId::from_parts(0, 1));
+	let param_id_69 = RequesterParamId(ParamId::from_parts(1, 1));
+	let param_id_0 = RequesterParamId(ParamId::from_parts(2, 1));
 	let mut test_case = TestCase::new(1, 1);
-	test_case.add_requester_request(0, 0, 42, DirtyState::Dirty(DirtiedTick(10)));
-	test_case.add_requester_request(0, 0, 42, DirtyState::Dirty(DirtiedTick(10)));
-	test_case.add_requester_request(0, 0, 69, DirtyState::UpToDate);
-	test_case.add_requester_request(0, 0, 0, DirtyState::Dirty(DirtiedTick(5)));
-	test_case.add_requester_request(0, 0, 0, DirtyState::Dirty(DirtiedTick(10)));
+	test_case.add_requester_request(0, 0, param_id_42, 42, DirtyState::Dirty(DirtiedTick(10)));
+	test_case.add_requester_request(0, 0, param_id_42, 42, DirtyState::Dirty(DirtiedTick(10)));
+	test_case.add_requester_request(0, 0, param_id_69, 69, DirtyState::UpToDate);
+	test_case.add_requester_request(0, 0, param_id_0, 0, DirtyState::Dirty(DirtiedTick(5)));
+	test_case.add_requester_request(0, 0, param_id_0, 0, DirtyState::Dirty(DirtiedTick(10)));
 	test_case.add_fulfiller_cost(0, 0, Some(0.5));
 	test_case.add_fulfiller_cost(0, 0, Some(0.4));
 	test_case.add_fulfiller_cost(0, 0, Some(0.3));
