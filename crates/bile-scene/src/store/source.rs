@@ -322,7 +322,7 @@ impl SceneStore {
 		mut allocator: ResMut<crate::SceneNodeAllocator>,
 	) {
 		for (mut source, mut changes, mut output) in sources {
-			let mut by_tick: rustc_hash::FxHashMap<bile_data::setup::DirtiedTick, Vec<SceneNodeId>> = default();
+			let mut by_tick: rustc_hash::FxHashMap<bile_data::DirtiedTick, Vec<SceneNodeId>> = default();
 			for (id, tick) in changes.entries.drain(..) {
 				by_tick.entry(tick).or_default().push(id);
 			}

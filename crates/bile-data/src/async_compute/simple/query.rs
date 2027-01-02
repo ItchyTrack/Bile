@@ -6,7 +6,7 @@ use small_map::FxSmallMap;
 use smallvec::SmallVec;
 
 use super::super::query_source::{CompletedBatch, QuerySource, record_dirtied, release_hold_id};
-use crate::{DataType, DirtyState, ParamId, ParamIdAllocator, id::IdMap, setup::DirtiedTick, simple::requester_api as simple_api};
+use crate::{DataType, DirtyState, ParamId, ParamIdAllocator, id::IdMap, DirtiedTick, simple::requester_api as simple_api};
 
 /// Queries a `bile_data::simple` [`DataType`].
 pub struct Simple<DT: DataType>(PhantomData<fn() -> DT>);

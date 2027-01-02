@@ -6,7 +6,7 @@
 
 use std::marker::PhantomData;
 
-use crate::{DataType, setup::DirtiedTick};
+use crate::{DataType, DirtiedTick};
 use bevy::prelude::*;
 
 /// Single marker set for systems that take ownership of `DT` before dirty propagation.

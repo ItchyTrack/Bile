@@ -1,6 +1,6 @@
 use smallvec::SmallVec;
 
-use crate::{DirtyState, setup::DirtiedTick};
+use crate::{DirtyState, DirtiedTick};
 
 /// Open interval `(oldest, latest)` of [`DirtyState`] values to cancel.
 ///

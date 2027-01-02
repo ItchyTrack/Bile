@@ -2,10 +2,10 @@ use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::*;
 use bile_data::{
+	DirtiedTick,
 	DirtyState,
 	IdMap,
 	ParamId,
-	setup::DirtiedTick,
 	simple::{fulfiller_api as simple_api, ownership::Take, requester_api as simple_req},
 	streaming::{
 		fulfiller_api::{self as streaming_api, StreamId},

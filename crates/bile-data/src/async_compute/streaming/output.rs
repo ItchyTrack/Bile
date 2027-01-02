@@ -21,13 +21,13 @@ use super::super::{
 use crate::{
 	BileDataSet,
 	DataType,
+	DirtiedTick,
 	DirtyState,
 	ParamId,
 	PropagateDirtySchedule,
 	async_compute::{Propagate, SlotActivity},
 	cancel_range::CancelRange,
 	id::{EntryId, IdAllocator, IdMap},
-	setup::DirtiedTick,
 	streaming::fulfiller_api as streaming_api,
 };
 

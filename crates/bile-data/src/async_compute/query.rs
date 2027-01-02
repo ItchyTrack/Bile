@@ -19,7 +19,7 @@ use smallvec::SmallVec;
 use variadics_please::all_tuples_enumerated;
 
 use super::query_source::{CompletedBatch, QuerySource, SingleDepTracker};
-use crate::{DirtyState, ParamId, id::IdMap, setup::DirtiedTick};
+use crate::{DirtyState, ParamId, id::IdMap, DirtiedTick};
 
 // ============================ QueryBatch (for Before<B>) ============================
 

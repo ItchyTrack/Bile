@@ -1,5 +1,5 @@
 //! Diff appliers bid alongside full-data fulfillers. Only the winner gets a copy of the base data.
-use crate::{DataType, DirtyState, ParamId, bile_column, bile_resource_column, setup::DirtiedTick};
+use crate::{DataType, DirtyState, ParamId, bile_column, bile_resource_column, DirtiedTick};
 use bevy::prelude::*;
 use smallvec::SmallVec;
 

@@ -6,6 +6,7 @@ use smallvec::SmallVec;
 use super::{fulfiller_api as fulfiller, requester_api as requester};
 use crate::{
 	DataType,
+	DirtiedTick,
 	DirtyState,
 	IdAllocator,
 	IdMap,
@@ -13,7 +14,6 @@ use crate::{
 	ParamIdAllocator,
 	PropagateDirtySchedule,
 	cancel_range::for_each_unheld_range,
-	setup::DirtiedTick,
 };
 
 struct Subscriber {

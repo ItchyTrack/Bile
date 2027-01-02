@@ -8,13 +8,13 @@ use smallvec::SmallVec;
 use super::super::query_source::{CompletedBatch, QuerySource, record_dirtied};
 use crate::{
 	DataType,
+	DirtiedTick,
 	DirtyState,
 	IdAllocator,
 	ParamId,
 	ParamIdAllocator,
 	cancel_range::{CancelRange, unheld_range_around},
 	id::IdMap,
-	setup::DirtiedTick,
 	streaming::requester_api as streaming_api,
 };
 

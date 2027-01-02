@@ -1,10 +1,10 @@
 use crate::{
 	ArenaId,
+	DirtiedTick,
 	DirtyState,
 	ParamId,
 	cancel_range::{CancelRange, unheld_range_around},
 	id::IdMap,
-	setup::DirtiedTick,
 };
 use bevy::{
 	ecs::{

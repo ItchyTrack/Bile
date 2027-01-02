@@ -118,7 +118,7 @@ pub(super) fn restart_stale_ground(source: Single<(&mut ScenerySource, &mut simp
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use bile_data::setup::DirtiedTick;
+	use bile_data::DirtiedTick;
 	use bile_math::NonZeroRegion;
 
 	#[test]

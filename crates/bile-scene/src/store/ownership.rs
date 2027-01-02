@@ -1,9 +1,9 @@
 use bevy::prelude::*;
 use bile_data::{
+	DirtiedTick,
 	DirtyState,
 	ParamId,
 	StateTick,
-	setup::DirtiedTick,
 	simple::ownership::Take,
 };
 use rustc_hash::FxHashSet;

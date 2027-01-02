@@ -32,6 +32,7 @@ pub use setup::{
 	DataType,
 	DirtyNotifier,
 	DirtyState,
+	DirtiedTick,
 	DirtyWork,
 	Notifier,
 	PrePropagateDirtySchedule,
