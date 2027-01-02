@@ -1,3 +1,5 @@
+//! Human written unit tests. Stay away AI!
+
 use bevy::prelude::*;
 
 use crate::{
@@ -31,8 +33,6 @@ fn nothing() {
 fn request() {
     let mut app = App::new();
     app.add_plugins(BileDataPlugin);
-    app.add_plugins(requester_api::RequesterApiPlugin::<IntDT>::default());
-    app.add_plugins(fulfiller_api::FulfillerApiPlugin::<IntDT>::default());
     app.add_simple_storage::<IntDT>();
     let mut requester_param_id_allocator = ParamIdAllocator::default();
     let requester_param_id = RequesterParamId(requester_param_id_allocator.allocate_owned(42).0);
@@ -56,8 +56,8 @@ fn request() {
     );
     app.add_systems(
         Update,
-        (move |costs: Query<&fulfiller_api::Requests<IntDT>>| {
-            let requests = costs.get(fulfiller_entity).unwrap();
+        (move |requests: Query<&fulfiller_api::Requests<IntDT>>| {
+            let requests = requests.get(fulfiller_entity).unwrap();
             assert_eq!(requests.len(), 1);
             let request = requests.first().unwrap();
             assert_eq!(request.params, 42);
