@@ -71,18 +71,6 @@ struct TestState {
 	storage_params_by_id: HashMap<ParamId, u32>,
 }
 
-fn check_item<T: std::fmt::Debug + PartialEq>(tick: u32, queue: &str, expected: &mut Vec<T>, item: T) {
-	if let Some(index) = expected.iter().position(|candidate| candidate == &item) {
-		expected.swap_remove(index);
-	} else {
-		panic!("tick {tick} unexpected {queue}: {item:?}");
-	}
-}
-
-fn check_empty<T: std::fmt::Debug>(tick: u32, queue: &str, expected: &[T]) {
-	assert!(expected.is_empty(), "tick {tick} missing {queue}: {expected:?}");
-}
-
 fn push_inputs(
 	mut test_case: ResMut<TestCase>,
 	mut state: ResMut<TestState>,
@@ -136,9 +124,11 @@ fn handle_costs(
 	for cost_request in cost_requests.iter() {
 		state.storage_param_ids.insert(cost_request.params, cost_request.param_id);
 		state.storage_params_by_id.insert(cost_request.param_id, cost_request.params);
-		check_item(tick, "fulfiller_cost_requests", &mut expected, FulfillerCostRequest { params: cost_request.params, allowed_tick: cost_request.allowed_tick });
+		let item = FulfillerCostRequest { params: cost_request.params, allowed_tick: cost_request.allowed_tick };
+		let index = expected.iter().position(|candidate| candidate == &item).expect("unexpected fulfiller_cost_requests");
+		expected.swap_remove(index);
 	}
-	check_empty(tick, "fulfiller_cost_requests", &expected);
+	assert!(expected.is_empty(), "tick {tick} missing fulfiller_cost_requests: {expected:?}");
 	for fulfiller_cost in test_case.fulfiller_costs.remove(&tick).unwrap_or_default() {
 		costs.get_mut(state.fulfillers[fulfiller_cost.fulfiller_index]).unwrap().push(fulfiller_cost.cost);
 	}
@@ -161,32 +151,42 @@ fn check_outputs(
 	let mut expected_fulfiller_cancels = test_case.expected_fulfiller_cancels.remove(&tick).unwrap_or_default();
 	for (fulfiller_index, &fulfiller) in state.fulfillers.iter().enumerate() {
 		for request in fulfiller_requests.get_mut(fulfiller).unwrap().drain(..) {
-			check_item(tick, "fulfiller_requests", &mut expected_fulfiller_requests, FulfillerRequest { fulfiller_index, params: request.params, allowed_tick: request.allowed_tick });
+			let item = FulfillerRequest { fulfiller_index, params: request.params, allowed_tick: request.allowed_tick };
+			let index = expected_fulfiller_requests.iter().position(|candidate| candidate == &item).expect("unexpected fulfiller_requests");
+			expected_fulfiller_requests.swap_remove(index);
 		}
 		for cancel in fulfiller_cancels.get_mut(fulfiller).unwrap().drain(..) {
-			check_item(tick, "fulfiller_cancels", &mut expected_fulfiller_cancels, FulfillerCancel { fulfiller_index, params: state.storage_params_by_id[&cancel.param_id], range: cancel.range });
+			let item = FulfillerCancel { fulfiller_index, params: state.storage_params_by_id[&cancel.param_id], range: cancel.range };
+			let index = expected_fulfiller_cancels.iter().position(|candidate| candidate == &item).expect("unexpected fulfiller_cancels");
+			expected_fulfiller_cancels.swap_remove(index);
 		}
 	}
-	check_empty(tick, "fulfiller_requests", &expected_fulfiller_requests);
-	check_empty(tick, "fulfiller_cancels", &expected_fulfiller_cancels);
+	assert!(expected_fulfiller_requests.is_empty(), "tick {tick} missing fulfiller_requests: {expected_fulfiller_requests:?}");
+	assert!(expected_fulfiller_cancels.is_empty(), "tick {tick} missing fulfiller_cancels: {expected_fulfiller_cancels:?}");
 
 	let mut expected_requester_passes = test_case.expected_requester_passes.remove(&tick).unwrap_or_default();
 	let mut expected_requester_dirties = test_case.expected_requester_dirties.remove(&tick).unwrap_or_default();
 	let mut expected_requester_failures = test_case.expected_requester_failures.remove(&tick).unwrap_or_default();
 	for (requester_index, &requester) in state.requesters.iter().enumerate() {
 		for passed in requester_passed.get_mut(requester).unwrap().drain(..) {
-			check_item(tick, "requester_passes", &mut expected_requester_passes, RequesterPassData { requester_index, param_id: passed.param_id, dirty_state: passed.dirty_state, data: passed.data });
+			let item = RequesterPassData { requester_index, param_id: passed.param_id, dirty_state: passed.dirty_state, data: passed.data };
+			let index = expected_requester_passes.iter().position(|candidate| candidate == &item).expect("unexpected requester_passes");
+			expected_requester_passes.swap_remove(index);
 		}
 		for dirtied in requester_dirtied.get_mut(requester).unwrap().drain(..) {
-			check_item(tick, "requester_dirties", &mut expected_requester_dirties, RequesterDirty { requester_index, param_id: dirtied.param_id, diff: dirtied.diff });
+			let item = RequesterDirty { requester_index, param_id: dirtied.param_id, diff: dirtied.diff };
+			let index = expected_requester_dirties.iter().position(|candidate| candidate == &item).expect("unexpected requester_dirties");
+			expected_requester_dirties.swap_remove(index);
 		}
 		for failed in requester_failed.get_mut(requester).unwrap().drain(..) {
-			check_item(tick, "requester_failures", &mut expected_requester_failures, RequesterFail { requester_index, param_id: failed.param_id, oldest: failed.oldest });
+			let item = RequesterFail { requester_index, param_id: failed.param_id, oldest: failed.oldest };
+			let index = expected_requester_failures.iter().position(|candidate| candidate == &item).expect("unexpected requester_failures");
+			expected_requester_failures.swap_remove(index);
 		}
 	}
-	check_empty(tick, "requester_passes", &expected_requester_passes);
-	check_empty(tick, "requester_dirties", &expected_requester_dirties);
-	check_empty(tick, "requester_failures", &expected_requester_failures);
+	assert!(expected_requester_passes.is_empty(), "tick {tick} missing requester_passes: {expected_requester_passes:?}");
+	assert!(expected_requester_dirties.is_empty(), "tick {tick} missing requester_dirties: {expected_requester_dirties:?}");
+	assert!(expected_requester_failures.is_empty(), "tick {tick} missing requester_failures: {expected_requester_failures:?}");
 
 	state.tick += 1;
 }
