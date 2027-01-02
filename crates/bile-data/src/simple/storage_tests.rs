@@ -1,6 +1,6 @@
 //! Human written unit tests. Stay away AI!
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bevy::prelude::*;
 
@@ -11,6 +11,7 @@ use crate::{
     DirtiedTick,
     DirtyState,
     ParamId,
+    PropagateDirtySchedule,
     cancel_range::CancelRange,
     run_state_update,
     simple::{fulfiller_api, requester_api, requester_api::RequesterParamId, storage::BileAddSimpleStorage},
@@ -130,13 +131,29 @@ fn handle_costs(
 	}
 }
 
+fn check_dirtied(
+	mut test_case: ResMut<TestCase>,
+	state: Res<TestState>,
+	mut requester_dirtied: Query<&mut requester_api::Dirtied<IntDT>>,
+) {
+	let tick = state.tick;
+	let mut expected_requester_dirties = test_case.expected_requester_dirties.get_mut(&tick);
+	for (requester_index, &requester) in state.requesters.iter().enumerate() {
+		for dirtied in requester_dirtied.get_mut(requester).unwrap().drain(..) {
+			let item = RequesterDirty { requester_index, param_id: dirtied.param_id, diff: dirtied.diff };
+			let expected = expected_requester_dirties.as_mut().expect("unexpected requester_dirties");
+			let index = expected.iter().position(|candidate| candidate == &item).expect("unexpected requester_dirties");
+			expected.swap_remove(index);
+		}
+	}
+}
+
 fn check_outputs(
 	mut test_case: ResMut<TestCase>,
 	mut state: ResMut<TestState>,
 	mut fulfiller_requests: Query<&mut fulfiller_api::Requests<IntDT>>,
 	mut fulfiller_cancels: Query<&mut fulfiller_api::Cancels<IntDT>>,
 	mut requester_passed: Query<&mut requester_api::Passed<IntDT>>,
-	mut requester_dirtied: Query<&mut requester_api::Dirtied<IntDT>>,
 	mut requester_failed: Query<&mut requester_api::Failed<IntDT>>,
 ) {
 	let tick = state.tick;
@@ -159,18 +176,13 @@ fn check_outputs(
 	assert!(expected_fulfiller_cancels.is_empty(), "tick {tick} missing fulfiller_cancels: {expected_fulfiller_cancels:?}");
 
 	let mut expected_requester_passes = test_case.expected_requester_passes.remove(&tick).unwrap_or_default();
-	let mut expected_requester_dirties = test_case.expected_requester_dirties.remove(&tick).unwrap_or_default();
+	let expected_requester_dirties = test_case.expected_requester_dirties.remove(&tick).unwrap_or_default();
 	let mut expected_requester_failures = test_case.expected_requester_failures.remove(&tick).unwrap_or_default();
 	for (requester_index, &requester) in state.requesters.iter().enumerate() {
 		for passed in requester_passed.get_mut(requester).unwrap().drain(..) {
 			let item = RequesterPassData { requester_index, param_id: passed.param_id, dirty_state: passed.dirty_state, data: passed.data };
 			let index = expected_requester_passes.iter().position(|candidate| candidate == &item).expect("unexpected requester_passes");
 			expected_requester_passes.swap_remove(index);
-		}
-		for dirtied in requester_dirtied.get_mut(requester).unwrap().drain(..) {
-			let item = RequesterDirty { requester_index, param_id: dirtied.param_id, diff: dirtied.diff };
-			let index = expected_requester_dirties.iter().position(|candidate| candidate == &item).expect("unexpected requester_dirties");
-			expected_requester_dirties.swap_remove(index);
 		}
 		for failed in requester_failed.get_mut(requester).unwrap().drain(..) {
 			let item = RequesterFail { requester_index, param_id: failed.param_id, oldest: failed.oldest };
@@ -288,6 +300,7 @@ impl TestCase {
 			storage_param_ids: HashMap::new(),
 			storage_params_by_id: HashMap::new(),
 		});
+		app.add_systems(PropagateDirtySchedule, check_dirtied.in_set(requester_api::DataSet::<IntDT>::PropagateDirty));
 		app.add_systems(Update, push_inputs.before(run_state_update));
 		app.add_systems(Update, handle_costs.in_set(fulfiller_api::DataSet::<IntDT>::RequestCosts));
 		app.add_systems(Last, check_outputs);
@@ -322,4 +335,282 @@ fn request_spam() {
 	test_case.add_expected_fulfiller_request(0, 0, 0, DirtyState::Dirty(DirtiedTick(5)));
 	test_case.add_expected_fulfiller_request(0, 0, 0, DirtyState::Dirty(DirtiedTick(10)));
 	test_case.run();
+}
+
+#[test]
+fn fuzzer() {
+	const REQUESTER_COUNT: usize = 10;
+	const FULFILLER_COUNT: usize = 10;
+	const PARAM_COUNT: u32 = 10;
+	const NUM_TICKS: u32 = 100;
+
+	let req_param_id = |r: usize, p: u32| RequesterParamId(ParamId::from_parts((p + r as u32) % PARAM_COUNT, 1));
+
+	for seed in 1u64..=20 {
+		let mut rng = seed;
+		let mut next_u64 = || {
+			rng ^= rng << 13;
+			rng ^= rng >> 7;
+			rng ^= rng << 17;
+			rng
+		};
+		let mut test_case = TestCase::new(REQUESTER_COUNT, FULFILLER_COUNT);
+		let mut cached: HashMap<u32, (DirtyState, u32, usize)> = HashMap::new();
+		let mut waiting: HashMap<(usize, u32), HashSet<DirtyState>> = HashMap::new();
+		let mut used: HashMap<(usize, u32), HashSet<DirtyState>> = HashMap::new();
+		let mut in_flight: HashMap<(usize, u32), HashSet<DirtyState>> = HashMap::new();
+		let mut attached: HashMap<u32, HashSet<usize>> = HashMap::new();
+		let mut data_counter: u32 = 1;
+
+		for tick in 0..NUM_TICKS {
+			let tick_u64 = tick as u64;
+			let dirtied_tick = DirtiedTick(tick_u64);
+			let random_state = |next_u64: &mut dyn FnMut() -> u64| -> DirtyState {
+				if next_u64() % 3 == 0 {
+					DirtyState::UpToDate
+				} else {
+					DirtyState::Dirty(DirtiedTick(next_u64() % (tick_u64 + 2)))
+				}
+			};
+			let requester_has_holds = |waiting: &HashMap<(usize, u32), HashSet<DirtyState>>, used: &HashMap<(usize, u32), HashSet<DirtyState>>, r: usize, p: u32| -> bool {
+				waiting.get(&(r, p)).is_some_and(|s| !s.is_empty()) || used.get(&(r, p)).is_some_and(|s| !s.is_empty())
+			};
+
+			// Phase 1: FulfillerDirty and FulfillerFail (at most 1 of each per params per tick).
+			for params in 0..PARAM_COUNT {
+				if next_u64() % 5 == 0 && (0..REQUESTER_COUNT).any(|r| requester_has_holds(&waiting, &used, r, params)) {
+					let fulfiller_index = (next_u64() as usize) % FULFILLER_COUNT;
+					let diff = if next_u64() % 2 == 0 { Some((next_u64() % 100) as i32) } else { None };
+					test_case.add_fulfiller_dirty(tick, fulfiller_index, params, diff);
+					if let Some(entry) = cached.get_mut(&params) {
+						entry.0 = entry.0.min(DirtyState::Dirty(dirtied_tick));
+					}
+					for r in 0..REQUESTER_COUNT {
+						if requester_has_holds(&waiting, &used, r, params) {
+							test_case.add_expected_requester_dirty(tick, r, req_param_id(r, params), diff);
+						}
+					}
+				}
+				if next_u64() % 6 == 0 {
+					let active_fulfillers: Vec<usize> = (0..FULFILLER_COUNT)
+						.filter(|&f| in_flight.get(&(f, params)).is_some_and(|s| !s.is_empty()))
+						.collect();
+					if !active_fulfillers.is_empty() {
+						let fulfiller_index = active_fulfillers[(next_u64() as usize) % active_fulfillers.len()];
+						let oldest = if next_u64() % 3 == 0 { None } else { Some(DirtiedTick(next_u64() % (tick_u64 + 2))) };
+						test_case.add_fulfiller_fail(tick, fulfiller_index, params, oldest);
+
+						if let Some(ticks) = in_flight.get_mut(&(fulfiller_index, params)) {
+							ticks.retain(|&w| !oldest.is_none_or(|o| w > o));
+							if ticks.is_empty() {
+								if let Some(set) = attached.get_mut(&params) {
+									set.remove(&fulfiller_index);
+								}
+							}
+						}
+						if let Some(entry) = cached.get_mut(&params) && entry.2 == fulfiller_index {
+							entry.0 = entry.0.min(DirtyState::Dirty(dirtied_tick));
+							for r in 0..REQUESTER_COUNT {
+								if requester_has_holds(&waiting, &used, r, params) {
+									test_case.add_expected_requester_dirty(tick, r, req_param_id(r, params), None);
+								}
+							}
+						}
+						for r in 0..REQUESTER_COUNT {
+							let Some(req_waiting) = waiting.get_mut(&(r, params)) else { continue };
+							let failed: Vec<DirtyState> = req_waiting
+								.iter()
+								.copied()
+								.filter(|&w| {
+									oldest.is_none_or(|o| w > o)
+										&& !(0..FULFILLER_COUNT).any(|f| in_flight.get(&(f, params)).is_some_and(|s| s.contains(&w)))
+								})
+								.collect();
+							if let Some(&first_failed) = failed.iter().min() {
+								for w in failed {
+									req_waiting.remove(&w);
+								}
+								let max_kept_below = req_waiting
+									.iter()
+									.filter_map(|&w| match w {
+										DirtyState::Dirty(t) if w < first_failed => Some(t),
+										_ => None,
+									})
+									.max();
+								test_case.add_expected_requester_fail(tick, r, req_param_id(r, params), oldest.max(max_kept_below));
+							}
+						}
+					}
+				}
+			}
+
+			// Decide FulfillerPassData from prior-tick in-flight work (applied in Phase 5 after cancels/requests/dispatch).
+			let mut tick_passes: Vec<(usize, u32, DirtyState, u32)> = Vec::new();
+			for params in 0..PARAM_COUNT {
+				if next_u64() % 3 == 0 {
+					let active_fulfillers: Vec<usize> = (0..FULFILLER_COUNT)
+						.filter(|&f| in_flight.get(&(f, params)).is_some_and(|s| !s.is_empty()))
+						.collect();
+					if !active_fulfillers.is_empty() {
+						let fulfiller_index = active_fulfillers[(next_u64() as usize) % active_fulfillers.len()];
+						let dirty_state = random_state(&mut next_u64);
+						let data = data_counter;
+						data_counter += 1;
+						test_case.add_fulfiller_pass_data(tick, fulfiller_index, params, dirty_state, data);
+						tick_passes.push((fulfiller_index, params, dirty_state, data));
+					}
+				}
+			}
+
+			// Phase 2: RequesterCancel (at most 1 per (requester, params) per tick).
+			for r in 0..REQUESTER_COUNT {
+				for params in 0..PARAM_COUNT {
+					if next_u64() % 5 == 0 && requester_has_holds(&waiting, &used, r, params) {
+						let range = match next_u64() % 3 {
+							0 => CancelRange::ALL,
+							1 => CancelRange::after(Some(DirtiedTick(next_u64() % (tick_u64 + 2)))),
+							_ => CancelRange {
+								oldest: if next_u64() % 2 == 0 { None } else { Some(DirtiedTick(next_u64() % (tick_u64 + 2))) },
+								latest: if next_u64() % 2 == 0 { None } else { Some(DirtyState::Dirty(DirtiedTick(next_u64() % (tick_u64 + 3)))) },
+							},
+						};
+						test_case.add_requester_cancel(tick, r, req_param_id(r, params), range);
+						if let Some(req_waiting) = waiting.get_mut(&(r, params)) {
+							req_waiting.retain(|&w| !range.contains(w));
+						}
+						if let Some(req_used) = used.get_mut(&(r, params)) {
+							req_used.retain(|&u| !range.contains(u));
+						}
+						if !(0..REQUESTER_COUNT).any(|other| requester_has_holds(&waiting, &used, other, params)) {
+							if let Some(set) = attached.remove(&params) {
+								for f in set {
+									test_case.add_expected_fulfiller_cancel(tick, f, params, CancelRange::ALL);
+								}
+							}
+							for f in 0..FULFILLER_COUNT {
+								in_flight.remove(&(f, params));
+							}
+							cached.remove(&params);
+							tick_passes.retain(|&(_, p, _, _)| p != params);
+						} else {
+							for f in 0..FULFILLER_COUNT {
+								let keep = cached.get(&params).filter(|c| c.2 == f).map(|c| c.0).filter(|&k| range.contains(k));
+								let Some(ticks) = in_flight.get_mut(&(f, params)) else { continue };
+								let mut sorted: Vec<DirtyState> = ticks.iter().copied().filter(|&t| range.contains(t)).collect();
+								if let Some(k) = keep && !sorted.contains(&k) {
+									sorted.push(k);
+								}
+								sorted.sort_unstable();
+								let mut cur_oldest = range.oldest;
+								let mut has_cancelled = false;
+								for t in sorted {
+									let is_keep = keep == Some(t);
+									let still_waited = (0..REQUESTER_COUNT).any(|other| waiting.get(&(other, params)).is_some_and(|s| s.contains(&t)));
+									if !is_keep && !still_waited {
+										ticks.remove(&t);
+										has_cancelled = true;
+									} else {
+										if has_cancelled {
+											test_case.add_expected_fulfiller_cancel(tick, f, params, CancelRange { oldest: cur_oldest, latest: Some(t) });
+											has_cancelled = false;
+										}
+										if let DirtyState::Dirty(d) = t {
+											cur_oldest = Some(d);
+										}
+									}
+								}
+								if has_cancelled {
+									test_case.add_expected_fulfiller_cancel(tick, f, params, CancelRange { oldest: cur_oldest, latest: range.latest });
+								}
+								if ticks.is_empty() && cached.get(&params).is_none_or(|c| c.2 != f) {
+									if let Some(set) = attached.get_mut(&params) {
+										set.remove(&f);
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+
+			// Phase 3: RequesterRequest.
+			let mut queued_costs: HashSet<(u32, DirtyState)> = HashSet::new();
+			let mut tick_cost_requests: Vec<(u32, DirtyState)> = Vec::new();
+			let request_count = next_u64() % 5;
+			for _ in 0..request_count {
+				let r = (next_u64() as usize) % REQUESTER_COUNT;
+				let params = (next_u64() as u32) % PARAM_COUNT;
+				let allowed_tick = random_state(&mut next_u64);
+				test_case.add_requester_request(tick, r, req_param_id(r, params), params, allowed_tick);
+				let req_waiting = waiting.entry((r, params)).or_default();
+				req_waiting.insert(allowed_tick);
+				if let Some(&(cached_state, cached_data, _)) = cached.get(&params) && req_waiting.iter().any(|&w| w <= cached_state) {
+					let satisfied: Vec<DirtyState> = req_waiting.iter().copied().filter(|&w| w <= cached_state).collect();
+					let req_used = used.entry((r, params)).or_default();
+					for w in satisfied {
+						req_waiting.remove(&w);
+						req_used.insert(w);
+					}
+					test_case.add_expected_requester_pass_data(tick, r, req_param_id(r, params), cached_state, cached_data);
+				} else if !(0..FULFILLER_COUNT).any(|f| in_flight.get(&(f, params)).is_some_and(|s| s.contains(&allowed_tick)))
+					&& queued_costs.insert((params, allowed_tick))
+				{
+					test_case.add_expected_fulfiller_cost_request(tick, params, allowed_tick);
+					tick_cost_requests.push((params, allowed_tick));
+				}
+			}
+
+			// Phase 4: dispatch (same random winner for the tick so cost order is independent of query iteration order).
+			if !tick_cost_requests.is_empty() {
+				let winner = (next_u64() as usize) % FULFILLER_COUNT;
+				for (params, allowed_tick) in tick_cost_requests {
+					for f in 0..FULFILLER_COUNT {
+						let cost = if f == winner { Some(0.1) } else if next_u64() % 2 == 0 { None } else { Some(0.2 + f as f32 * 0.1) };
+						test_case.add_fulfiller_cost(tick, f, cost);
+					}
+					in_flight.entry((winner, params)).or_default().insert(allowed_tick);
+					attached.entry(params).or_default().insert(winner);
+					test_case.add_expected_fulfiller_request(tick, winner, params, allowed_tick);
+				}
+			}
+
+			// Phase 5: FulfillerPassData.
+			for (f, params, dirty_state, data) in tick_passes {
+				if !attached.get(&params).is_some_and(|s| s.contains(&f)) {
+					continue;
+				}
+				if let Some(ticks) = in_flight.get_mut(&(f, params)) {
+					ticks.retain(|&w| w > dirty_state);
+				}
+				if let Some(&(cached_state, _, _)) = cached.get(&params) && cached_state >= dirty_state {
+					if in_flight.get(&(f, params)).is_none_or(HashSet::is_empty) && cached[&params].2 != f {
+						if let Some(set) = attached.get_mut(&params) {
+							set.remove(&f);
+						}
+					}
+					continue;
+				}
+				if let Some(&(_, _, old_f)) = cached.get(&params) && old_f != f && in_flight.get(&(old_f, params)).is_none_or(HashSet::is_empty) {
+					if let Some(set) = attached.get_mut(&params) {
+						set.remove(&old_f);
+					}
+				}
+				cached.insert(params, (dirty_state, data, f));
+				for r in 0..REQUESTER_COUNT {
+					let Some(req_waiting) = waiting.get_mut(&(r, params)) else { continue };
+					let satisfied: Vec<DirtyState> = req_waiting.iter().copied().filter(|&w| w <= dirty_state).collect();
+					if !satisfied.is_empty() {
+						let req_used = used.entry((r, params)).or_default();
+						for w in satisfied {
+							req_waiting.remove(&w);
+							req_used.insert(w);
+						}
+						test_case.add_expected_requester_pass_data(tick, r, req_param_id(r, params), dirty_state, data);
+					}
+				}
+			}
+		}
+
+		test_case.run();
+	}
 }
