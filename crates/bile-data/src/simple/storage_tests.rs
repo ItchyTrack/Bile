@@ -73,15 +73,13 @@ struct TestState {
 
 fn push_inputs(
 	mut test_case: ResMut<TestCase>,
-	mut state: ResMut<TestState>,
+	state: Res<TestState>,
 	mut requester_requests: Query<&mut requester_api::Requests<IntDT>>,
 	mut requester_cancels: Query<&mut requester_api::Cancels<IntDT>>,
 	mut fulfiller_passes: Query<&mut fulfiller_api::Passes<IntDT>>,
 	mut fulfiller_dirties: Query<&mut fulfiller_api::Dirties<IntDT>>,
 	mut fulfiller_failures: Query<&mut fulfiller_api::Failures<IntDT>>,
 ) {
-	let test_case = &mut *test_case;
-	let state = &mut *state;
 	let tick = state.tick;
 	for requester_request in test_case.requester_requests.remove(&tick).unwrap_or_default() {
 		requester_requests.get_mut(state.requesters[requester_request.requester_index]).unwrap().push(requester_api::RequestArgs {
@@ -117,8 +115,6 @@ fn handle_costs(
 	cost_requests: Res<fulfiller_api::CostRequests<IntDT>>,
 	mut costs: Query<&mut fulfiller_api::Costs<IntDT>>,
 ) {
-	let test_case = &mut *test_case;
-	let state = &mut *state;
 	let tick = state.tick;
 	let mut expected = test_case.expected_fulfiller_cost_requests.remove(&tick).unwrap_or_default();
 	for cost_request in cost_requests.iter() {
@@ -143,8 +139,6 @@ fn check_outputs(
 	mut requester_dirtied: Query<&mut requester_api::Dirtied<IntDT>>,
 	mut requester_failed: Query<&mut requester_api::Failed<IntDT>>,
 ) {
-	let test_case = &mut *test_case;
-	let state = &mut *state;
 	let tick = state.tick;
 
 	let mut expected_fulfiller_requests = test_case.expected_fulfiller_requests.remove(&tick).unwrap_or_default();
@@ -250,7 +244,7 @@ impl TestCase {
 	}
 
 	fn run(self) {
-		let Some(max_tick) = [
+		let max_tick = [
 			self.requester_requests.last_key_value().map(|(&t, _)| t),
 			self.requester_cancels.last_key_value().map(|(&t, _)| t),
 			self.fulfiller_costs.last_key_value().map(|(&t, _)| t),
@@ -263,38 +257,28 @@ impl TestCase {
 			self.expected_requester_passes.last_key_value().map(|(&t, _)| t),
 			self.expected_requester_dirties.last_key_value().map(|(&t, _)| t),
 			self.expected_requester_failures.last_key_value().map(|(&t, _)| t),
-		]
-		.into_iter()
-		.flatten()
-		.max()
-		else {
-			return;
-		};
+		].into_iter().flatten().max().unwrap_or_default();
 
 		let mut app = App::new();
 		app.add_plugins(BileDataPlugin);
 		app.add_simple_storage::<IntDT>();
 
 		let world = app.world_mut();
-		let requesters: Vec<Entity> = (0..self.requester_count)
-			.map(|_| world.spawn((
+		let requesters: Vec<Entity> = (0..self.requester_count).map(|_| world.spawn((
 				requester_api::Requests::<IntDT>::default(),
 				requester_api::Cancels::<IntDT>::default(),
 				requester_api::Passed::<IntDT>::default(),
 				requester_api::Dirtied::<IntDT>::default(),
 				requester_api::Failed::<IntDT>::default(),
-			)).id())
-			.collect();
+			)).id()).collect();
 		let fulfillers: Vec<Entity> = (0..self.fulfiller_count)
-			.map(|_| world.spawn((
-				fulfiller_api::Costs::<IntDT>::default(),
+			.map(|_| world.spawn((	fulfiller_api::Costs::<IntDT>::default(),
 				fulfiller_api::Requests::<IntDT>::default(),
 				fulfiller_api::Cancels::<IntDT>::default(),
 				fulfiller_api::Passes::<IntDT>::default(),
 				fulfiller_api::Dirties::<IntDT>::default(),
 				fulfiller_api::Failures::<IntDT>::default(),
-			)).id())
-			.collect();
+			)).id()).collect();
 
 		app.insert_resource(self);
 		app.insert_resource(TestState {
